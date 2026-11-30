@@ -171,6 +171,7 @@ class ApprovalManager:
         tool_lookup: Callable = (
             get_tool
         ),
+        change_guard: Callable | None = None,
     ) -> None:
         self.store = (
             store
@@ -182,6 +183,12 @@ class ApprovalManager:
 
         self.tool_lookup = (
             tool_lookup
+        )
+
+        # The Lua change guard (services/change_admission.admit_change), judged again right before an
+        # approved change runs. None only for scripts and tests that never run a live change.
+        self.change_guard = (
+            change_guard
         )
 
         self._locks: dict[
@@ -475,6 +482,26 @@ class ApprovalManager:
         )
 
         # ========================================================
+        # CHANGE GUARD, AGAIN RIGHT BEFORE THE CHANGE RUNS
+        #
+        # Zero trust: the target may have moved since the proposal
+        # (a tag removed, the account's hourly limit reached). The
+        # claim is already held, so a refusal is recorded once as a
+        # failed approval and nothing is ever sent.
+        # ========================================================
+
+        refusal = await self._change_guard_refusal(approval)
+        if refusal is not None:
+            approval = self.store.mark_failed(approval_id, refusal)
+            return {
+                "ok": False,
+                "approval": approval_to_dict(approval),
+                "result": refusal,
+                "replayed": False,
+                "error": refusal["error"],
+            }
+
+        # ========================================================
         # EXECUTE EXACT PERSISTED ACTION
         # ========================================================
 
@@ -765,6 +792,33 @@ class ApprovalManager:
 
             "replayed":
                 False,
+        }
+
+    async def _change_guard_refusal(self, approval: ApprovalEntry) -> dict | None:
+        """The guard's refusal as a denied tool result, or None when the change may run."""
+        if self.change_guard is None:
+            return None
+        try:
+            changes = self.store.changes_since(owner=approval.owner, seconds=3600)
+            # The claim just made counts this change itself; the limit is on the changes before it.
+            verdict = await asyncio.to_thread(
+                self.change_guard, approval.tool, dict(approval.arguments), owner=approval.owner,
+                phase="execute", changes_last_hour=max(0, changes - 1))
+        except Exception:  # noqa: BLE001 - a guard that cannot judge refuses
+            verdict = {"allowed": False, "code": "guard_unavailable",
+                       "message": "The change guard could not judge this change, so it is refused.",
+                       "policy_sha256": None}
+        if isinstance(verdict, dict) and verdict.get("allowed") is True:
+            return None
+        verdict = verdict if isinstance(verdict, dict) else {}
+        code = str(verdict.get("code") or "guard_unavailable")
+        message = str(verdict.get("message") or "The change guard refused this change.")
+        return {
+            "ok": False,
+            "status": "denied",
+            "error_code": f"change_guard_{code}",
+            "error": f"{message} Nothing was sent.",
+            "change_guard": {"code": code, "policy_sha256": verdict.get("policy_sha256")},
         }
 
     def _claim_failure_result(

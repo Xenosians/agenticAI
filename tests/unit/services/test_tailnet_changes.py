@@ -298,3 +298,14 @@ def test_janus_never_revokes_the_client_it_runs_on(tailnet):
                              httpx.Client(transport=httpx.MockTransport(tailnet.handler)))
     prepared = prepare_key_revoke(service, "kCLIENT22CNTRL")
     assert (prepared["ok"], prepared["status"]) == (False, "denied") and "Janus" in prepared["error"]
+
+
+def test_device_tags_reads_one_devices_tags_for_the_change_guard(tailnet):
+    from services.tailnet_changes import device_tags
+
+    service = tailnet.service()
+    assert device_tags(service, "janus-router-lab") == ["tag:janus-lab"]
+    assert device_tags(service, "hummingbird") == []
+    with pytest.raises(TailnetChangeRefused):
+        device_tags(service, "nowhere")
+    assert tailnet.writes == []

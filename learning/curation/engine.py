@@ -65,6 +65,8 @@ KNOWN_OUTCOME_CODES = {
     "unknown_tool",
     # The request's owner turned the tool off: an owner preference, never model behaviour.
     "tool_disabled_by_owner",
+    # The owner's Lua change guard refused the change (zero trust); the owner's rule, not the model's error.
+    "change_guard_denied",
 
     "grounding_policy_invalid",
     "grounding_field_invalid",

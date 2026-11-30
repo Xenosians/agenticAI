@@ -668,6 +668,8 @@ class ToolGateway:
         tool_lookup: Callable = (
             get_tool
         ),
+        change_guard: Callable | None = None,
+        changes_last_hour: Callable[[str | None], int] | None = None,
     ) -> None:
 
         self.tool_lookup = (
@@ -680,6 +682,50 @@ class ToolGateway:
 
         self.mcp = (
             mcp
+        )
+
+        # The Lua change guard (services/change_admission.admit_change) judges every change before it becomes
+        # an approval, and ``changes_last_hour`` gives the account's recent change count for its hourly limit.
+        self.change_guard = (
+            change_guard
+        )
+
+        self.changes_last_hour = (
+            changes_last_hour
+        )
+
+    async def _change_guard_refusal(
+        self,
+        tool_name: str,
+        execution_arguments: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """The proposal's refusal as a gateway result, or None when the guard allows the change."""
+        if self.change_guard is None:
+            return None
+        import asyncio
+
+        from services.extensions.context import current_owner
+
+        owner = current_owner()
+        try:
+            changes = self.changes_last_hour(owner) if self.changes_last_hour is not None else 0
+            verdict = await asyncio.to_thread(self.change_guard, tool_name, dict(execution_arguments), owner=owner,
+                                              phase="propose", changes_last_hour=changes)
+        except Exception:  # noqa: BLE001 - a guard that cannot judge refuses
+            verdict = {"allowed": False, "code": "guard_unavailable",
+                       "message": "The change guard could not judge this change, so it is refused.",
+                       "policy_sha256": None}
+        if isinstance(verdict, dict) and verdict.get("allowed") is True:
+            return None
+        verdict = verdict if isinstance(verdict, dict) else {}
+        return gateway_result(
+            ok=False,
+            status="denied",
+            decision_code="change_guard_denied",
+            tool=tool_name,
+            error=str(verdict.get("message") or "The change guard refused this change."),
+            change_guard={"code": str(verdict.get("code") or "guard_unavailable"),
+                          "policy_sha256": verdict.get("policy_sha256")},
         )
 
     async def execute(
@@ -1101,6 +1147,14 @@ class ToolGateway:
         # ========================================================
 
         if requires_approval:
+
+            refusal = await self._change_guard_refusal(
+                tool_name,
+                execution_arguments,
+            )
+
+            if refusal is not None:
+                return refusal
 
             approval = (
                 self.approval_creator(

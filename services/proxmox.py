@@ -72,6 +72,8 @@ MAX_DISK_GIB = 65_536
 GUEST_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 SNAPSHOT_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,62}")
 STORAGE_ID = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
+# A resource pool's id as /cluster/resources reports it (the change guard reads pool membership).
+POOL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 TAG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,127}")
 # One public SSH key on one line (a container's root login); never a private key.
 SSH_PUBLIC_KEY = re.compile(r"(?:ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa) [A-Za-z0-9+/=]{16,8192}(?: [A-Za-z0-9@._-]{1,64})?")
@@ -571,6 +573,18 @@ class ProxmoxService:
         guests.sort(key=lambda row: (row["node"].lower(), row["vmid"]))
         return self._result({"truncated": len(guests) > MAX_ROWS or len(nodes) > MAX_ROWS,
                              "nodes": sorted(nodes, key=str.lower)[:MAX_ROWS], "guests": guests[:MAX_ROWS]})
+
+    def guest_placement(self, node: str, vmid: int) -> dict:
+        """Read-only: where one guest lives, for the change guard: its pool (or None) and its tags.
+
+        Read from the guest's own cluster-resources row, the same row ``_inventory_guest`` trusts for type
+        and name; nothing else about the guest is returned.
+        """
+        row = self._inventory_guest(node, vmid)
+        pool = row.get("pool")
+        if pool is not None and (not isinstance(pool, str) or not POOL_ID.fullmatch(pool)):
+            raise _invalid()
+        return {"pool": pool or None, "tags": list(_tag_set(_tags(row)))}
 
     def _inventory_guest(self, node: str, vmid: int) -> dict:
         """The one inventory row for an exact node and VMID (its type is qemu or lxc)."""

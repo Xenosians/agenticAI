@@ -41,7 +41,10 @@ SECTIONS = {
     "sources": {"allowed_origins", "insecure_http_origins", "private_networks", "user_sites"},
 }
 PLUGIN_IDS = frozenset({"model.local", "model.openai", "model.anthropic", "model.harness",
-                        "connection.default", "source.default", "tool.default"})
+                        "connection.default", "source.default", "tool.default",
+                        # The change guard's policy (services/lua_adapters/change_guard.py); the owner may select
+                        # an edited copy here, pinned by its SHA-256.
+                        "tool.change_guard"})
 CONTROLLED_FIELDS = {
     "directory": {"directory_backend", "ad_host", "ad_port", "ad_use_ssl", "ad_tls_ca_file", "ad_tls_server_name",
                   "ad_base_dn", "ad_account_container_dn", "account_email_domain", "ad_access_groups", "ad_bind_user",

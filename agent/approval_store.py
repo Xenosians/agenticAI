@@ -501,6 +501,27 @@ class ApprovalStore:
     # Inspection
     # ============================================================
 
+    def changes_since(self, *, owner: str | None, seconds: int) -> int:
+        """How many changes this account ran (or started) in the last ``seconds``, for the change guard.
+
+        A change counts once it is claimed for execution: executing, approved or failed. Pending and
+        rejected approvals never ran anything. Timestamps are SQLite's UTC ``CURRENT_TIMESTAMP``.
+        """
+        if type(seconds) is not int or seconds <= 0:
+            raise ValueError("seconds must be a positive integer")
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT COUNT(*) AS count
+                FROM approvals
+                WHERE owner IS ?
+                  AND status IN ('executing', 'approved', 'failed')
+                  AND updated_at >= datetime('now', ?)
+                """,
+                (owner, f"-{seconds} seconds"),
+            ).fetchone()
+        return int(row["count"])
+
     def count(self) -> int:
         with self._connect() as connection:
             row = connection.execute(

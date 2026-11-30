@@ -1485,6 +1485,10 @@ async def lifespan(
 
     approval_store.initialize()
 
+    # Zero trust for every change (owner decisions 20 and 26 Nov 2026): the Lua change guard judges each
+    # change when it is proposed (ToolGateway) and again right before an approved change runs.
+    from services.change_admission import admit_change
+
     approvals = (
         ApprovalManager(
             store=(
@@ -1493,6 +1497,7 @@ async def lifespan(
             mcp=(
                 mcp
             ),
+            change_guard=admit_change,
         )
     )
 
@@ -1528,6 +1533,8 @@ async def lifespan(
             mcp=(
                 mcp
             ),
+            change_guard=admit_change,
+            changes_last_hour=lambda owner: approval_store.changes_since(owner=owner, seconds=3600),
         )
     )
 

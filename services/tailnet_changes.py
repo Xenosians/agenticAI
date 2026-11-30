@@ -131,6 +131,13 @@ def _short_name(row: dict) -> str:
     return str(row.get("name") or "").split(".", 1)[0]
 
 
+def device_tags(service: TailnetService, name: str) -> list[str]:
+    """Read-only: one named device's tags, for the change guard (an untagged device is the owner's own)."""
+    if not isinstance(name, str) or not name.strip():
+        raise TailnetChangeRefused("Name one device as the tailnet lists it.")
+    return sorted(str(tag) for tag in (_find(service, name.strip()).get("tags") or []))
+
+
 def _current(row: dict, setting: str) -> dict:
     if setting == "routes":
         return {"enabled_routes": sorted(row.get("enabledRoutes") or [])}

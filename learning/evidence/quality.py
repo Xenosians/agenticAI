@@ -26,6 +26,10 @@ FAILURE_CATEGORY_BY_CODE = {
     "tool_disabled_by_owner":
         "owner_disabled_tool",
 
+    # The owner's Lua change guard refused the change: the owner's rule, never model behaviour.
+    "change_guard_denied":
+        "owner_change_guard",
+
     "unknown_tool":
         "capability_resolution_error",
 

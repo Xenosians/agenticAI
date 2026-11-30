@@ -17,6 +17,7 @@ host's authority boundaries.
 | `connection.default` | `services/lua_adapters/plugins/connection.lua` | Credential-free connection descriptors with unchanged admitted targets. |
 | `source.default` | `services/lua_adapters/plugins/source.lua` | Data-source/reference protocol; no training or tool authority. |
 | `tool.default` | `services/lua_adapters/plugins/tool.lua` | Registered argument/result protocol preserving actual denied, failed and unknown outcomes. |
+| `tool.change_guard` | `services/lua_adapters/plugins/change_guard.lua` | The change guard: judges every change when Janus proposes it and again right before it runs (see below). |
 
 No packaged file contains a selected account, endpoint, local-model path or
 provider key. Machine link and model selections belong in the reviewed machine
@@ -82,3 +83,47 @@ The machine profile's general `adapt` hook is distinct from a named protocol
 codec. It does not replace `model.openai` merely by returning the original
 event. The host applies the reviewed profile hook and selected codec at their
 appropriate boundaries, then validates both outputs before I/O.
+
+## The change guard (`tool.change_guard`)
+
+Zero trust for changes (owner decisions 20 and 26 November 2026). Every change
+Janus proposes is judged by this one policy before it becomes an approval, and
+every approved change is judged again right before it runs: the target may
+have moved, or the account may have reached its hourly limit, since the owner
+decided. A refused proposal never becomes an approval; a refused approved
+change is recorded as failed with the guard's reason and is never sent. Reads
+are never judged.
+
+The host gathers the facts (`services/change_admission.py`) from the providers
+themselves, never from a model: the tool, the phase (`propose` or `execute`),
+whether the requesting account is known and how many changes it ran in the last
+hour, the change's kind, whether it is destructive and asks for the typed name,
+and where its target lives (a guest's pool and tags read from Proxmox, a new
+guest's requested pool, a tailnet device's tags read from Tailscale). A target
+Janus cannot read is unknown and refused.
+
+The packaged policy's defaults:
+
+- deny by default: only the listed change tools (every change tool Janus had on
+  1 December 2026); a new tool stays refused until it is listed;
+- at most 20 changes per account per hour;
+- a destructive change only with the owner's typed name;
+- Proxmox guests only in pool `janus` or tagged `janus-<role>`;
+- tailnet devices only when tagged `tag:janus-<role>`: the owner's own untagged
+  devices stay out of Janus's reach;
+- tailnet-wide changes (DNS, access rules, keys) by the allowlist, still with
+  the owner's approval.
+
+To change a rule, copy `services/lua_adapters/plugins/change_guard.lua` next to
+the machine profile, edit it, and select it with its digest:
+
+```lua
+plugins = {["tool.change_guard"] = {file = "change_guard.lua", sha256 = "<sha256>"}}
+```
+
+The policy answers `{allowed, code, message}` and nothing else; a verdict of
+any other shape, a Lua error, a timeout or a file whose bytes do not match the
+digest refuses the change (`guard_unavailable`). The verdict names the policy's
+SHA-256 so a refusal can be traced to exact bytes. Chat refusals carry the
+decision code `change_guard_denied`; run-time refusals the approval error code
+`change_guard_<code>`.

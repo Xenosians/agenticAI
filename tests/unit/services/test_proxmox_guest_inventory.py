@@ -46,3 +46,23 @@ def test_guest_inventory_lists_real_guests_with_tags_from_one_cluster_read():
 def test_guest_inventory_refuses_a_malformed_answer(row):
     with pytest.raises(RuntimeError, match="invalid answer"):
         service_for([row]).guest_inventory()
+
+
+def test_guest_placement_reads_one_guests_pool_and_tags_for_the_change_guard():
+    calls = []
+    service = service_for([
+        {"type": "lxc", "vmid": 990, "node": "pve-a", "name": "janus-lab", "status": "stopped", "tags": "janus-lab"},
+        {"type": "qemu", "vmid": 120, "node": "pve-b", "name": "db", "status": "running", "pool": "janus",
+         "tags": "db-postgresql;janus-db"},
+    ], calls)
+
+    assert service.guest_placement("pve-a", 990) == {"pool": None, "tags": ["janus-lab"]}
+    assert service.guest_placement("pve-b", 120) == {"pool": "janus", "tags": ["db-postgresql", "janus-db"]}
+    assert calls == [("/api2/json/cluster/resources", {"type": "vm"})] * 2
+
+
+def test_guest_placement_of_a_guest_that_is_not_there_is_refused():
+    from services.provider_errors import ProviderResourceNotFound
+
+    with pytest.raises(ProviderResourceNotFound):
+        service_for([{"type": "lxc", "vmid": 990, "node": "pve-a", "status": "stopped"}]).guest_placement("pve-a", 991)
