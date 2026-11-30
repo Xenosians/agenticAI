@@ -13,6 +13,7 @@ import pytest
 
 from subagents.core.orchestration.target_resolution import (
     GuestRecord,
+    ProxmoxInventory,
     match_guests,
     resolution_line,
     resolve_proxmox_target,
@@ -133,7 +134,11 @@ def test_only_the_guest_identity_is_ever_resolved():
     assert outcome is None
     template_tool = {"grounded_arguments": ["node", "template", "vmid"], "required_arguments": ["node", "template"]}
     assert resolve_proxmox_target("create a lab container", tool=template_tool,
-                                  missing=["node", "template"], inventory=Inventory()) is None
+                                  missing=["template"], inventory=Inventory()) is None
+    # A creation's node is looked up (context bridging, 1 Dec 2026); its template never is.
+    outcome = resolve_proxmox_target("create a lab container", tool=template_tool,
+                                     missing=["node", "template"], inventory=Inventory())
+    assert outcome.status == "ambiguous" and outcome.arguments == {}
 
 
 def test_a_node_only_tool_resolves_the_one_node_named():
@@ -201,14 +206,82 @@ def test_a_value_the_user_excluded_is_never_chosen():
     assert "janus-lab" in outcome.question and "excluded" in outcome.question
 
 
-def test_node_lookup_is_only_for_node_scoped_capabilities():
-    # A creation tool's node is where something new goes: never looked up.
-    create = {"grounded_arguments": ["engine", "node", "version", "vmid"],
-              "required_arguments": ["engine", "hostname", "node", "version"]}
-    assert resolve_proxmox_target("create a postgres database", tool=create, missing=["node"],
-                                  inventory=Inventory()) is None
+CREATE_TOOL = {"grounded_arguments": ["engine", "node", "version", "vmid"],
+               "required_arguments": ["engine", "node", "version"]}
+TWO_NODES = ProxmoxInventory(nodes=("blackhawk", "hummingbird"), guests=GUESTS)
+ONE_NODE = ProxmoxInventory(nodes=("hummingbird",), guests=tuple(g for g in GUESTS if g.node == "hummingbird"))
+
+
+def test_node_lookup_never_covers_a_tool_whose_node_goes_with_another_value():
+    # A disk is read on the node it belongs to: never looked up here.
     smart = {"grounded_arguments": ["disk", "node"], "required_arguments": ["disk", "node"]}
     assert resolve_proxmox_target("smart for sda", tool=smart, missing=["node"], inventory=Inventory()) is None
+
+
+# Context bridging (owner, 1 December 2026; fix (c) of the 26 Nov log analysis): where something new goes is
+# looked up in the real node list too, and only there. A creation's other values stay the owner's.
+@pytest.mark.parametrize("request_text", [
+    "postgresql for humming bird with 17-alpine",
+    "create a database on Humming-Bird",
+    "create a database on HUMMINGBIRD",
+    "create a database on humming_bird please",
+])
+def test_a_creation_node_written_with_other_spacing_or_case_is_the_real_node(request_text):
+    outcome = resolve_proxmox_target(request_text, tool=CREATE_TOOL, missing=["node"],
+                                     inventory=Inventory(TWO_NODES))
+    assert outcome.status == "resolved" and outcome.arguments == {"node": ["hummingbird"]}
+    assert outcome.grounding_line == "[Janus resolved from live Proxmox inventory] the node meant is hummingbird."
+
+
+def test_a_creation_on_a_one_node_cluster_goes_on_that_node_and_says_so():
+    outcome = resolve_proxmox_target("create postgre database for me", tool=CREATE_TOOL,
+                                     missing=["node", "version"], inventory=Inventory(ONE_NODE))
+    assert outcome.status == "resolved" and outcome.arguments == {"node": ["hummingbird"]}
+    assert "one node, hummingbird" in outcome.note
+
+
+def test_a_creation_with_several_nodes_and_none_named_asks_and_chooses_nothing():
+    outcome = resolve_proxmox_target("create a postgres database like the db-postgres vm", tool=CREATE_TOOL,
+                                     missing=["node"], inventory=Inventory(TWO_NODES))
+    # A guest the request mentions does not say where something new goes.
+    assert outcome.status == "ambiguous" and outcome.arguments == {}
+    assert "blackhawk" in outcome.question and "hummingbird" in outcome.question
+
+
+def test_a_creation_node_the_owner_excluded_is_never_chosen():
+    outcome = resolve_proxmox_target("create a database, but not on hummingbird", tool=CREATE_TOOL,
+                                     missing=["node"], inventory=Inventory(TWO_NODES),
+                                     forbidden={"node": ["hummingbird"]})
+    assert outcome.status == "resolved" and outcome.arguments == {"node": ["blackhawk"]}
+    outcome = resolve_proxmox_target("create a database on humming bird, not hummingbird", tool=CREATE_TOOL,
+                                     missing=["node"], inventory=Inventory(ONE_NODE),
+                                     forbidden={"node": ["hummingbird"]})
+    assert outcome.status == "not_found" and outcome.arguments == {}
+
+
+@pytest.mark.parametrize("request_text", [
+    "create a database on local-hummingbird",     # part of a longer name (a storage, a guest)
+    "create a database on hummingbird2",
+    "create a database on the bird",
+])
+def test_a_node_name_inside_another_name_or_a_fragment_of_one_is_not_that_node(request_text):
+    outcome = resolve_proxmox_target(request_text, tool=CREATE_TOOL, missing=["node"],
+                                     inventory=Inventory(TWO_NODES))
+    assert outcome.status == "ambiguous" and outcome.arguments == {}
+
+
+def test_a_node_scoped_read_also_finds_a_node_written_with_a_space():
+    node_tool = {"grounded_arguments": ["node"], "required_arguments": ["node"]}
+    outcome = resolve_proxmox_target("how loaded is black hawk", tool=node_tool, missing=["node"],
+                                     inventory=Inventory(TWO_NODES))
+    assert outcome.status == "resolved" and outcome.arguments == {"node": ["blackhawk"]}
+
+
+def test_a_creation_whose_other_values_are_missing_is_still_resolvable():
+    from subagents.core.orchestration.target_resolution import resolvable
+
+    assert resolvable(CREATE_TOOL, ["node", "engine", "version"])
+    assert not resolvable(CREATE_TOOL, ["engine", "version"])
 
 
 def test_an_unreadable_inventory_never_guesses():

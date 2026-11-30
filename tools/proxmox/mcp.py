@@ -366,7 +366,8 @@ def register_proxmox_tools(server, service: ProxmoxService | None = None, missin
         return receipt
 
     @server.tool()
-    def proxmox_database_create(node: str, engine: str, version: str, hostname: str, vmid: int | None = None,
+    def proxmox_database_create(node: str, engine: str, version: str, hostname: str | None = None,
+                                vmid: int | None = None,
                                 storage: str | None = None, cores: int | None = None,
                                 memory_mib: int | None = None, disk_gib: int | None = None,
                                 data_gib: int | None = None, allocated_vmid: int | None = None,
@@ -377,8 +378,12 @@ def register_proxmox_tools(server, service: ProxmoxService | None = None, missin
         reaches Proxmox, and the password itself is kept in the account's encrypted store before the
         guest starts (a guest whose password was not stored is never started).
         """
+        from services.database_guests import default_hostname
+
+        # A hostname the request left out is the derived default the approval showed, nothing else.
+        expected_hostname = hostname if hostname is not None else default_hostname(engine, version)
         if not isinstance(plan, dict) or plan.get("node") != node or plan.get("engine") != engine \
-                or plan.get("version") != version or plan.get("hostname") != hostname \
+                or plan.get("version") != version or plan.get("hostname") != expected_hostname \
                 or plan.get("vmid") != effective_vmid(vmid, allocated_vmid):
             return ProxmoxChangeResult(ok=False, status="denied", node=node,
                                        error="The approval carries no database plan matching the request.")

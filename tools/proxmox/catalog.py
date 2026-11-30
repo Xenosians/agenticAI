@@ -1005,8 +1005,12 @@ def _used_bridge_addresses(service, node: str) -> set[str]:
 
 
 def _read_database_create(service, arguments: dict) -> dict[str, Any]:
-    from services.database_guests import DatabaseGuestRefused, database_guest_plan
+    from services.database_guests import DatabaseGuestRefused, database_guest_plan, default_hostname
 
+    # A hostname the request leaves out is derived (owner 1 Dec 2026, context bridging): the engine and the
+    # version's major number, frozen as a trusted value and shown in the approval.
+    hostname = arguments.get("hostname") or default_hostname(str(arguments.get("engine") or ""),
+                                                             str(arguments.get("version") or ""))
     frozen = _freeze_new_guest(service, arguments, "vmid")
     vmid = frozen.get("allocated_vmid") or arguments.get("vmid")
     if type(vmid) is not int:
@@ -1018,7 +1022,7 @@ def _read_database_create(service, arguments: dict) -> dict[str, Any]:
     try:
         plan = database_guest_plan(
             engine=str(arguments.get("engine") or ""), version=str(arguments.get("version") or ""),
-            hostname=str(arguments.get("hostname") or ""), node=arguments["node"], vmid=vmid,
+            hostname=hostname, node=arguments["node"], vmid=vmid,
             storage=arguments.get("storage") or "local-lvm",
             template_storage=DATABASE_TEMPLATE_STORAGE, pool=DATABASE_POOL, vnet=DATABASE_VNET,
             address=f"{free}/24", gateway=DATABASE_GATEWAY, disk_gib=arguments.get("disk_gib") or 4,
@@ -1029,12 +1033,20 @@ def _read_database_create(service, arguments: dict) -> dict[str, Any]:
     return {**frozen, "plan": plan}
 
 
-def _database_create_policy(node: str, engine: str, version: str, hostname: str, vmid: int | None = None,
+def _database_create_policy(node: str, engine: str, version: str, hostname: str | None = None,
+                            vmid: int | None = None,
                             storage: str | None = None, cores: int | None = None, memory_mib: int | None = None,
                             disk_gib: int | None = None, data_gib: int | None = None):
     return _policy_for("medium", _read_database_create)(
         node=node, engine=engine, version=version, hostname=hostname, vmid=vmid, storage=storage, cores=cores,
         memory_mib=memory_mib, disk_gib=disk_gib, data_gib=data_gib)
+
+
+def _database_engine_values() -> dict[str, dict[str, list[str]]]:
+    """The two engines and the everyday words for each (trusted alias metadata, never a model's guess)."""
+    from services.database_guests import DATABASE_ENGINE_ALIASES
+
+    return {"engine": {engine: list(aliases) for engine, aliases in DATABASE_ENGINE_ALIASES.items()}}
 
 
 def _database_create_approval(arguments: dict[str, Any]) -> str:
@@ -1202,13 +1214,15 @@ PROXMOX_CHANGE_TOOLS = {
                         "volume. Requires approval; Janus picks the VMID and a free address and confirms the "
                         "guest exists.",
             permission="proxmox.database.create", policy=_database_create_policy,
-            trusted=["allocated_vmid", "plan"], required=["node", "engine", "version", "hostname"],
+            trusted=["allocated_vmid", "plan"], required=["node", "engine", "version"],
             grounded=["node", "engine", "version", "vmid"],
             derived=["hostname", "storage", "cores", "memory_mib", "disk_gib", "data_gib"],
             parameters={"node": {"type": "str", "description": "Exact Proxmox node, as listed by proxmox_nodes."},
                         "engine": {"type": "str", "description": "postgresql or mariadb."},
                         "version": {"type": "str", "description": "Pinned image tag, e.g. 17-alpine or 11.8."},
-                        "hostname": {"type": "str", "description": "Hostname: lowercase letters, digits, hyphens."},
+                        "hostname": {"type": "str", "description": "Optional hostname (lowercase letters, digits, "
+                                                                  "hyphens); omit and Janus names it db-<engine>-"
+                                                                  "<major version>."},
                         "vmid": {"type": "int", "description": "Optional free VMID; omit and Janus uses Proxmox's "
                                                                "next free one."},
                         "storage": {"type": "str", "description": "Optional disk storage; default local-lvm."},
@@ -1218,6 +1232,8 @@ PROXMOX_CHANGE_TOOLS = {
                         "data_gib": {"type": "int", "description": "Optional data volume GiB (default = root)."}},
             approval=_database_create_approval, done="The database guest was created", operation="create"),
         "resource_type": "proxmox.database",
+        # The engine words people type ("postgre", "mysql") name exactly one engine (context bridging).
+        "argument_values_resolver": _database_engine_values,
     },
 }
 

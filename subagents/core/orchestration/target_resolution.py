@@ -17,7 +17,12 @@ inventory and matches the request's words against each guest's real name, tags a
 * none match, or inventory cannot be read: Janus says so and asks; it never guesses.
 
 The identity always comes from Proxmox's listing. A model never supplies or chooses it, and nothing else
-(a snapshot name, a size, a template, a disk, where something new goes) is looked up here.
+(a snapshot name, a size, a template, a disk) is looked up here.
+
+Context bridging (owner, 1 December 2026): a node is also found when it is written with other spacing or
+case ("humming bird", "Humming-Bird" for hummingbird), never inside a longer name ("local-hummingbird"),
+and the node a new guest or database goes on is looked up the same way (one node in the cluster: that
+node; several and none named: the owner picks). The creation's other values stay the owner's.
 """
 from __future__ import annotations
 
@@ -42,6 +47,9 @@ tag tags option options config configuration settings proxmox pve cluster id vmi
 """.split())
 
 TOKEN = re.compile(r"[a-z0-9]+")
+# One name as written: letters and digits joined by single hyphens, underscores or dots ("humming-bird",
+# "local-hummingbird", "17-alpine").
+NAME_CHUNK = re.compile(r"[a-z0-9]+(?:[-_.][a-z0-9]+)*")
 # A standalone number: not part of a word, a version, an address, a size suffix or a port.
 NUMBER = re.compile(r"(?<![A-Za-z0-9.:/_-])([0-9]{1,9})(?![A-Za-z0-9.:/_-])")
 MAX_LISTED = 8
@@ -121,6 +129,35 @@ def _named_in(name: str, text: str) -> bool:
         rf"(?<![a-z0-9._-]){re.escape(name.casefold())}(?![a-z0-9_-])(?!\.[a-z0-9])", text) is not None
 
 
+def _squashed(value: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", value.casefold())
+
+
+def _node_named_in(node: str, text: str) -> bool:
+    """Whether the (casefolded) text names a node, also with other spacing or case.
+
+    "hummingbird", "humming bird", "Humming-Bird" and "humming_bird" all name hummingbird; a longer name
+    that contains it ("local-hummingbird", "hummingbird2") and a fragment of it ("the bird") do not.
+    """
+    if _named_in(node, text):
+        return True
+    wanted = _squashed(node)
+    if len(wanted) < 4:
+        return False
+    chunks = list(NAME_CHUNK.finditer(text))
+    for start in range(len(chunks)):
+        joined = ""
+        for end in range(start, min(start + 3, len(chunks))):
+            if end > start and not text[chunks[end - 1].end():chunks[end].start()].isspace():
+                break
+            joined += _squashed(chunks[end].group(0))
+            if joined == wanted:
+                return True
+            if not wanted.startswith(joined):
+                break
+    return False
+
+
 def _distinct(guests: Iterable[GuestRecord]) -> list[GuestRecord]:
     return sorted({guest.vmid: guest for guest in guests}.values(),
                   key=lambda guest: (guest.node.casefold(), guest.vmid))
@@ -180,18 +217,27 @@ def _listing(guests: list[GuestRecord]) -> str:
     return lines + (f"\n(and {rest} more)" if rest > 0 else "")
 
 
-def _scope(tool: dict, missing: set[str]) -> str | None:
-    """Which identity the missing values are: a guest's, a node's, or none this module resolves."""
+def _creates_on_a_node(tool: dict) -> bool:
+    """A capability that makes something new on a node: it needs the node and may take a new VMID."""
     grounded = set(tool.get("grounded_arguments") or ())
     required = set(tool.get("required_arguments") or ())
+    return {"node", "vmid"} <= grounded and "node" in required and "vmid" not in required
+
+
+def _scope(tool: dict, missing: set[str]) -> str | None:
+    """Which identity the missing values are: a guest's, a node's, a new guest's node, or none resolved here."""
+    grounded = set(tool.get("grounded_arguments") or ())
+    required = set(tool.get("required_arguments") or ())
+    # Where something new goes: only its node is looked up; its other values stay the owner's question.
+    if "node" in missing and _creates_on_a_node(tool):
+        return "creation_node"
     if not missing or not missing <= {"node", "vmid"} or not missing <= grounded:
         return None
     if {"node", "vmid"} <= grounded and {"node", "vmid"} <= required:
         return "guest"
     if missing == {"node"} and grounded == {"node"} and required == {"node"}:
         return "node"
-    # A creation's node and VMID are where something new goes; a disk, a snapshot or a template is
-    # never looked up here.
+    # A disk, a snapshot or a template is never looked up here.
     return None
 
 
@@ -217,7 +263,9 @@ def resolve_proxmox_target(request: str, *, tool: dict, missing: Iterable[str],
 
     Applies only when every missing required value is part of the guest identity (``node`` and ``vmid``
     of a guest-scoped capability, or the ``node`` of a node-scoped one) and the capability grounds those
-    arguments. Anything else the request left out stays a normal clarification.
+    arguments, or when a creation is missing its node (only the node is resolved; the creation's other
+    missing values stay a normal clarification). Anything else the request left out stays a normal
+    clarification.
 
     ``bound`` holds the values the routing contract kept because the request names them literally. A real
     VMID or node narrows the match and is never replaced; a value that is no VMID or node at all (a guest's
@@ -250,17 +298,21 @@ def resolve_proxmox_target(request: str, *, tool: dict, missing: Iterable[str],
               if guest.node.casefold() not in excluded_nodes and str(guest.vmid) not in excluded_vmids]
     text = (request or "").casefold()
 
-    if wanted == "node":
-        named = [node for node in nodes if _named_in(node, text)]
+    if wanted in {"node", "creation_node"}:
+        named = [node for node in nodes if _node_named_in(node, text)]
         if len(named) == 1:
             return Resolution(status="resolved", arguments={"node": named}, node=named[0],
                               grounding_line=_node_line(named[0]),
                               note=f"Janus found node {named[0]} in your Proxmox inventory.")
+        all_nodes = {node.casefold() for node in (*listed_nodes, *(guest.node for guest in all_guests))}
         if not named and len(nodes) == 1:
+            note = (f"Your Proxmox has one node, {nodes[0]}; Janus used it." if len(all_nodes) == 1
+                    else f"Janus used node {nodes[0]}, the only node you did not exclude.")
             return Resolution(status="resolved", arguments={"node": nodes}, node=nodes[0],
-                              grounding_line=_node_line(nodes[0]),
-                              note=f"Your Proxmox has one node, {nodes[0]}; Janus used it.")
-        hosts = match_guests(request, guests, excluded_vmids=excluded_vmids) if not named else []
+                              grounding_line=_node_line(nodes[0]), note=note)
+        # The node a guest runs on answers "which node is that on", never where something new goes.
+        hosts = (match_guests(request, guests, excluded_vmids=excluded_vmids)
+                 if not named and wanted == "node" else [])
         if len({guest.node for guest in hosts}) == 1:
             node = hosts[0].node
             return Resolution(status="resolved", arguments={"node": [node]}, node=node,
@@ -268,7 +320,9 @@ def resolve_proxmox_target(request: str, *, tool: dict, missing: Iterable[str],
                               note=f"Janus found node {node} in your Proxmox inventory: it runs "
                                    + ", ".join(guest.label for guest in hosts[:MAX_LISTED]) + ".")
         if not nodes:
-            return Resolution(status="not_found", arguments={}, question="Your Proxmox lists no node.")
+            return Resolution(status="not_found", arguments={}, question=(
+                "Every node in your Proxmox is one you excluded, so Janus proposes nothing." if all_nodes
+                else "Your Proxmox lists no node."))
         return Resolution(status="ambiguous", arguments={}, question=(
             "Which node do you mean? Your Proxmox has: " + ", ".join(named or nodes) + "."))
 

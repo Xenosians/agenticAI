@@ -240,3 +240,55 @@ def test_a_reviewed_workflow_keeps_its_own_targets(inventory, monkeypatch):
     assert runtime.tasks == []
     [step] = result.results
     assert step.outcome_code == "semantic_clarification_required"
+
+
+def database_step(missing, allowed):
+    return SpecialistRequest(
+        agent_name="proxmox-specialist", instructions="Create the database the user asked for.",
+        semantic_intent=SemanticIntent(
+            summary="Create a database.", effect="mutation", allowed_tools=["proxmox_database_create"],
+            forbidden_tools=[], allowed_arguments=allowed, forbidden_arguments={}, max_tool_calls=1,
+            clarification_required=True, missing_required_arguments=missing))
+
+
+def test_a_creation_node_written_with_a_space_runs_on_the_real_node(inventory):
+    # The owner's 26 Nov request: "humming bird" asked for the node again although the router knew it.
+    step = database_step(["node"], {"engine": ["postgresql"], "version": ["17-alpine"]})
+    _, runtime = run("postgresql for humming bird with 17-alpine", [step])
+
+    [task] = runtime.tasks
+    assert task.semantic_intent.allowed_arguments["node"] == ["hummingbird"]
+    assert task.semantic_intent.clarification_required is False
+    assert "the node meant is hummingbird" in task.user_request
+    valid, error = validate_grounded_arguments(
+        task.user_request, {"node": "hummingbird", "engine": "postgresql", "version": "17-alpine"},
+        get_tool("proxmox_database_create")["grounded_arguments"])
+    assert valid, error
+
+
+def test_a_creation_missing_other_values_too_asks_only_for_those(inventory):
+    step = database_step(["node", "version"], {"engine": ["postgresql"]})
+    result, runtime = run("create postgre database for me", [step])
+
+    assert runtime.tasks == []
+    [clarification] = result.results
+    assert clarification.status == "clarification_required"
+    assert clarification.semantic_intent.missing_required_arguments == ["version"]
+    assert clarification.semantic_intent.allowed_arguments["node"] == ["hummingbird"]
+    assert "one node, hummingbird" in result.answer
+    assert "required version" in result.answer
+
+
+def test_an_unresolved_creation_node_asks_for_the_node_and_the_other_missing_values(monkeypatch):
+    from subagents.core.orchestration.target_resolution import ProxmoxInventory
+
+    two = ProxmoxInventory(nodes=("blackhawk", "hummingbird"), guests=tuple(GUESTS))
+    monkeypatch.setattr(orchestrator_module, "proxmox_inventory", lambda: two)
+    step = database_step(["node", "version"], {"engine": ["postgresql"]})
+    result, runtime = run("create postgre database for me", [step])
+
+    assert runtime.tasks == []
+    [clarification] = result.results
+    assert clarification.outcome_code == "target_ambiguous"
+    assert "blackhawk" in result.answer and "hummingbird" in result.answer
+    assert "required version" in result.answer

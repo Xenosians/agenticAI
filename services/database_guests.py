@@ -73,6 +73,25 @@ DATABASE_ENGINES = {
     "mariadb": Engine("docker.io/library/mariadb", 3306, "/var/lib/mysql", "root", "MARIADB_ROOT_PASSWORD_HASH"),
 }
 
+# The words people type for each engine (context bridging, owner 1 Dec 2026). Each names exactly one engine
+# through the trusted alias path: a request saying "postgre" grounds the engine postgresql, and the approval
+# shows the exact engine. The owner's 26 Nov session used "postgre" and "posgresql" and was refused.
+DATABASE_ENGINE_ALIASES = {
+    "postgresql": ["postgre", "postgres", "posgresql", "postgressql", "postgress", "posgres", "pgsql", "pg",
+                   "psql"],
+    "mariadb": ["maria", "maria db", "mysql", "my sql"],
+}
+
+
+def default_hostname(engine: str, version: str) -> str:
+    """The hostname Janus picks when the request names none: the engine and the version's major number.
+
+    ``postgresql`` 17-alpine -> ``db-postgresql-17``; ``mariadb`` 11.8 -> ``db-mariadb-11``. Shown in the
+    approval like every other value; a hostname the request names is always kept.
+    """
+    major = re.match(r"[0-9]+", version or "")
+    return f"db-{engine}" + (f"-{major.group(0)}" if major else "")
+
 
 def oci_template_volume(storage: str, reference: str) -> str:
     """The volume Proxmox lists after ``oci-registry-pull``: the image name and tag, '_' for ':'.

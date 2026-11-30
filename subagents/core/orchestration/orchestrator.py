@@ -284,11 +284,12 @@ class Orchestrator:
         """Look up the Proxmox targets the request named without their exact identity.
 
         Only a step that stopped for clarification, allows exactly one Proxmox capability, and is
-        missing nothing but that capability's guest identity (node and VMID) or node is looked up. One
-        clear match from the account's own inventory completes the step with the real values (still
-        checked by binding, SemanticGuard, the gateway, the policy freeze and approval); otherwise the
-        step stays a clarification and carries the owner's question. Inventory is read at most once
-        per request.
+        missing nothing but that capability's guest identity (node and VMID) or node is looked up, or a
+        creation missing the node it goes on. One clear match from the account's own inventory completes
+        the step with the real values (still checked by binding, SemanticGuard, the gateway, the policy
+        freeze and approval); otherwise the step stays a clarification and carries the owner's question.
+        A creation whose node was found still asks for its other missing values. Inventory is read at
+        most once per request.
         """
         pending = []
         for index, delegation in enumerate(delegations):
@@ -329,13 +330,16 @@ class Orchestrator:
                 continue
             intent = delegation.semantic_intent
             # The real values replace what the step was missing and any description the router put into
-            # an identity argument ("lab" as vmid); a literal VMID or node the request named stays.
+            # an identity argument ("lab" as vmid); a literal VMID or node the request named stays. A
+            # creation whose node was found still asks for the values only the owner can give.
+            remaining = [name for name in intent.missing_required_arguments
+                         if name not in resolution.arguments and name not in {"node", "vmid"}]
             resolved[index] = replace(delegation, semantic_intent=replace(
                 intent,
                 allowed_arguments={**{name: values for name, values in intent.allowed_arguments.items()
                                       if name not in resolution.arguments}, **resolution.arguments},
-                clarification_required=False,
-                missing_required_arguments=[],
+                clarification_required=bool(remaining),
+                missing_required_arguments=remaining,
             ))
         return resolved, resolutions
 
@@ -938,6 +942,12 @@ class Orchestrator:
                 # choice, with the real candidates (or what exists) from inventory.
                 looked_up = resolutions.get(index)
                 question = looked_up.question if looked_up is not None else None
+                # A creation's node question also asks for the values only the owner can give.
+                others = [name for name in delegation.semantic_intent.missing_required_arguments
+                          if name not in {"node", "vmid"}]
+                if question and others:
+                    question = " ".join([question, self._clarification_answer(replace(
+                        delegation.semantic_intent, missing_required_arguments=others))])
 
                 result = (
                     AgentResult(

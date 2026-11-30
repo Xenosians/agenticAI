@@ -415,6 +415,42 @@ def normalize_argument_values(
                 for item in value
             ]
 
+    # A proposal that writes a trusted value by one of its everyday names
+    # ("postgres" for the engine postgresql) carries the exact value: an
+    # alias names exactly one value (enforced where aliases are resolved).
+    # Only declared aliases map; any other word stays as it was written.
+    aliases = (
+        trusted_argument_aliases(
+            str(tool.get("permission") or "capability"),
+            tool,
+        )
+        if tool.get(
+            "argument_values_resolver"
+        )
+        else {}
+    )
+
+    for (
+        argument_name,
+        names,
+    ) in aliases.items():
+
+        value = normalized.get(
+            argument_name
+        )
+
+        if isinstance(
+            value,
+            str,
+        ):
+
+            normalized[
+                argument_name
+            ] = names.get(
+                value.strip().casefold(),
+                value,
+            )
+
     return normalized
 
 

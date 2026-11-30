@@ -199,7 +199,6 @@ def test_a_database_guest_is_proposed_from_the_dashboard_with_its_frozen_plan(mo
 
 
 @pytest.mark.parametrize("params", [
-    {"engine": "postgresql", "version": "17-alpine"},                       # no hostname
     {"engine": "postgresql", "version": "17-alpine", "hostname": "db", "plan": {}},  # a trusted argument
     {"engine": "postgresql", "version": "17-alpine", "hostname": "db", "password": "x" * 30},
 ])
@@ -210,6 +209,18 @@ def test_a_database_proposal_takes_only_what_the_owner_names(monkeypatch, params
                            json={"owner": "user-1", "node": "hummingbird", "action": "database_create",
                                  "params": params})
     assert response.status_code == 422 and gateway.calls == []
+
+
+def test_a_database_proposal_without_a_hostname_reaches_the_gateway_for_the_derived_default(monkeypatch):
+    # Owner, 1 Dec 2026 (context bridging): a hostname left out is derived by the trusted policy
+    # (db-<engine>-<major>), so a dashboard proposal naming only engine and version is no longer refused.
+    gateway = Gateway(APPROVAL)
+    client = client_for(monkeypatch, gateway)
+    client.post("/internal/v1/proxmox/actions/propose", headers=HEADERS,
+                json={"owner": "user-1", "node": "hummingbird", "action": "database_create",
+                      "params": {"engine": "postgresql", "version": "17-alpine"}})
+    assert gateway.calls and gateway.calls[0][2] == "proxmox_database_create"
+    assert "hostname" not in gateway.calls[0][3]
 
 
 def test_explicit_new_vmid_is_mapped_to_the_capability_argument(monkeypatch):
