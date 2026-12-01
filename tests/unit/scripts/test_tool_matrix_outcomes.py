@@ -458,3 +458,112 @@ def test_unset_provider_families_come_from_integration_readiness():
     rows = [{"id": "proxmox", "state": "not_configured", "missing": ["PROXMOX_BASE_URL"]},
             {"id": "openwrt", "state": "configured", "missing": []}]
     assert matrix.unset_provider_families(rows) == {"proxmox": ["PROXMOX_BASE_URL"]}
+
+
+REJECT_CASE = ("change", "change_tool", "Change a fixture", "reject")
+REJECTION = {"approval_id": "approval-1", "protocol_status": "processed", "execution_status": "rejected",
+             "approval_status": "rejected", "replayed": False, "result": None,
+             "error": "Action rejected by the user. No tool was executed."}
+
+
+def _rejecting_client(record, decisions):
+    proposal = {"tool": "change_tool", "arguments": {"node": "n"}, "approval_id": "approval-1"}
+    base = {"job_id": "a" * 32, "user_id": "u-1", "chat_id": "observed-chat", "conversation_id": "c-1",
+            "message": REJECT_CASE[2], "attempts": 1, "selected_agent": "specialist", "proposed_tool": proposal}
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def preflight(self):
+            pass
+
+        def login(self, *args):
+            pass
+
+        def create_chat(self, name):
+            return "observed-chat"
+
+        def create_job(self, **kwargs):
+            return {"job_id": "a" * 32}
+
+        def wait_for_terminal(self, job_id, poll_seconds):
+            if not decisions:
+                return {**base, "status": "waiting_approval",
+                        "result": {"results": [{"status": "approval_required", "tool_result": None}]}}
+            return {**base, "status": "denied", "error": record["error"],
+                    "result": {"answer": record["error"], "approval_execution": record,
+                               "results": [{"status": "approval_required", "tool_result": None}]}}
+
+        def reject_job(self, job_id):
+            decisions.append("reject")
+            return {}
+
+        def approve_job(self, job_id, confirm_name=None):
+            decisions.append("approve")
+
+        def get_history(self, chat_id):
+            return {}
+
+        def close(self):
+            pass
+
+    return Client
+
+
+@pytest.mark.parametrize("record, passes", [(REJECTION, True),
+                                            ({**REJECTION, "result": {"ok": True, "status": "executed"}}, False),
+                                            ({**REJECTION, "execution_status": "succeeded"}, False)])
+def test_a_rejected_proposal_passes_only_on_its_rejection_record_with_nothing_run(tmp_path, monkeypatch,
+                                                                                 record, passes):
+    # Live, 1 Dec 2026: the image download was proposed and rejected exactly as asked, yet the case
+    # failed on "no structured tool result" -- a rejected proposal never has one. Its evidence is the
+    # rejection itself: the job ends denied, the decision is on record for this proposal, nothing ran.
+    decisions = []
+    monkeypatch.setattr(matrix, "BrowserPathClient", _rejecting_client(record, decisions))
+    monkeypatch.setattr(matrix, "_assert_history_roundtrip", lambda *args, **kwargs: None)
+    monkeypatch.setattr(matrix, "source_identity", lambda: {"ai": {"head": "test-source"}})
+    monkeypatch.setattr(matrix, "build_cases", lambda *args: [REJECT_CASE])
+    monkeypatch.setattr(matrix, "dotenv_values", lambda *args: {
+        "ACCEPTANCE_EMAIL": "operator@example.invalid", "ACCEPTANCE_PASSWORD": "fixture-only"})
+    monkeypatch.setattr(matrix, "discover_fixtures", lambda *args: None)
+    monkeypatch.setattr(matrix, "atlassian_admin_configured", lambda: False)
+    path = tmp_path / "report.json"
+    monkeypatch.setattr(matrix.sys, "argv", ["tool_matrix", "--report", str(path), "--only", "change"])
+    assert matrix.main() == (0 if passes else 1)
+    row = json.loads(path.read_text())["results"]["change"]
+    assert row["verdict"] == ("pass" if passes else "fail")
+    assert decisions == ["reject"]
+
+
+def test_the_vm_profile_cases_take_their_image_and_profile_from_the_runs_own_read():
+    # Live, 1 Dec 2026: "Create a network-dash VM" was refused because its image was not stored yet,
+    # and a stored image can never be proposed for download. The read case runs first and names an
+    # image the node lacks (the smallest) and a profile whose image is stored.
+    cases = matrix.build_cases("10191234", "FIX")
+    order = [case[0] for case in cases]
+    prompts = {case[0]: case[2] for case in cases}
+    assert order.index("proxmox-vm-profiles") < order.index("proxmox-image-download") \
+        < order.index("proxmox-vm-create")
+    assert "{proxmox_unstored_image}" in prompts["proxmox-image-download"]
+    assert "{proxmox_ready_profile}" in prompts["proxmox-vm-create"]
+    read = {"ok": True, "status": "success", "data": {
+        "images": [{"image": "fedora-cloud-45", "stored": False, "size_bytes": 600},
+                   {"image": "ubuntu-26.04-cloud", "stored": False, "size_bytes": 800},
+                   {"image": "opnsense-26.7", "stored": True, "size_bytes": 500},
+                   {"image": "kali-2026.3-installer", "stored": False, "size_bytes": 5000}],
+        "profiles": [{"profile": "ai-server", "image": "fedora-cloud-45"},
+                     {"profile": "network-dash", "image": "opnsense-26.7"}]}}
+    context = {}
+    matrix.record_created("proxmox_vm_profiles", read, context)
+    assert context == {"proxmox_unstored_image": "fedora-cloud-45", "proxmox_ready_profile": "network-dash"}
+    # Nothing stored: no profile can be created; everything stored: nothing can be downloaded. Each
+    # missing value leaves its case skipped, never pointed at something else.
+    for image in read["data"]["images"]:
+        image["stored"] = False
+    matrix.record_created("proxmox_vm_profiles", read, context)
+    assert context == {"proxmox_unstored_image": "opnsense-26.7"}
+    for image in read["data"]["images"]:
+        image["stored"] = True
+    matrix.record_created("proxmox_vm_profiles", read, context)
+    assert context == {"proxmox_ready_profile": "ai-server"}

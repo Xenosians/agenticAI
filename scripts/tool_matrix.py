@@ -39,6 +39,7 @@ from scripts.cross_repo_acceptance import (  # noqa: E402
     AcceptanceFailure,
     BrowserPathClient,
     _assert_history_roundtrip,
+    _assert_rejection_execution,
     _tool_arguments,
     _tool_name,
 )
@@ -267,9 +268,11 @@ def build_cases(run: str, project: str, pool: str | None = None) -> list[tuple[s
         # rejected, so an acceptance run never fetches gigabytes or builds a VM on the owner's node.
         ("proxmox-vm-profiles", "proxmox_vm_profiles", "Which VM profiles can Janus create on node {proxmox_node}?",
          None),
+        # The read names an image the node lacks and a profile whose image is stored (record_created).
         ("proxmox-image-download", "proxmox_image_download",
-         "Download the opnsense-26.7 image to node {proxmox_node}.", "reject"),
-        ("proxmox-vm-create", "proxmox_vm_create", "Create a network-dash VM on node {proxmox_node}.", "reject"),
+         "Download the {proxmox_unstored_image} image to node {proxmox_node}.", "reject"),
+        ("proxmox-vm-create", "proxmox_vm_create",
+         "Create a {proxmox_ready_profile} VM on node {proxmox_node}.", "reject"),
     ]
 
 
@@ -432,6 +435,24 @@ def record_created(tool: str, tool_result: dict, context: dict) -> None:
         context["proxmox_restored_vmid"] = new_vmid
     if tool == "proxmox_backup_now" and isinstance(tool_result.get("volume"), str):
         context["proxmox_backup_volume"] = tool_result["volume"]
+    # --- VM profiles (1 Dec 2026): a stored image is never proposed for download and a profile VM needs
+    # its image stored, so the run's own read names the smallest image the node lacks and the first
+    # profile whose image it has. A missing one leaves its case skipped, never pointed elsewhere. ---
+    if tool == "proxmox_vm_profiles":
+        data = tool_result.get("data") if isinstance(tool_result.get("data"), dict) else {}
+        images = [row for row in data.get("images") or []
+                  if isinstance(row, dict) and isinstance(row.get("image"), str)]
+        stored = {row["image"] for row in images if row.get("stored") is True}
+        context.pop("proxmox_unstored_image", None)
+        context.pop("proxmox_ready_profile", None)
+        missing = sorted((row for row in images if row.get("stored") is not True),
+                         key=lambda row: row["size_bytes"] if type(row.get("size_bytes")) is int else 2**63)
+        if missing:
+            context["proxmox_unstored_image"] = missing[0]["image"]
+        ready = [row["profile"] for row in data.get("profiles") or []
+                 if isinstance(row, dict) and isinstance(row.get("profile"), str) and row.get("image") in stored]
+        if ready:
+            context["proxmox_ready_profile"] = ready[0]
 
 
 def confirmation_for(job: dict) -> str | None:
@@ -840,6 +861,7 @@ def main() -> int:
                         raise AcceptanceFailure(f"expected an approval proposal, got {terminal.get('status')}")
                     if _tool_name(terminal) != tool:
                         raise AcceptanceFailure(f"proposed {_tool_name(terminal)} instead of {tool}")
+                    proposed = terminal
                     if approve == "reject":
                         terminal = client.reject_job(job["job_id"])
                     else:
@@ -864,12 +886,20 @@ def main() -> int:
                 elif unset:
                     row["verdict"] = "not_configured"
                     row["reason"] = unset
+                elif approve == "reject":
+                    # A rejected proposal never runs, so it has no tool result (live, 1 Dec 2026): its
+                    # evidence is the job ending denied with this proposal's rejection on record and
+                    # nothing executed.
+                    _assert_rejection_execution(proposed, terminal, {"expected_post_rejection_status": ["denied"]})
+                    row["provider"] = "not run: the proposal was rejected"
+                    row["verdict"] = "pass"
+                    row.pop("reason", None)
                 elif terminal.get("status") not in TERMINAL_OK or not ok:
                     raise AcceptanceFailure(f"status={terminal.get('status')} {detail}")
                 else:
                     row["verdict"] = "pass"
                     row.pop("reason", None)
-                if row["verdict"] == "pass":
+                if row["verdict"] == "pass" and approve != "reject":
                     record_created(tool, worker["tool_result"], context)
             except Exception as exc:  # record and continue with the next tool
                 row["verdict"] = "fail"
