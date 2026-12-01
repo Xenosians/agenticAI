@@ -2125,6 +2125,35 @@ async def reject(approval_id: str, request: Request) -> dict:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+@app.get(
+    "/v1/approvals/{approval_id}",
+    response_model=ApprovalProtocolResponse,
+    response_model_exclude_unset=True,
+)
+async def approval_outcome(approval_id: str, request: Request) -> dict:
+    """The durable outcome of an approval already decided, read only (1 Dec 2026).
+
+    Phoenix gives an approval call 300 s; a long approved change (an image download) can outlast that, so
+    Phoenix records ``outcome_unknown`` while the AI finishes and stores the real outcome. This read lets
+    Phoenix reconcile from the AI's durable record. It never decides, claims or executes: a pending approval
+    has no outcome and is refused (409); an unknown one is 404.
+    """
+    from agent.approvals import _durable_decision_result
+    from api.extensions import require_internal
+    require_internal(request)
+    runtime = require_ready_runtime(request)
+    approval = runtime.approvals.store.get(approval_id)
+    if approval is None:
+        raise HTTPException(status_code=404, detail="Approval not found.")
+    approval_result = _durable_decision_result(approval)
+    if approval_result is None:
+        raise HTTPException(status_code=409, detail="The approval has not been decided yet.")
+    try:
+        return build_approval_protocol_payload(approval_id, approval_result)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @app.get("/v1/integrations")
 async def integration_status(request: Request):
     # Setup readiness from configuration (FR-081); never a provider check.

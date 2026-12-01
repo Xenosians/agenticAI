@@ -169,3 +169,44 @@ def test_openapi_declares_rejection_as_a_processed_typed_outcome():
     properties = schema["components"]["schemas"]["ApprovalProtocolResponse"]["properties"]
     assert "rejected" in properties["execution_status"]["enum"]
     assert "rejected" in properties["approval_status"]["enum"]
+
+
+# ---- reading a decided approval's durable outcome (live, 1 Dec 2026) ----------------------------------------
+# Phoenix waits 300 s for an approval call; an approved 0.6-0.8 GB image download took 5-6 minutes, so Phoenix
+# recorded "outcome_unknown" although the AI finished it ("approved", verified). Phoenix must be able to read
+# that durable outcome later: a read that never decides, claims or executes anything.
+
+@pytest.mark.parametrize("decision", [None, "approve"])
+def test_a_decided_approval_outcome_can_be_read_without_running_anything(approval_api, decision):
+    client, store, mcp = approval_api
+    if decision is not None:
+        assert client.post(f"/v1/approvals/decision/{decision}", headers=HEADERS).status_code == 200
+    calls_before = list(mcp.calls)
+    read = client.get("/v1/approvals/decision", headers=HEADERS)
+    if decision is None:
+        # A pending approval has no outcome yet: reading it says so and never approves it.
+        assert read.status_code == 409
+        assert store.get("decision").status == "pending"
+    else:
+        assert read.status_code == 200
+        assert read.json() == {**client.post("/v1/approvals/decision/approve", headers=HEADERS).json(),
+                               "replayed": True}
+        assert read.json()["execution_status"] == "succeeded" and read.json()["approval_status"] == "approved"
+    assert mcp.calls == calls_before
+
+
+def test_an_unresolved_or_failed_outcome_reads_as_it_is_recorded(approval_api):
+    client, store, mcp = approval_api
+    assert store.claim_for_execution("decision")
+    store.record_execution_result("decision", {"ok": False, "status": "outcome_unknown", "error": "no answer"})
+    read = client.get("/v1/approvals/decision", headers=HEADERS)
+    assert read.status_code == 200
+    assert (read.json()["execution_status"], read.json()["approval_status"]) == ("unresolved", "executing")
+    assert mcp.calls == []
+
+
+@pytest.mark.parametrize("headers", [{}, {"x-internal-token": "wrong-token"}])
+def test_reading_an_outcome_needs_internal_auth(approval_api, headers):
+    client, _store, _mcp = approval_api
+    assert client.get("/v1/approvals/decision", headers=headers).status_code == 401
+    assert client.get("/v1/approvals/missing", headers=HEADERS).status_code == 404
