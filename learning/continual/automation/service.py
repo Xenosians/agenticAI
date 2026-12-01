@@ -1019,10 +1019,11 @@ class ContinualAutomationService:
     async def _run_specialist_cycle(
         self,
     ) -> SpecialistCycleResult | None:
+        resident = self._resident_models()
         try:
             result = await self._specialists().run_cycle()
         finally:
-            await self._rewarm_serving_model()
+            await self._rewarm_serving_model(resident)
         if result is None:
             return None
         self._latest_specialist_cycle = {
@@ -1042,19 +1043,38 @@ class ContinualAutomationService:
             self._last_activity = time.monotonic()
         return result
 
+    def _resident_models(
+        self,
+    ) -> list[str]:
+        """The models serving holds now; a cycle unloads them, and they are warmed again after it."""
+        loaded = getattr(self.runtime.model_manager, "list_loaded_models", None)
+        try:
+            return list(loaded()) if callable(loaded) else []
+        except Exception:
+            return []
+
     async def _rewarm_serving_model(
         self,
+        resident: list[str] | None = None,
     ) -> None:
-        try:
-            await self.runtime.inference.warm(
-                self.runtime.settings.hub_model_key,
-                stage=InferenceStage.CONTROL_ROUTING,
-            )
-        except Exception as exc:
-            print(
-                "[CONTINUAL] production model rewarm failed "
-                f"error={exc!r}"
-            )
+        """Warm the hub, then every other model that was resident before the cycle (live 1 Dec 2026: a
+        specialist's first request after an idle cycle waited 63.8 s for its model to load again)."""
+        hub = self.runtime.settings.hub_model_key
+        for model_key in [hub, *(key for key in resident or [] if key != hub)]:
+            try:
+                await self.runtime.inference.warm(
+                    model_key,
+                    stage=(
+                        InferenceStage.CONTROL_ROUTING
+                        if model_key == hub
+                        else InferenceStage.SPECIALIST_REASONING
+                    ),
+                )
+            except Exception as exc:
+                print(
+                    "[CONTINUAL] production model rewarm failed "
+                    f"model={model_key} error={exc!r}"
+                )
 
     async def run_cycle(
         self,

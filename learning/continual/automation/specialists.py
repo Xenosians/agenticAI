@@ -63,7 +63,10 @@ WEIGHT_SUFFIXES = (".safetensors", ".bin")
 # What an idle cycle asks of the worker: the recipe with which the worker took the access specialist
 # from 0 to 13 of 13 held-out cases on a 6 GiB laptop GPU. ``max_length`` is a floor, not a cut: the worker
 # raises it to fit the longest prompt and answer (up to its own ceiling) and reports the effective value.
-WORKER_STAGES = ("sft", "dpo")
+# merge: the newest finished adapters of the same base are combined (TIES) before SFT when at least two
+# exist; build_specialist_job drops the stage otherwise. The worker gate keeps a stage only when it beats
+# the one before it, so a merge that does not help never reaches SFT.
+WORKER_STAGES = ("merge", "sft", "dpo")
 WORKER_RECIPE = {"sft": {"epochs": 4, "max_length": 1536}, "dpo": {"max_length": 1536}}
 WORKER_POLL_SECONDS = 0.5
 # How long a worker asked to stop may take to reach its next step, case or pause before it is killed.
@@ -89,9 +92,13 @@ class SpecialistTarget:
     external_sft_jsonl: tuple[Path, ...] = field(default=())
 
     def fingerprint(self, *, catalog: str) -> str:
-        """Everything the candidate is trained from: reviewed examples, extra files, tools, prompt."""
+        """Everything the candidate is trained from: reviewed examples, extra files, reviewed refusals
+        (learning/boundary_training.py), tools, prompt."""
+        from learning.boundary_training import boundary_file
+
         digest = hashlib.sha256()
-        for path in (self.config_path, *self.external_sft_jsonl):
+        refusals = boundary_file(self.config_path)
+        for path in (self.config_path, *self.external_sft_jsonl, *([refusals] if refusals.is_file() else [])):
             digest.update(path.name.encode())
             digest.update(hashlib.sha256(path.read_bytes()).digest())
         digest.update(catalog.encode())
@@ -428,7 +435,7 @@ def train_candidate(*, target: SpecialistTarget, output_root: Path, between_step
     job_id = f"{target.name}-{stamp}"
     folder = build_specialist_job(target, profiles=model_profiles(), directory=output_root / "jobs" / job_id,
                                   stages=WORKER_STAGES, stamp=stamp, device="cuda",
-                                  settings={**WORKER_RECIPE, "limits": limits})
+                                  settings={**WORKER_RECIPE, "limits": limits}, earlier_runs=output_root / "runs")
     transport = local_transport(output_root)
     try:
         transport.send(folder, job_id)
@@ -727,7 +734,7 @@ class SpecialistIdleTrainer:
         folder = build_specialist_job(target, profiles=model_profiles(), directory=output_root / "jobs" / job_id,
                                       stages=WORKER_STAGES, stamp=stamp, device=worker.device,
                                       settings={**WORKER_RECIPE, "threads": worker.threads},
-                                      base_by_reference=worker.kind == "kaggle")
+                                      base_by_reference=worker.kind == "kaggle", earlier_runs=output_root / "runs")
         try:
             self._install_worker(transport)
             transport.send(folder, job_id)

@@ -452,9 +452,10 @@ class FakeWorker:
 def train_with(tmp_path, monkeypatch, worker, *, between_steps=lambda: None):
     jobs = []
 
-    def build_job(target, *, profiles, directory, stages, stamp, device, settings):
+    def build_job(target, *, profiles, directory, stages, stamp, device, settings, earlier_runs=None):
         jobs.append({"target": target.name, "stages": tuple(stages), "device": device, "settings": settings,
-                     "directory": Path(directory), "stamp": stamp, "profiles": profiles})
+                     "directory": Path(directory), "stamp": stamp, "profiles": profiles,
+                     "earlier_runs": earlier_runs})
         Path(directory).mkdir(parents=True)
         (Path(directory) / "job.json").write_text("{}", encoding="utf-8")
         return directory
@@ -480,7 +481,8 @@ def test_the_one_portable_worker_trains_the_candidate_in_its_own_process(tmp_pat
     worker = FakeWorker(tmp_path / "work" / "account", result={"outcome": "trained", "final_stage": "sft"})
     manifest, jobs = train_with(tmp_path, monkeypatch, worker)
     [job] = jobs
-    assert (job["target"], job["stages"], job["device"]) == ("account", ("sft", "dpo"), "cuda")
+    assert (job["target"], job["stages"], job["device"]) == ("account", ("merge", "sft", "dpo"), "cuda")
+    assert job["earlier_runs"] == tmp_path / "work" / "account" / "runs"   # merge's candidates, same base only
     assert job["profiles"] is MODEL_PROFILES
     # The worker shares this machine: the idle cycle's breathing room travels with the job.
     assert job["settings"]["limits"] == {"step_pause_seconds": 2.0, "gpu_memory_fraction": 0.85}
@@ -809,9 +811,10 @@ TRAINER = specialists_module.RemoteWorker(name="janus-trainer", kind="proxmox", 
 def remote_trainer(tmp_path, monkeypatch, remote, *, weights_gib=0.9, evaluate=None):
     jobs = []
 
-    def build_job(target, *, profiles, directory, stages, stamp, device, settings, base_by_reference=False):
+    def build_job(target, *, profiles, directory, stages, stamp, device, settings, base_by_reference=False,
+                  earlier_runs=None):
         jobs.append({"target": target.name, "device": device, "settings": settings, "stages": tuple(stages),
-                     "base_by_reference": base_by_reference})
+                     "base_by_reference": base_by_reference, "earlier_runs": earlier_runs})
         Path(directory).mkdir(parents=True)
         return directory
 
@@ -837,8 +840,9 @@ def test_a_job_that_fits_the_proxmox_trainer_is_dispatched_there_without_the_loc
     runtime.gpu_scheduler = None                     # dispatching needs neither the GPU nor an idle machine
     result = asyncio.run(idle.tend_remote())
     assert (result.specialist, result.outcome) == ("account", "dispatched")
-    assert jobs == [{"target": "account", "device": "cpu", "stages": ("sft", "dpo"),
-                     "settings": {**specialists_module.WORKER_RECIPE, "threads": 4}, "base_by_reference": False}]
+    assert jobs == [{"target": "account", "device": "cpu", "stages": ("merge", "sft", "dpo"),
+                     "settings": {**specialists_module.WORKER_RECIPE, "threads": 4}, "base_by_reference": False,
+                     "earlier_runs": tmp_path / "work" / "account" / "runs"}]
     assert remote.calls == ["busy", "install", "send", "start"]
     assert unloaded == []
     last = idle.store.last(idle.targets[0])
@@ -1059,8 +1063,9 @@ def test_what_fits_nowhere_else_goes_to_kaggle_with_its_base_named_by_reference(
     assert (first.specialist, first.outcome, first.reason) == ("account", "dispatched", "janus-trainer")
     second = asyncio.run(idle.tend_remote())
     assert (second.specialist, second.outcome, second.reason) == ("operations", "dispatched", "kaggle")
-    assert jobs[-1] == {"target": "operations", "device": "cuda", "stages": ("sft", "dpo"),
-                        "settings": {**specialists_module.WORKER_RECIPE, "threads": 4}, "base_by_reference": True}
+    assert jobs[-1] == {"target": "operations", "device": "cuda", "stages": ("merge", "sft", "dpo"),
+                        "settings": {**specialists_module.WORKER_RECIPE, "threads": 4}, "base_by_reference": True,
+                        "earlier_runs": tmp_path / "work" / "operations" / "runs"}
     assert kaggle.calls == ["busy", "install", "send", "start"]
     assert idle.store.last(idle.targets[1])["worker"] == "kaggle"
     # The laptop trains neither: the 3B base is not its to train, and the trainer has the 0.5B one.
@@ -1095,3 +1100,18 @@ def test_the_kaggle_worker_file_and_its_private_token_file(tmp_path):
                                 "threads": 4, "gpu_gib": 14, "token_file": str(token)}))
     assert specialists_module.load_kaggle_worker(path) is None
     assert specialists_module.load_kaggle_worker(None) is None
+
+
+def test_the_reviewed_refusals_are_part_of_what_a_candidate_is_trained_from(tmp_path):
+    """Adding or changing a specialist's reviewed refusals (boundary/<name>.json) trains it again."""
+    config = tmp_path / "account.json"
+    config.write_text("{}", encoding="utf-8")
+    target = SpecialistTarget(name="account", config_path=config, specialist="account-specialist",
+                              agent_definition=Path("agents/account.md"), base_model_key="small",
+                              candidate_model_key="small-trained")
+    before = target.fingerprint(catalog="c")
+    (tmp_path / "boundary").mkdir()
+    (tmp_path / "boundary" / "account.json").write_text('{"examples": []}', encoding="utf-8")
+    added = target.fingerprint(catalog="c")
+    (tmp_path / "boundary" / "account.json").write_text('{"examples": [1]}', encoding="utf-8")
+    assert len({before, added, target.fingerprint(catalog="c")}) == 3

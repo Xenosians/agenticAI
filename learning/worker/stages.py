@@ -32,7 +32,7 @@ from .loading import (NotAdmitted, admitted_load, fetch_dataset, fetch_model, lo
                       lora_targets, own_output, require_admissions)
 from .loss import answer_only_preference_trainer, answer_only_trainer
 from .prompts import encode_prompt, render_prompt, tokenizes_messages_itself
-from .scoring import score_case, tool_call_reward
+from .scoring import heldout_metrics, parse_calls, score_case, tool_call_reward
 
 FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 
@@ -181,6 +181,14 @@ def choose_dtype(*, device: str, precision: str, capability: tuple[int, int] | N
     if precision == "bf16":
         return "bf16"
     return "bf16" if capability is not None and capability[0] >= 8 else "fp16"
+
+
+def _is_call(text: str) -> bool:
+    """True when ``text`` is at least one well-formed tool call (Janus's parser rules)."""
+    try:
+        return bool(parse_calls(text.strip()))
+    except ValueError:
+        return False
 
 
 def trainable_in_fp32(model) -> int:
@@ -346,13 +354,15 @@ class Run:
             self.check_stop()
             budget = case.get("max_new_tokens") or self.job.evaluation.max_new_tokens
             results.append(score_case(case, self.generate(model, case["prompt_messages"], budget)))
+        metrics = heldout_metrics(results)
         report = {"label": label, "passed": sum(item["passed"] for item in results), "total": len(results),
                   "cases_sha256": self.cases_sha256, "needs_host_policy": sum(item["needs_host_policy"]
                                                                             for item in results),
-                  "cases": results}
+                  "metrics": metrics, "cases": results}
         (self.output / "evaluations").mkdir(parents=True, exist_ok=True)
         (self.output / "evaluations" / f"{label}.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-        return {key: report[key] for key in ("passed", "total", "cases_sha256", "needs_host_policy")}
+        return {**{key: report[key] for key in ("passed", "total", "cases_sha256", "needs_host_policy")},
+                **{key: metrics[key] for key in ("precision", "recall", "f1", "refusal_recall")}}
 
     # -- stages ---------------------------------------------------------------------------------------------
 
@@ -592,10 +602,20 @@ class Run:
         model = self.with_adapter(current, trainable=False)
         model.eval()
         pairs = []
-        for row in sft_rows(train_path):
+        rows = sft_rows(train_path)
+        # Refusal rows first: a model that answers every tool prompt right may still call a tool for a request
+        # it must refuse (developer-shell, 1 Dec 2026: 1 mined pair). Any call there is a rejected answer.
+        rows = [row for row in rows if not _is_call(row["chosen"])] + [row for row in rows if _is_call(row["chosen"])]
+        for row in rows:
             self.check_stop()
             produced = self.generate(model, row["prompt_messages"], self.job.evaluation.max_new_tokens)
-            if produced.strip() and tool_call_reward(row["chosen"], produced) < 1.0:
+            if not produced.strip() or produced.strip() == row["chosen"].strip():
+                continue
+            if _is_call(row["chosen"]):
+                wrong = tool_call_reward(row["chosen"], produced) < 1.0
+            else:
+                wrong = _is_call(produced)          # a refusal answered with a call
+            if wrong:
                 pairs.append(row | {"rejected": produced})
             if len(pairs) >= limit:
                 break
@@ -734,11 +754,12 @@ class Run:
             outcome = {"stage": name, **outcome, "seconds": round(time.monotonic() - started, 1)}
             if outcome["ran"]:
                 verdict = gate.judge(stage=name, passed=outcome["passed"], total=outcome["total"],
-                                     previous=previous, cases_sha256=self.cases_sha256)
+                                     previous=previous, cases_sha256=self.cases_sha256, f1=outcome.get("f1"))
                 outcome |= {"kept": verdict["kept"], "reason": verdict["reason"]}
                 if verdict["kept"]:
                     current, previous = outcome["adapter"], {"passed": outcome["passed"], "total": outcome["total"],
-                                                             "cases_sha256": self.cases_sha256}
+                                                             "cases_sha256": self.cases_sha256,
+                                                             "f1": outcome.get("f1")}
                 outcome["adapter"] = Path(outcome["adapter"]).relative_to(self.output).as_posix()
             else:
                 outcome["kept"] = False

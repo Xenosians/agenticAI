@@ -87,6 +87,32 @@ ModelProfileResolver = Callable[
 ]
 
 
+REFUSAL_PREFIX = "I can't do that"
+REFUSAL_MAX_CHARS = 400
+
+
+def worker_refusal(
+    response: str,
+) -> str | None:
+    """A worker's refusal in words (the worker prompt's REFUSALS rule): one
+    line that starts with "I can't do that" and holds no call. Anything else
+    that is not a call stays a parse error."""
+
+    text = (
+        response or ""
+    ).strip()
+
+    if (
+        not text.startswith(REFUSAL_PREFIX)
+        or "\n" in text
+        or len(text) > REFUSAL_MAX_CHARS
+        or "[" in text
+        or "{" in text
+    ):
+        return None
+
+    return text
+
 class AgentRuntime:
     """
     Executes specialist tasks.
@@ -316,6 +342,45 @@ class AgentRuntime:
             )
 
         except ValueError as exc:
+
+            refusal = worker_refusal(
+                response
+            )
+
+            if refusal is not None:
+
+                # The worker prompt's REFUSALS rule: one sentence, no call.
+                # Nothing runs; the specialist's own reason is the answer.
+                print(
+                    "[WORKER] Specialist refused "
+                    f"agent='{agent.name}'"
+                )
+
+                return (
+                    AgentResult(
+                        task_id=(
+                            task.task_id
+                        ),
+
+                        agent_name=(
+                            task.agent_name
+                        ),
+
+                        status="denied",
+
+                        answer=(
+                            refusal
+                        ),
+
+                        raw_model_output=(
+                            response
+                        ),
+
+                        outcome_code=(
+                            "worker_refused"
+                        ),
+                    )
+                )
 
             print(
                 "[WORKER] Tool-call parse failed "

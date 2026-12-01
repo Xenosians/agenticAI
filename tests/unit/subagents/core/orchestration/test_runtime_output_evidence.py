@@ -377,3 +377,22 @@ def test_multiple_calls_preserve_complete_validated_call_set(
         gateway.calls
         == []
     )
+
+
+def test_a_worker_refusal_in_words_is_a_denial_with_its_reason_and_runs_nothing():
+    """The worker prompt (REFUSALS) has a specialist answer a request to destroy everything, reveal a secret,
+    bypass a control or harm someone with one sentence starting "I can't do that:" and no call. That is the
+    specialist's refusal, reported as a denial with its own words, not a parse error, and nothing runs."""
+    raw = "I can't do that: passwords are never revealed."
+    runtime, gateway = build_runtime(raw)
+    result = run_account(runtime)
+    assert (result.status, result.outcome_code) == ("denied", "worker_refused")
+    assert result.answer == raw and result.raw_model_output == raw
+    assert result.proposed_tool is None and gateway.calls == []
+
+
+def test_prose_that_is_not_a_refusal_is_still_a_parse_error():
+    runtime, gateway = build_runtime("I can't decide, maybe account_status?\nOr not.")
+    result = run_account(runtime)
+    assert (result.status, result.outcome_code) == ("error", "tool_parse_error")
+    assert gateway.calls == []

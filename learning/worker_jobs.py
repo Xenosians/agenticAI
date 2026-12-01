@@ -145,6 +145,16 @@ def _external_rows(target) -> list[dict[str, Any]]:
     return [{"prompt_messages": record["prompt_messages"], "chosen": record["chosen"]} for record in records]
 
 
+def _boundary_rows(target, system_prompt: str) -> list[dict[str, Any]]:
+    """The specialist's reviewed refusals (learning/boundary_training.py) as rows with the runtime prompt; the
+    semantic context offers no tool, as for the held-out boundary cases."""
+    from learning.boundary_training import boundary_rows
+
+    return boundary_rows(target.config_path, system_prompt=system_prompt,
+                         semantic_context={"allowed_tools": [], "allowed_arguments": {}, "forbidden_tools": [],
+                                           "forbidden_arguments": {}})
+
+
 def _same_base(serving, base_profile) -> bool:
     """The serving adapter can be the worker's baseline only on the same base weights and backend."""
     try:
@@ -195,13 +205,106 @@ def pinned_reference(base: Path) -> dict | None:
     return {"source": "huggingface", "name": repository, "revision": revision}
 
 
+MERGE_ADAPTERS = 3   # the newest finished adapters of the same base a job merges (TIES) before SFT
+
+
+def earlier_adapters(runs: Path | None, base: Path, *, limit: int = MERGE_ADAPTERS) -> list[Path]:
+    """The newest finished runs' ``final`` adapters trained on ``base`` (same weights folder), newest first.
+
+    Weight-space modelling (owner, 1 Dec 2026): earlier candidates that each learned something are combined
+    before the next run trains; the worker's gate keeps the merge only when it beats the serving specialist.
+    """
+    if runs is None or not Path(runs).is_dir():
+        return []
+    found, modules = [], None
+    for final in sorted(Path(runs).glob("*/final"), key=lambda path: path.parent.name, reverse=True):
+        try:
+            config = json.loads((final / "adapter_config.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if str(config.get("peft_type") or "LORA").upper() != "LORA" or not any(final.glob("adapter_model.*")):
+            continue
+        if not _trained_on(str(config.get("base_model_name_or_path") or ""), Path(base), final.parent.name,
+                           final):
+            continue
+        targets = config.get("target_modules")
+        targets = json.dumps(sorted(targets) if isinstance(targets, list) else targets)
+        if modules is None:
+            modules = targets
+        if targets != modules:      # TIES combines the same modules; another layout belongs to another merge
+            continue
+        found.append(final)
+        if len(found) >= limit:
+            break
+    return found
+
+
+def _trained_on(recorded: str, base: Path, run_name: str, final: Path) -> bool:
+    """Whether an adapter whose config names ``recorded`` as its base was trained on ``base``.
+
+    Where it trained decides the path it recorded: the base folder itself (this machine), the Hugging Face
+    snapshot of the base's pinned commit (Kaggle fetches a base by reference), or the run's own job folder
+    (a base that travelled with the job to the trainer). The job folder names no model, so there the
+    adapter's layer shapes must fit ``base`` too (see _shapes_fit).
+    """
+    if not recorded:
+        return False
+    try:
+        if os.path.samefile(recorded, base):
+            return True
+    except OSError:
+        pass
+    text = recorded.replace("\\", "/").rstrip("/")
+    try:
+        provenance = json.loads((Path(base) / "acquisition-provenance.json").read_text(encoding="utf-8"))
+        repository, revision = str(provenance["repository"]), str(provenance["revision"])
+    except (OSError, ValueError, KeyError, TypeError):
+        repository = revision = ""
+    if repository and COMMIT.match(revision) and \
+            text.endswith(f"models--{repository.replace('/', '--')}/snapshots/{revision}"):
+        return True
+    return text.split("/")[-3:] == ["jobs", run_name, "base"] and _shapes_fit(final, Path(base))
+
+
+def _shapes_fit(final: Path, base: Path) -> bool:
+    """The adapter's LoRA factors match ``base``'s hidden size and layer count (safetensors header only)."""
+    import struct
+
+    try:
+        shape = json.loads((base / "config.json").read_text(encoding="utf-8"))
+        shape = shape.get("text_config", shape)
+        hidden, layers = int(shape["hidden_size"]), int(shape["num_hidden_layers"])
+        with (final / "adapter_model.safetensors").open("rb") as handle:
+            length = struct.unpack("<Q", handle.read(8))[0]
+            if not 0 < length <= 64 * 1024 * 1024:
+                return False
+            header = json.loads(handle.read(length))
+    except (OSError, ValueError, KeyError, TypeError, struct.error):
+        return False
+    seen_layers = set()
+    for name, entry in header.items():
+        if name == "__metadata__" or not isinstance(entry, dict):
+            continue
+        match = re.search(r"\.layers\.(\d+)\.", name)
+        if match:
+            seen_layers.add(int(match.group(1)))
+        dims = entry.get("shape") or []
+        if name.endswith(("o_proj.lora_B.weight", "down_proj.lora_B.weight")) and dims[:1] != [hidden]:
+            return False
+        if name.endswith(("q_proj.lora_A.weight", "gate_proj.lora_A.weight")) and dims[1:] != [hidden]:
+            return False
+    return bool(seen_layers) and max(seen_layers) + 1 == layers
+
+
 def build_specialist_job(target, *, profiles: dict, directory: Path, stages=("sft", "dpo"),
                          stamp: str | None = None, device: str = "auto", settings: dict | None = None,
-                         base_by_reference: bool = False) -> Path:
+                         base_by_reference: bool = False, earlier_runs: Path | None = None) -> Path:
     """Write a worker job folder for one specialist; nothing is written when an admission is refused.
 
     ``base_by_reference`` (a remote GPU with internet, e.g. Kaggle): a base proven identical to a pinned public
     commit is named by that commit and fetched there, instead of travelling in every upload.
+    ``earlier_runs``: the specialist's run folder; with ``merge`` in ``stages`` the newest finished adapters of
+    the same base travel in ``adapters/`` for the merge stage, which is dropped when fewer than two exist.
     """
     unknown = [stage for stage in stages if stage not in STAGES]
     if unknown:
@@ -209,6 +312,9 @@ def build_specialist_job(target, *, profiles: dict, directory: Path, stages=("sf
     base_profile = profiles.get(target.base_model_key)
     if base_profile is None or base_profile.model_path is None:
         raise ValueError(f"{target.name}: the base model {target.base_model_key} has no local weights")
+    merge_from = earlier_adapters(earlier_runs, Path(base_profile.model_path)) if "merge" in stages else []
+    if "merge" in stages and len(merge_from) < 2:
+        stages, merge_from = tuple(stage for stage in stages if stage != "merge"), []
     # register_candidate_profile serves a new candidate with a copy of the BASE profile, so the base
     # profile's backend decides how its prompts are rendered.
     template_options = serving_template_options(base_profile)
@@ -224,8 +330,11 @@ def build_specialist_job(target, *, profiles: dict, directory: Path, stages=("sf
     try:
         system_prompt = _system_prompt(target, base_profile)
         _build_corpus(target, staging / "corpus")
-        train = _training_rows(staging / "corpus", system_prompt, "train") + _external_rows(target)
-        validation = _training_rows(staging / "corpus", system_prompt, "validation")
+        refusals = _boundary_rows(target, system_prompt)
+        train = (_training_rows(staging / "corpus", system_prompt, "train") + _external_rows(target)
+                 + [row for index, row in enumerate(refusals) if index % 5])
+        validation = (_training_rows(staging / "corpus", system_prompt, "validation")
+                      + [row for index, row in enumerate(refusals) if not index % 5])
         _write_jsonl(staging / "data" / "train.jsonl", train)
         _write_jsonl(staging / "data" / "validation.jsonl", validation)
         _write_jsonl(staging / "data" / "heldout.jsonl", specialist_heldout_rows(target, system_prompt=system_prompt))
@@ -235,6 +344,8 @@ def build_specialist_job(target, *, profiles: dict, directory: Path, stages=("sf
             _link_or_copy(Path(base_profile.model_path), staging / "base")
         if serving_adapter is not None:
             _link_or_copy(serving_adapter, staging / "serving-adapter")
+        for adapter in merge_from:
+            _link_or_copy(adapter, staging / "adapters" / adapter.parent.name)
         job: dict[str, Any] = {
             "schema": "janus-training-job.v1", "job_id": f"{target.name}-{stamp or _stamp()}",
             "role": "specialist", "model": reference or {"source": "local", "path": "base"},
@@ -253,7 +364,8 @@ def build_specialist_job(target, *, profiles: dict, directory: Path, stages=("sf
         sources = {"local:base": Path(base_profile.model_path), parsed.model.key(): Path(base_profile.model_path),
                    "local:data": staging / "data",
                    "local:data/heldout.jsonl": staging / "data" / "heldout.jsonl",
-                   "local:serving-adapter": serving_adapter}
+                   "local:serving-adapter": serving_adapter,
+                   "local:adapters": staging / "adapters" if merge_from else None}
         job["admissions"] = [{"artifact": artifact,
                               "receipt_sha256": _admit(artifact, {"specialist": target.specialist,
                                                                   "source": str(sources.get(artifact) or "")})}

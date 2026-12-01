@@ -398,3 +398,19 @@ def test_the_folders_synced_are_the_configured_local_profiles_and_finished_runs(
     folders = service._model_folders()
     assert set(folders) == {"Qwen3-0.6B", "Unused-Base", "runs/access/access-1"}
     assert folders["runs/access/access-1"] == final
+
+
+def test_after_training_every_model_that_was_resident_is_warmed_again_not_only_the_hub(tmp_path, monkeypatch):
+    """Live 1 Dec 2026: a specialist's first request after an idle cycle took 63.8 s for 18 tokens, because
+    training unloaded it and only the hub was warmed again. Every model resident before the cycle is."""
+    service, runtime, specialists = build(tmp_path, monkeypatch, results=[finished()])
+    warmed = []
+
+    async def warm(model_key, *, stage):
+        warmed.append(model_key)
+
+    runtime.inference.warm = warm
+    runtime.model_manager = SimpleNamespace(unload_all=lambda: [],
+                                            list_loaded_models=lambda: ["hub-main", "networking-func-trained"])
+    asyncio.run(service.run_cycle())
+    assert warmed == ["hub-main", "networking-func-trained"]

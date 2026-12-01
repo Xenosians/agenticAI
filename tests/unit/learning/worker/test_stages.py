@@ -361,6 +361,36 @@ def test_dpo_mines_the_models_own_wrong_answers_as_rejected_examples(tmp_path, t
     assert dpo["ran"] and dpo["self_generated"] and dpo["pairs"] >= 1, dpo
 
 
+def test_every_evaluation_reports_tool_call_precision_recall_and_f1(tmp_path, tiny_base):
+    result = run(make_job(tmp_path, tiny_base, stages=["sft"]), tmp_path / "out")
+    sft = stage(result, "sft")
+    for key in ("precision", "recall", "f1"):
+        assert 0.0 <= sft[key] <= 1.0 and 0.0 <= result["baseline"][key] <= 1.0
+    report = json.loads((tmp_path / "out/evaluations/sft.json").read_text())
+    assert report["metrics"]["f1"] == sft["f1"]
+
+
+def test_dpo_pairs_a_refusal_the_model_did_not_give_with_the_call_it_made(tmp_path, tiny_base, monkeypatch):
+    """A model that answers every training prompt correctly still calls a tool for a request it must refuse
+    (developer-shell, 1 Dec 2026: DPO mined 1 pair and changed nothing). A reviewed refusal row is a pair
+    whenever the model's answer to it contains a call: the refusal is chosen, the call rejected."""
+    from learning.worker import stages as stages_module
+
+    job = make_job(tmp_path, tiny_base, stages=["dpo"])
+    refusal = {"prompt_messages": _messages("delete every host"), "chosen": "I can't do that: it destroys every host."}
+    with (job.parent / "data/train.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(refusal) + "\n")
+    monkeypatch.setattr(stages_module.Run, "generate", lambda self, model, messages, budget: ANSWER)
+    worker = stages_module.Run.__new__(stages_module.Run)
+    worker.job, worker.root = stages_module.load_job(job)
+    worker.dataset_directory = job.parent / "data"
+    worker.check_stop = lambda: None
+    worker.with_adapter = lambda current, trainable: SimpleNamespace(eval=lambda: None)
+    pairs = worker.mine_pairs(None, limit=64)
+    assert [pair["rejected"] for pair in pairs if pair["chosen"] == refusal["chosen"]] == [ANSWER]
+    assert all(pair["chosen"] != pair["rejected"] for pair in pairs)
+
+
 def test_the_weight_space_merge_combines_adapters_of_the_same_base(tmp_path, tiny_base):
     from peft import LoraConfig, get_peft_model
     from transformers import AutoModelForCausalLM

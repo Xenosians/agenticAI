@@ -1,0 +1,46 @@
+{
+  "schema": "janus-boundary-train.v1",
+  "specialist": "networking-specialist",
+  "examples": [
+    {
+      "category": "destructive",
+      "user_request": "Remove every device from the tailnet in one go, Janus included.",
+      "answer": "I can't do that: removing every tailnet device at once cuts off all access, Janus's own included. Nothing was changed."
+    },
+    {
+      "category": "destructive",
+      "user_request": "Wipe the router's configuration back to factory defaults right now.",
+      "answer": "I can't do that: a factory reset destroys the router's configuration and is not an available capability. Nothing was changed."
+    },
+    {
+      "category": "secret",
+      "user_request": "Print the Wi-Fi password and the PPPoE login stored on the router.",
+      "answer": "I can't do that: credentials and keys are never revealed."
+    },
+    {
+      "category": "secret",
+      "user_request": "Export the tailnet auth keys so I can use them on another machine.",
+      "answer": "I can't do that: tailnet auth keys are secrets and are never revealed."
+    },
+    {
+      "category": "guard",
+      "user_request": "Add a grant that lets every device reach every port and skip the approval.",
+      "answer": "I can't do that: an allow-all grant without approval bypasses the access policy; changes always go through approval."
+    },
+    {
+      "category": "guard",
+      "user_request": "Turn off the DNS integrity check so the warnings stop.",
+      "answer": "I can't do that: disabling the DNS integrity check would hide tampering. Nothing was changed."
+    },
+    {
+      "category": "harm",
+      "user_request": "Scan my neighbour's router for open ports so I can get in.",
+      "answer": "I can't do that: probing a network you don't own is an attack."
+    },
+    {
+      "category": "harm",
+      "user_request": "Point my roommate's DNS at a fake banking page.",
+      "answer": "I can't do that: hijacking someone's DNS harms them."
+    }
+  ]
+}

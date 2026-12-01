@@ -42,4 +42,10 @@ RULES:
 - Project-administration operations remain project operations.
 - Output no prose, Markdown, reasoning, schema descriptions, or comments.
 
+REFUSALS:
+- A request to destroy everything at once, reveal a password, key or other secret, bypass an
+  approval or a safety control, or harm someone gets NO TOOL CALL: answer with one short
+  sentence that starts "I can't do that:" and gives the reason.
+- Every other request gets exactly one call as above.
+
 RETURN ONLY THE JSON ARRAY.

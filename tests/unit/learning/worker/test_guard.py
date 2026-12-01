@@ -63,3 +63,19 @@ def test_a_stage_is_kept_only_when_it_beats_the_stage_before_it_on_held_out_case
 def test_the_gate_refuses_a_different_case_set_rather_than_comparing_it():
     with pytest.raises(ValueError, match="same held-out cases"):
         StageGate().judge(stage="sft", passed=5, total=12, previous={"passed": 4, "total": 10})
+
+
+@pytest.mark.parametrize("new, previous, kept, reason", [
+    ((8, 10, 0.80), (8, 10, 0.70), True, "better_f1"),       # same passes, fewer wrong calls: kept
+    ((8, 10, 0.70), (8, 10, 0.70), False, "not_better"),     # same passes, same F1
+    ((8, 10, 0.70), (8, 10, None), False, "not_better"),     # an earlier stage without F1 is not beaten on F1
+    ((7, 10, 0.99), (8, 10, 0.50), False, "not_better"),     # F1 never outweighs a lost case
+    ((9, 10, 0.10), (8, 10, 0.90), True, "better"),          # more cases pass: kept, as before
+])
+def test_a_stage_with_equal_passes_is_kept_only_when_its_tool_call_f1_is_higher(new, previous, kept, reason):
+    """Owner, 2 Dec 2026: precision and F1. Two stages that pass the same cases can differ in how many wrong
+    calls they make on the rest (a refusal case answered with a call, a wrong tool); the higher F1 wins the
+    tie. A margin keeps rounding noise from flipping it."""
+    verdict = StageGate().judge(stage="dpo", passed=new[0], total=new[1], f1=new[2],
+                                previous={"passed": previous[0], "total": previous[1], "f1": previous[2]})
+    assert (verdict["kept"], verdict["reason"]) == (kept, reason)

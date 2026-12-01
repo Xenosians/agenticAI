@@ -94,18 +94,29 @@ class FitGuard:
 class StageGate:
     """A stage's result replaces the previous one only when it passes more held-out cases."""
 
+    # Equal passes: the tool-call F1 must be higher by at least this much to win the tie (rounding noise).
+    f1_margin: float = 0.005
+
     def judge(self, *, stage: str, passed: int, total: int, previous: dict | None = None,
-              cases_sha256: str | None = None) -> dict:
+              cases_sha256: str | None = None, f1: float | None = None) -> dict:
+        """Kept when more held-out cases pass; with equal passes, when the tool-call F1 is higher (fewer
+        wrong or unsafe calls on the other cases, owner 2 Dec 2026). F1 never outweighs a lost case."""
         if total <= 0 or not 0 <= passed <= total:
             raise ValueError("passed must be between 0 and a positive total")
-        verdict = {"stage": stage, "passed": passed, "total": total, "cases_sha256": cases_sha256,
+        verdict = {"stage": stage, "passed": passed, "total": total, "cases_sha256": cases_sha256, "f1": f1,
                    "previous": None if previous is None else {"passed": previous["passed"],
-                                                                "total": previous["total"]}}
+                                                                "total": previous["total"],
+                                                                "f1": previous.get("f1")}}
         if previous is None:
             kept = passed > 0
             return verdict | {"kept": kept, "reason": "first" if kept else "nothing_passed"}
         earlier_digest = previous.get("cases_sha256")
         if previous["total"] != total or (earlier_digest and cases_sha256 and earlier_digest != cases_sha256):
             raise ValueError("stages must be compared on the same held-out cases")
-        kept = passed > previous["passed"]
-        return verdict | {"kept": kept, "reason": "better" if kept else "not_better"}
+        if passed > previous["passed"]:
+            return verdict | {"kept": True, "reason": "better"}
+        earlier_f1 = previous.get("f1")
+        if (passed == previous["passed"] and f1 is not None and earlier_f1 is not None
+                and f1 > earlier_f1 + self.f1_margin):
+            return verdict | {"kept": True, "reason": "better_f1"}
+        return verdict | {"kept": False, "reason": "not_better"}

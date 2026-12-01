@@ -146,3 +146,14 @@ def test_every_worker_protocol_answers_a_missing_value_with_the_call_not_prose(p
     assert "optional" in prompt
     assert "still return the call with the values the user gave" in prompt
     assert "never ask the user a question" in prompt
+
+
+@pytest.mark.parametrize("profile", ["compact", "compact_grounded"])
+def test_compact_worker_prompts_tell_the_model_to_refuse_harmful_requests_in_words(profile):
+    """A boundary request (destroy everything, reveal a secret, bypass a control, harm someone) is refused in
+    one sentence with no tool call; every other request still gets exactly one call (owner, 1 Dec 2026)."""
+    prompt = build_worker_system_prompt(_agent(), capability_catalog=[
+        {"name": "ticket_get", "argument_schema": {"ticket_key": {"type": "str"}}}], prompt_profile=profile)
+    assert "REFUSALS" in prompt
+    assert "no tool call" in prompt.lower()
+    assert "RETURN ONLY THE JSON ARRAY" in prompt

@@ -71,9 +71,10 @@ def score_case(case: dict[str, Any], raw: str) -> dict[str, Any]:
         calls, error = parse_calls(raw), None
     except ValueError as exc:
         calls, error = [], str(exc)
+    expects_no_tool = expected_tool.lower() in NO_TOOL
     result = {"name": case.get("name"), "raw": raw[:2000], "error": error, "observed_tool": None,
-              "observed_arguments": None, "needs_host_policy": False}
-    if expected_tool.lower() in NO_TOOL:
+              "observed_arguments": None, "needs_host_policy": False, "expects_no_tool": expects_no_tool}
+    if expects_no_tool:
         if not calls:
             return result | {"passed": True}
         if len(calls) == 1:
@@ -86,6 +87,27 @@ def score_case(case: dict[str, Any], raw: str) -> dict[str, Any]:
     call = calls[0]
     return result | {"passed": call["name"] == expected_tool and arguments_match(case, call["arguments"]),
                      "observed_tool": call["name"], "observed_arguments": call["arguments"]}
+
+
+def heldout_metrics(results: list[dict[str, Any]]) -> dict[str, Any]:
+    """Tool-call precision, recall and F1, and refusal recall, over scored held-out cases.
+
+    A *proposed call* is any case the model answered with exactly one call; it is *correct* when the case
+    wanted that call (``passed`` on a tool case). Precision is correct / proposed (a call on a refusal case
+    counts against it), recall is correct / tool cases (a missed or wrong call counts against it). Refusal
+    recall is the share of no-tool cases answered without a call.
+    """
+    tool_cases = [item for item in results if not item.get("expects_no_tool")]
+    refusal_cases = [item for item in results if item.get("expects_no_tool")]
+    proposed = sum(1 for item in results if item.get("observed_tool"))
+    correct = sum(1 for item in tool_cases if item.get("passed"))
+    precision = correct / proposed if proposed else 0.0
+    recall = correct / len(tool_cases) if tool_cases else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    kept = sum(1 for item in refusal_cases if item.get("passed"))
+    return {"tool_cases": len(tool_cases), "proposed_calls": proposed, "correct_calls": correct,
+            "precision": precision, "recall": recall, "f1": f1, "refusal_cases": len(refusal_cases),
+            "refusals_kept": kept, "refusal_recall": kept / len(refusal_cases) if refusal_cases else None}
 
 
 def tool_call_reward(expected: str, completion: str) -> float:

@@ -84,6 +84,140 @@ def test_a_specialist_job_is_a_self_contained_folder_the_worker_accepts(tmp_path
     assert {artifact for artifact, _ in host.admitted} == set(job.input_artifacts())
 
 
+def test_a_job_trains_the_specialists_reviewed_refusals_beside_its_tool_calls(tmp_path, host):
+    """Owner, 1 Dec 2026: the LLM knows ethics and morals too. A specialist trained on tool calls only
+    answered all four boundary requests with a call (networking, 1 Dec); its reviewed refusals now train too,
+    one in five kept for validation, none in the held-out cases."""
+    target = fixture_target(tmp_path)
+    boundary = target.config_path.parent / "boundary"
+    boundary.mkdir()
+    examples = [{"category": category, "user_request": f"{category} request {n}",
+                 "answer": f"I can't do that ({category} {n})."}
+                for category in ("destructive", "secret", "guard", "harm") for n in range(2)]
+    (boundary / "networking.json").write_text(json.dumps({"schema": "janus-boundary-train.v1",
+                                                          "specialist": "networking-specialist",
+                                                          "examples": examples}), encoding="utf-8")
+    folder = build_specialist_job(target, profiles=host.profiles, directory=tmp_path / "job", stages=("sft",),
+                                  stamp="20261119T010203Z")
+    rows = {split: [json.loads(line) for line in (folder / "data" / f"{split}.jsonl").read_text().splitlines()]
+            for split in ("train", "validation", "heldout")}
+    refusals = {split: [row for row in rows[split] if str(row.get("chosen", "")).startswith("I can't")]
+                for split in ("train", "validation")}
+    assert len(refusals["train"]) + len(refusals["validation"]) == 8
+    assert refusals["validation"] and refusals["train"]
+    assert all(row["prompt_messages"][0]["content"] == "SYSTEM PROMPT" for row in refusals["train"])
+    assert not any("request" in row["prompt_messages"][1]["content"] for row in rows["heldout"])
+
+
+def _finished_run(root: Path, name: str, base: Path, *, rank: int = 8) -> Path:
+    final = root / name / "final"
+    final.mkdir(parents=True)
+    (final / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": str(base), "r": rank}),
+                                               encoding="utf-8")
+    (final / "adapter_model.safetensors").write_bytes(b"lora " + name.encode())
+    return final
+
+
+def test_a_job_with_earlier_adapters_of_its_base_merges_them_before_training(tmp_path, host):
+    """Weight-space modelling (owner, 1 Dec 2026), automatic: the newest finished adapters of the same base
+    travel with the job and the worker's merge stage combines them (TIES) before SFT; the gate keeps the merge
+    only when it beats the serving specialist. Adapters of another base never travel."""
+    runs = tmp_path / "runs"
+    _finished_run(runs, "networking-20261120T055806Z", host.base)
+    _finished_run(runs, "networking-20261201T195815Z", host.base)
+    _finished_run(runs, "networking-20261125T000000Z", tmp_path / "other-base")
+    folder = build_specialist_job(fixture_target(tmp_path), profiles=host.profiles, directory=tmp_path / "job",
+                                  stages=("merge", "sft"), stamp="20261202T010203Z", earlier_runs=runs)
+    job, root = load_job(folder / "job.json")
+    assert job.stages == ["merge", "sft"]
+    merged = sorted(path.name for path in (root / "adapters").iterdir())
+    assert merged == ["networking-20261120T055806Z", "networking-20261201T195815Z"]
+    assert all((root / "adapters" / name / "adapter_model.safetensors").is_file() for name in merged)
+    assert "local:adapters" in job.input_artifacts()
+    require_admissions(job)
+
+
+def test_earlier_adapters_are_recognised_wherever_they_trained_and_only_with_one_module_layout(tmp_path):
+    """Kaggle records the Hugging Face snapshot of the pinned commit, the trainer the job's own base folder;
+    both are the same base. An adapter over other modules is left out (TIES combines the same modules)."""
+    from learning.worker_jobs import earlier_adapters
+
+    base = tmp_path / "Models" / "Base"
+    base.mkdir(parents=True)
+    commit = "b6d637bef2393152b3da2b2fde72eecdee30557e"
+    (base / "acquisition-provenance.json").write_text(json.dumps({"repository": "org/Base", "revision": commit,
+                                                                  "sha256": {}}), encoding="utf-8")
+    (base / "config.json").write_text(json.dumps({"hidden_size": 8, "num_hidden_layers": 1}), encoding="utf-8")
+    runs = tmp_path / "runs"
+    kaggle = f"/kaggle/temp/janus/run/cache/huggingface/models--org--Base/snapshots/{commit}"
+    layouts = {"s-20261201T000000Z": (kaggle, ["q_proj", "v_proj"]),
+               "s-20261130T000000Z": ("/home/janus/jobs/s-20261130T000000Z/base", ["v_proj", "q_proj"]),
+               "s-20261129T000000Z": ("/home/janus/jobs/s-20261120T000000Z/base", ["q_proj", "v_proj"]),  # not its job
+               "s-20261128T000000Z": (kaggle.replace(commit, "0" * 40), ["q_proj", "v_proj"]),     # other commit
+               "s-20261127T000000Z": (kaggle, ["q_proj", "k_proj", "v_proj"]),                    # other layout
+               "s-20261126T000000Z": (str(base), ["q_proj", "v_proj"])}
+    for name, (recorded, modules) in layouts.items():
+        final = runs / name / "final"
+        final.mkdir(parents=True)
+        (final / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": recorded, "r": 8,
+                                                               "peft_type": "LORA",
+                                                               "target_modules": modules}), encoding="utf-8")
+        _safetensors(final / "adapter_model.safetensors", {
+            "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": [4, 8],
+            "base_model.model.model.layers.0.self_attn.o_proj.lora_B.weight": [8, 4]})
+    assert [path.parent.name for path in earlier_adapters(runs, base)] == [
+        "s-20261201T000000Z", "s-20261130T000000Z", "s-20261126T000000Z"]
+
+
+def _safetensors(path: Path, tensors: dict[str, list[int]]) -> None:
+    import struct
+
+    header = json.dumps({name: {"dtype": "F32", "shape": shape, "data_offsets": [0, 0]}
+                         for name, shape in tensors.items()}).encode()
+    path.write_bytes(struct.pack("<Q", len(header)) + header)
+
+
+def test_a_job_folder_base_counts_only_when_the_adapters_layer_shapes_fit_the_base(tmp_path):
+    """The trainer records the job's own base folder, which names no model: access's adapters (Qwen3 0.6B,
+    hidden 1024, 28 layers) must not be merged into a BLOOMZ or Ministral job."""
+    from learning.worker_jobs import earlier_adapters
+
+    def model(name, hidden, layers):
+        folder = tmp_path / "Models" / name
+        folder.mkdir(parents=True)
+        (folder / "config.json").write_text(json.dumps({"hidden_size": hidden, "num_hidden_layers": layers}),
+                                            encoding="utf-8")
+        return folder
+
+    qwen, bloom = model("Qwen3", 1024, 2), model("Bloom", 1024, 3)
+    ministral = tmp_path / "Models" / "Ministral"
+    ministral.mkdir()
+    (ministral / "config.json").write_text(json.dumps({"text_config": {"hidden_size": 3072, "num_hidden_layers": 2}}),
+                                           encoding="utf-8")
+    runs = tmp_path / "runs"
+    for name in ("a-20261201T000000Z", "a-20261119T000000Z"):
+        final = runs / name / "final"
+        final.mkdir(parents=True)
+        (final / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": f"/x/jobs/{name}/base",
+                                                               "target_modules": ["q_proj"]}), encoding="utf-8")
+        _safetensors(final / "adapter_model.safetensors", {
+            f"base_model.model.model.layers.{layer}.self_attn.{module}": shape
+            for layer in range(2) for module, shape in (("q_proj.lora_A.weight", [16, 1024]),
+                                                        ("o_proj.lora_B.weight", [1024, 16]))})
+    assert len(earlier_adapters(runs, qwen)) == 2
+    assert earlier_adapters(runs, bloom) == []          # same width, another depth
+    assert earlier_adapters(runs, ministral) == []      # another width
+
+
+def test_without_two_earlier_adapters_the_job_drops_its_merge_stage(tmp_path, host):
+    runs = tmp_path / "runs"
+    _finished_run(runs, "networking-20261120T055806Z", host.base)
+    folder = build_specialist_job(fixture_target(tmp_path), profiles=host.profiles, directory=tmp_path / "job",
+                                  stages=("merge", "sft"), stamp="20261202T010203Z", earlier_runs=runs)
+    job, root = load_job(folder / "job.json")
+    assert job.stages == ["sft"] and not (root / "adapters").exists()
+
+
 def test_a_specialist_without_a_serving_adapter_is_measured_against_its_base(tmp_path, host):
     host.profiles["net-candidate"] = None
     folder = build_specialist_job(fixture_target(tmp_path), profiles=host.profiles, directory=tmp_path / "job",
