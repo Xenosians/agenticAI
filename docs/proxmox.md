@@ -274,6 +274,49 @@ Privileges: the token needs each action's own Proxmox privilege (for example
 `Datastore.AllocateSpace` on the target storage); a refusal is reported as
 `denied` with nothing changed.
 
+## VM profiles and official images
+
+Owner decisions 1 December 2026. Janus creates QEMU VMs only from four reviewed
+profiles in `services/vm_profiles.py`, each built from its vendor's official
+image at a pinned version:
+
+| Profile | Use | Image | Size |
+| --- | --- | --- | --- |
+| `ai-server` | RAG/LLM/AI deployment | Fedora Cloud 45 (qcow2) | 4 cores, 4096 MiB, 40 GiB |
+| `ci-build` | CI/CD and build trials | Ubuntu 26.04 LTS cloud image | 2 cores, 2048 MiB, 32 GiB |
+| `network-dash` | network dashboard (instead of PAN-OS) | OPNsense 26.7 DVD ISO | 2 cores, 2048 MiB, 16 GiB |
+| `pentest` | penetration testing, isolated | Kali 2026.3 full installer ISO | 2 cores, 2048 MiB, 32 GiB |
+
+- `proxmox_vm_profiles` (read) lists the profiles for a node and whether each
+  image is already stored.
+- `proxmox_image_download` (approval) stores one catalogue image with Proxmox's
+  `download-url`, passing the pinned SHA-256 (and `bz2` for OPNsense): Proxmox
+  verifies TLS and the checksum before the file is stored (a compressed file is
+  checked before it is unpacked). Each SHA-256 was read from the vendor's
+  checksum file after its signature verified against the vendor's key on
+  1 December 2026. A new release is a reviewed change to that file.
+- `proxmox_vm_create` (approval) freezes a plan: the next free VMID, the name
+  (`janus-<profile>` unless named), a free address in `10.77.0.100-149` on
+  `janusnat`, and the whole create form. The VM is created stopped in pool
+  `janus`, not started at boot, then tagged `janus-vm,janus-<profile>` (a pool
+  key may tag a guest only once it is in the pool), then a cloud image's disk is
+  grown to the profile's size. Cloud images get the address, public DNS and the
+  SSH keys in `PROXMOX_VM_SSH_PUBLIC_KEY_FILE` through cloud-init (never a
+  password); the approval shows each key's SHA256 fingerprint. Installer ISOs
+  boot the vendor's installer for the owner on the console. The pentest VM's
+  network is created unplugged (`link_down=1`), so it installs offline from
+  Kali's full installer and stays isolated until the owner connects it.
+- `janusnat` has no DHCP (Proxmox serves SDN DHCP only through dnsmasq, which
+  its API cannot install), so every VM gets a fixed address, recorded in its
+  `ipconfig0` so no other guest is ever given it.
+- Starting a VM is a separate `proxmox_guest_start` approval; on hummingbird
+  (5.7 GiB) the AI server fits only while the trainer is stopped.
+- Pool `janus` already exists, but the API key's `JanusGuests` role on
+  `/pool/janus` lacks `Pool.Audit`, so the key cannot list the pool and
+  `/cluster/resources` drops every guest's `pool` field. Janus therefore never
+  reads pool membership; the change guard judges existing guests by their
+  `janus-*` tags and a new VM by its frozen plan.
+
 The live tool matrix runs the change cases when the acceptance profile also
 provides `ACCEPTANCE_PROXMOX_TEMPLATE` (an existing container template
 volume), `ACCEPTANCE_PROXMOX_DISK_STORAGE` and

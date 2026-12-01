@@ -617,6 +617,8 @@ CHANGE_RISKS = {
     "proxmox_guest_create": "medium",
     "proxmox_guest_delete": "high",
     "proxmox_database_create": "medium",
+    "proxmox_image_download": "low",
+    "proxmox_vm_create": "medium",
 }
 # The owner must type the target's own name (the approval authority checks
 # it against the frozen arguments, not the page) for these.
@@ -1062,6 +1064,147 @@ def _database_create_approval(arguments: dict[str, Any]) -> str:
               "generates one, keeps it encrypted for your account and gives the guest only its verifier.")
 
 
+
+# ----------------------------------------------------------------------
+# VM profiles (owner decisions 1 December 2026): pinned official images and
+# stopped VMs built from reviewed profiles (services/vm_profiles.py). A
+# request names only the node and the image or profile; trusted policy
+# freezes everything else (URL, checksum, VMID, address, name, the whole
+# create form) and the approval shows it.
+# ----------------------------------------------------------------------
+
+def _vm_ssh_key_file():
+    """The public key file a cloud-image VM's cloud-init installs (PROXMOX_VM_SSH_PUBLIC_KEY_FILE), or None."""
+    from config import Settings
+
+    return Settings().proxmox_vm_ssh_public_key_file
+
+
+def _read_image_download(service, arguments: dict) -> dict[str, Any]:
+    from services.vm_profiles import IMAGE_STORAGE, VmProfileRefused, image
+
+    try:
+        picked = image(str(arguments.get("image") or ""))
+    except VmProfileRefused as error:
+        raise ValueError(str(error)) from None
+    service.nodes()  # the node must answer before anything is approved
+    catalogue = service.vm_profile_catalogue(arguments["node"])["data"]
+    row = next(row for row in catalogue["images"] if row["image"] == picked.key)
+    if row["stored"]:
+        raise ValueError(f"The image {picked.volume} is already stored on node {arguments['node']}; nothing to "
+                         "download.")
+    free = catalogue["image_storage_free_bytes"]
+    needed = picked.size_bytes * (4 if picked.compression else 1) + 2 * 2**30
+    if not isinstance(free, (int, float)) or free < needed:
+        raise ValueError(f"Storage {IMAGE_STORAGE} has {(free or 0) / 2**30:.1f} GiB free; the image needs about "
+                         f"{needed / 2**30:.1f} GiB.")
+    return {}
+
+
+def _image_download_policy(node: str, image: str):
+    return _policy_for(CHANGE_RISKS["proxmox_image_download"], _read_image_download)(node=node, image=image)
+
+
+def _image_values() -> dict[str, dict[str, list[str]]]:
+    from services.vm_profiles import IMAGES
+
+    return {"image": {key: list(item.aliases) for key, item in IMAGES.items()}}
+
+
+def _image_download_approval(arguments: dict[str, Any]) -> str:
+    from services.vm_profiles import IMAGES
+
+    picked = IMAGES.get(str(arguments.get("image")))
+    if picked is None:
+        return f"Download image {arguments.get('image')} on Proxmox node {arguments.get('node')}."
+    unpack = (f" Proxmox checks the {picked.compression} file's SHA-256 first, then unpacks it."
+              if picked.compression else "")
+    return (f"Download the official {picked.vendor} image {picked.filename} ({picked.size_bytes / 2**30:.2f} GiB) "
+            f"to {picked.volume} on Proxmox node {arguments.get('node')}, from {picked.url}. Proxmox verifies the "
+            f"TLS certificate and stores the file only if its SHA-256 is {picked.sha256}.{unpack} Nothing else "
+            "changes; a VM uses the image only through its own approval.")
+
+
+def _image_download_result(result: dict[str, Any]) -> str:
+    if result.get("ok") and result.get("status") == "unchanged":
+        return f"The image {result.get('volume')} was already stored; nothing was downloaded."
+    if result.get("ok") and result.get("verification_ok"):
+        return (f"The image {result.get('volume')} was downloaded, its SHA-256 matched {result.get('sha256')}, "
+                "and Janus read the storage back.")
+    if result.get("status") == "outcome_unknown":
+        return f"The download has an unknown outcome: {result.get('error')} Check the storage before repeating it."
+    return f"The download did not succeed: {result.get('error')}"
+
+
+def _read_vm_create(service, arguments: dict) -> dict[str, Any]:
+    from services.vm_profiles import (
+        VmProfileRefused,
+        default_name,
+        free_address,
+        image,
+        profile,
+        ssh_keys_from_file,
+        vm_plan,
+    )
+
+    try:
+        chosen = profile(str(arguments.get("profile") or ""))
+        picked = image(chosen.image)
+        keys = ssh_keys_from_file(_vm_ssh_key_file()) if chosen.cloud_init else None
+    except VmProfileRefused as error:
+        raise ValueError(str(error)) from None
+    frozen = _freeze_new_guest(service, arguments, "vmid")
+    vmid = frozen.get("allocated_vmid") or arguments.get("vmid")
+    if type(vmid) is not int:
+        raise ValueError("Proxmox did not name a free VMID for the VM.")
+    catalogue = service.vm_profile_catalogue(arguments["node"])["data"]
+    if not next(row["stored"] for row in catalogue["images"] if row["image"] == picked.key):
+        raise ValueError(f"The image {picked.volume} is not stored yet; run proxmox_image_download {picked.key} on "
+                         f"node {arguments['node']} first.")
+    names = {guest.get("name") for guest in service.guests()["data"]["guests"]}
+    name = arguments.get("name") or default_name(chosen.key, names, vmid)
+    if name in names:
+        raise ValueError(f"A guest named {name} already exists; choose another name.")
+    address = free_address(_used_bridge_addresses(service, arguments["node"]))
+    if address is None:
+        raise ValueError("Every VM address in 10.77.0.100-149 is in use; remove a VM first.")
+    try:
+        plan = vm_plan(profile_key=chosen.key, node=arguments["node"], vmid=vmid, name=name, address=address,
+                       ssh_public_keys=keys)
+    except VmProfileRefused as error:
+        raise ValueError(str(error)) from None
+    return {**frozen, "plan": plan}
+
+
+def _vm_create_policy(node: str, profile: str, name: str | None = None, vmid: int | None = None):
+    return _policy_for(CHANGE_RISKS["proxmox_vm_create"], _read_vm_create)(node=node, profile=profile, name=name,
+                                                                             vmid=vmid)
+
+
+def _vm_profile_values() -> dict[str, dict[str, list[str]]]:
+    from services.vm_profiles import PROFILES
+
+    return {"profile": {key: list(item.aliases) for key, item in PROFILES.items()}}
+
+
+def _vm_create_approval(arguments: dict[str, Any]) -> str:
+    plan = arguments.get("plan") or {}
+    create = plan.get("create") or {}
+    login = (f" Cloud-init sets the address, public DNS and SSH key(s) {', '.join(plan.get('ssh_key_fingerprints') or [])}"
+             f"; no password is set. The {plan.get('disk_gib')} GiB disk is the imported image, grown after the "
+             "create." if plan.get("cloud_init") else
+             f" The VM boots the vendor's installer from the ISO for you on the console; its {plan.get('disk_gib')} "
+             "GiB disk starts empty.")
+    isolated = " Its network is created unplugged, so it is isolated until you connect it." \
+        if plan.get("isolated") else ""
+    return (f"Create VM {plan.get('vmid')} ({plan.get('name')}) on Proxmox node {plan.get('node')}: {plan.get('title')}"
+            f", {plan.get('cores')} core(s), {plan.get('memory_mib')} MiB memory, {plan.get('disk_gib')} GiB disk "
+            f"on local-lvm, in pool {create.get('pool')}, tagged {plan.get('tags')}, at {plan.get('address')} on "
+            f"the janusnat network (gateway {plan.get('gateway')}), from {plan.get('image_volume')} (SHA-256 "
+            f"{plan.get('image_sha256')}).{login}{isolated} It stays stopped and does not start at boot; starting it "
+            "is its own approval.")
+
+
 PROXMOX_CHANGE_TOOLS = {
     "proxmox_guest_set_resources": _change_tool(
         name="proxmox_guest_set_resources",
@@ -1235,6 +1378,39 @@ PROXMOX_CHANGE_TOOLS = {
         # The engine words people type ("postgre", "mysql") name exactly one engine (context bridging).
         "argument_values_resolver": _database_engine_values,
     },
+    "proxmox_image_download": {
+        **_change_tool(
+            name="proxmox_image_download",
+            description="Download one pinned official OS image (Fedora, Ubuntu, OPNsense, Kali) to a node. Requires "
+                        "approval; stored only if its SHA-256 matches.",
+            permission="proxmox.image.download", policy=_image_download_policy,
+            trusted=[], required=["node", "image"], grounded=["node", "image"],
+            parameters={"node": {"type": "str", "description": "Exact Proxmox node, as listed by proxmox_nodes."},
+                        "image": {"type": "str", "description": "Image key from proxmox_vm_profiles, e.g. "
+                                                                 "fedora-cloud-45 or opnsense-26.7."}},
+            approval=_image_download_approval, done="The image was downloaded", operation="create"),
+        "resource_type": "proxmox.os_image",
+        "result_formatter": _image_download_result,
+        "argument_values_resolver": _image_values,
+    },
+    "proxmox_vm_create": {
+        **_change_tool(
+            name="proxmox_vm_create",
+            description="Create one stopped VM from a profile: ai-server, ci-build, network-dash or pentest. "
+                        "Requires approval.",
+            permission="proxmox.vm.create", policy=_vm_create_policy,
+            trusted=["allocated_vmid", "plan"], required=["node", "profile"],
+            grounded=["node", "profile", "vmid"], derived=["name"],
+            parameters={"node": {"type": "str", "description": "Exact Proxmox node, as listed by proxmox_nodes."},
+                        "profile": {"type": "str", "description": "ai-server, ci-build, network-dash or pentest."},
+                        "name": {"type": "str", "description": "Optional VM name (letters, digits, hyphens); omit "
+                                                                "and Janus names it janus-<profile>."},
+                        "vmid": {"type": "int", "description": "Optional free VMID; omit and Janus uses Proxmox's "
+                                                               "next free one."}},
+            approval=_vm_create_approval, done="The VM was created", operation="create"),
+        "resource_type": "proxmox.vm_profile",
+        "argument_values_resolver": _vm_profile_values,
+    },
 }
 
 
@@ -1261,6 +1437,10 @@ PROXMOX_TOOLS = {
     "proxmox_node_storage": _read(
         "Read storage pools for one exact Proxmox node. Requires the node name exactly as listed by Proxmox. Read only.",
         "proxmox.storage", "proxmox.storage.read", ("node",),
+        {"node": {"type": "str", "description": "Exact node name returned by proxmox_nodes."}}),
+    "proxmox_vm_profiles": _read(
+        "List the VM profiles and their pinned images on one node, and which images are stored. Read only.",
+        "proxmox.vm_profile", "proxmox.vm_profile.list", ("node",),
         {"node": {"type": "str", "description": "Exact node name returned by proxmox_nodes."}}),
     "proxmox_recent_tasks": _read(
         "Read up to 50 recent Proxmox tasks for one exact node. Requires the node name exactly as listed by Proxmox. Read only.",

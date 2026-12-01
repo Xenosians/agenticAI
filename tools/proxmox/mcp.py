@@ -175,6 +175,11 @@ def register_proxmox_tools(server, service: ProxmoxService | None = None, missin
         return proxmox(lambda current: current.node_storage(node))
 
     @server.tool()
+    def proxmox_vm_profiles(node: str) -> ProxmoxReadResult:
+        """List the VM profiles, their pinned images and which images the node already stores."""
+        return proxmox(lambda current: current.vm_profile_catalogue(node))
+
+    @server.tool()
     def proxmox_recent_tasks(node: str) -> ProxmoxReadResult:
         """Read recent tasks for one exact Proxmox node name."""
         return proxmox(lambda current: current.recent_tasks(node))
@@ -364,6 +369,25 @@ def register_proxmox_tools(server, service: ProxmoxService | None = None, missin
             if owner is not None:
                 forget_credential(owner, {"node": node, "vmid": vmid})
         return receipt
+
+    @server.tool()
+    def proxmox_image_download(node: str, image: str) -> ProxmoxChangeResult:
+        """Download one approved image from the pinned catalogue; Proxmox checks its SHA-256 before storing it."""
+        return change(lambda current: current.image_download(node, image))
+
+    @server.tool()
+    def proxmox_vm_create(node: str, profile: str, name: str | None = None, vmid: int | None = None,
+                          allocated_vmid: int | None = None, plan: dict | None = None) -> ProxmoxChangeResult:
+        """Create, tag and size one approved profile VM exactly as its frozen plan says; it stays stopped."""
+        if not isinstance(plan, dict) or plan.get("node") != node or plan.get("profile") != profile \
+                or plan.get("vmid") != effective_vmid(vmid, allocated_vmid) \
+                or (name is not None and plan.get("name") != name):
+            return ProxmoxChangeResult(ok=False, status="denied", node=node,
+                                       error="The approval carries no VM plan matching the request.")
+        try:
+            return change(lambda current: current.vm_create_from_plan(plan))
+        except ValueError as error:
+            return ProxmoxChangeResult(ok=False, status="denied", node=node, error=str(error))
 
     @server.tool()
     def proxmox_database_create(node: str, engine: str, version: str, hostname: str | None = None,

@@ -99,13 +99,15 @@ themselves, never from a model: the tool, the phase (`propose` or `execute`),
 whether the requesting account is known and how many changes it ran in the last
 hour, the change's kind, whether it is destructive and asks for the typed name,
 and where its target lives (a guest's pool and tags read from Proxmox, a new
-guest's requested pool, a tailnet device's tags read from Tailscale). A target
+guest's requested pool (a new database guest or profile VM: the pool and tags
+in its frozen plan), a tailnet device's tags read from Tailscale). A target
 Janus cannot read is unknown and refused.
 
 The packaged policy's defaults:
 
 - deny by default: only the listed change tools (every change tool Janus had on
-  1 December 2026); a new tool stays refused until it is listed;
+  1 December 2026, including the image download and profile VM create added that
+  day); a new tool stays refused until it is listed;
 - at most 20 changes per account per hour;
 - a destructive change only with the owner's typed name;
 - Proxmox guests only in pool `janus` or tagged `janus-<role>`;

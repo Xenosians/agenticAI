@@ -13,7 +13,9 @@
 -- SHA-256: plugins = {["tool.change_guard"] = {file = "change_guard.lua", sha256 = "<sha256>"}}.
 -- A file whose bytes do not match the pinned digest refuses every change.
 
--- Every change tool Janus had on 1 December 2026. A tool added later stays refused until it is listed here.
+-- Every change tool Janus had on 1 December 2026 (the image download and profile VM create were added
+-- the same day by the owner's "if mutation tools isn't available yet then create it"). A tool added later
+-- stays refused until it is listed here.
 local ALLOWED_TOOLS = {
   "account_create", "asset_assign", "asset_unassign", "atlassian_user_invite", "disable_user", "enable_user",
   "grant_access", "jira_project_archive", "jira_project_create", "jira_project_delete",
@@ -23,7 +25,8 @@ local ALLOWED_TOOLS = {
   "proxmox_backup_restore", "proxmox_database_create", "proxmox_guest_clone", "proxmox_guest_create",
   "proxmox_guest_delete", "proxmox_guest_force_stop", "proxmox_guest_reboot", "proxmox_guest_resize_disk",
   "proxmox_guest_set_options", "proxmox_guest_set_resources", "proxmox_guest_shutdown",
-  "proxmox_guest_start", "proxmox_snapshot_create", "proxmox_snapshot_delete", "proxmox_snapshot_rollback",
+  "proxmox_guest_start", "proxmox_image_download", "proxmox_snapshot_create",
+  "proxmox_snapshot_delete", "proxmox_snapshot_rollback", "proxmox_vm_create",
   "reset_password", "revoke_access", "service_request_create", "ticket_add_comment", "ticket_assign",
   "ticket_create", "ticket_link", "ticket_transition", "ticket_update", "ticket_worklog_add", "unlock_user",
   "workspace_git_commit", "workspace_git_create_branch", "workspace_git_push", "workspace_git_stage_all",

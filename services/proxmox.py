@@ -64,6 +64,7 @@ POWER_POLL_SECONDS = (0.5, 1.0, 2.0)
 CONFIG_TASK_DEADLINE_SECONDS = 120.0
 SNAPSHOT_TASK_DEADLINE_SECONDS = 300.0
 GUEST_TASK_DEADLINE_SECONDS = 600.0
+IMAGE_TASK_DEADLINE_SECONDS = 1800.0    # a 0.5-1 GB image over the node's link, then unpacked
 BACKUP_TASK_DEADLINE_SECONDS = 900.0
 CHANGE_POLL_SECONDS = (0.5, 1.0, 2.0, 5.0)
 MAX_CORES = 128
@@ -2682,6 +2683,233 @@ class ProxmoxService:
             return mismatch
         return self._change_outcome(receipt, True, "executed", type="lxc", name=hostname,
                                     core_count=cores, memory_mib=memory_mib, verification_ok=True)
+
+    # -- VM profiles (owner decisions 1 December 2026): pinned images, the janus pool, profile VMs --------------
+
+    def _stored_volumes(self, node: str, storage: str, content: str) -> set[str]:
+        rows = self._get(f"/nodes/{node}/storage/{storage}/content", {"content": content})
+        return {row.get("volid") for row in self._rows(rows) if isinstance(row.get("volid"), str)}
+
+    def image_download(self, node: str, image_key: str, *, sleep=time.sleep, clock=time.monotonic) -> dict:
+        """Store one image from Janus's pinned catalogue; Proxmox checks its bytes against the pinned SHA-256.
+
+        Only ``services.vm_profiles.IMAGES`` can be named: the URL, file name and checksum come from that
+        reviewed file, never from a request. An image already stored is left as it is; one the storage has
+        no room for is refused before anything is sent. One ``download-url`` request, its task followed to
+        the end, then the storage content read back.
+        """
+        from services.vm_profiles import IMAGE_STORAGE, IMAGES
+
+        if not isinstance(node, str) or not NODE_ID.fullmatch(node):
+            raise ValueError("Enter one exact Proxmox node name.")
+        if image_key not in IMAGES:
+            raise ValueError("Choose one image from Janus's pinned catalogue: " + ", ".join(sorted(IMAGES)) + ".")
+        image = IMAGES[image_key]
+        receipt = {"provider": "proxmox", "operation": "image_download", "node": node, "image": image.key,
+                   "volume": image.volume, "sha256": image.sha256, "upid": None, "task_exit_status": None,
+                   "changed": False, "verification_ok": False, "retry_safe": True, "observed_at": None,
+                   "error": None}
+        try:
+            stored = self._stored_volumes(node, IMAGE_STORAGE, image.content)
+            storages = {row.get("storage"): row for row in self._rows(self._get(f"/nodes/{node}/storage"))}
+        except (httpx.HTTPError, RuntimeError, ProviderResourceNotFound):
+            return self._change_outcome(receipt, False, "error",
+                                        "Proxmox could not list the image storage; nothing was downloaded.")
+        if image.volume in stored:
+            return self._change_outcome(receipt, True, "unchanged", verification_ok=True)
+        free = storages.get(IMAGE_STORAGE, {}).get("avail")
+        # A compressed ISO is stored decompressed: room for both while Proxmox unpacks it.
+        needed = image.size_bytes * (4 if image.compression else 1) + 2 * 2**30
+        if not isinstance(free, (int, float)) or free < needed:
+            return self._change_outcome(receipt, False, "denied",
+                                        f"Storage {IMAGE_STORAGE} has {(free or 0) / 2**30:.1f} GiB free; the image "
+                                        f"needs about {needed / 2**30:.1f} GiB. Nothing was downloaded.")
+        form = {"content": image.content, "filename": image.filename, "url": image.url, "checksum": image.sha256,
+                "checksum-algorithm": "sha256", "verify-certificates": "1"}
+        if image.compression:
+            form["compression"] = image.compression
+        try:
+            response = self._post(f"/nodes/{node}/storage/{IMAGE_STORAGE}/download-url", form)
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            return self._change_outcome(receipt, False, "error",
+                                        "Proxmox could not be reached; nothing was downloaded.")
+        except httpx.HTTPError:
+            return self._change_outcome(receipt, False, "outcome_unknown",
+                                        "Proxmox did not answer the download request; it may be running. "
+                                        "Check the storage before trying again.", retry_safe=False)
+        upid, failure = self._task_response(response, node, receipt)
+        if failure is not None:
+            return failure
+        task = self._follow_task(node, upid, deadline_seconds=IMAGE_TASK_DEADLINE_SECONDS, sleep=sleep, clock=clock)
+        if task is None:
+            return self._change_outcome(receipt, False, "outcome_unknown",
+                                        f"Proxmox task {upid} had not finished in time; check the storage "
+                                        "before trying again.")
+        exit_status = task.get("exitstatus") if isinstance(task.get("exitstatus"), str) else None
+        receipt["task_exit_status"] = exit_status[:300] if exit_status else exit_status
+        if exit_status != "OK":
+            return self._change_outcome(receipt, False, "failed",
+                                        f"Proxmox task {upid} ended with: {receipt['task_exit_status']}")
+        try:
+            stored = self._stored_volumes(node, IMAGE_STORAGE, image.content)
+        except (httpx.HTTPError, RuntimeError, ProviderResourceNotFound):
+            return self._change_outcome(receipt, False, "outcome_unknown",
+                                        "The download finished, but the storage could not be read back.")
+        if image.volume not in stored:
+            return self._change_outcome(receipt, False, "failed",
+                                        f"The download finished, but {image.volume} is not listed.")
+        return self._change_outcome(receipt, True, "executed", verification_ok=True)
+
+    def vm_profile_catalogue(self, node: str) -> dict:
+        """Read-only: the VM profiles, their pinned images, which images are already stored, and free space."""
+        from services.vm_profiles import IMAGE_STORAGE, IMAGES, PROFILES
+
+        if not isinstance(node, str) or not NODE_ID.fullmatch(node):
+            raise ValueError("Enter one exact Proxmox node name.")
+        stored = self._stored_volumes(node, IMAGE_STORAGE, "iso") | self._stored_volumes(node, IMAGE_STORAGE, "import")
+        storages = {row.get("storage"): row for row in self._rows(self._get(f"/nodes/{node}/storage"))}
+        free = storages.get(IMAGE_STORAGE, {}).get("avail")
+        images = [{"image": image.key, "vendor": image.vendor, "file": image.filename, "content": image.content,
+                   "size_bytes": image.size_bytes, "sha256": image.sha256, "stored": image.volume in stored}
+                  for image in IMAGES.values()]
+        profiles = [{"profile": item.key, "title": item.title, "image": item.image, "cores": item.cores,
+                     "memory_mib": item.memory_mib, "disk_gib": item.disk_gib, "cloud_init": item.cloud_init,
+                     "isolated": item.isolated} for item in PROFILES.values()]
+        return self._result({"node": node, "image_storage": IMAGE_STORAGE,
+                             "image_storage_free_bytes": free if isinstance(free, (int, float)) else None,
+                             "images": images, "profiles": profiles})
+
+    def vm_create_from_plan(self, plan: dict, *, sleep=time.sleep, clock=time.monotonic) -> dict:
+        """Create one stopped QEMU VM exactly as its approved plan says, tag it, grow its disk, read it back.
+
+        ``plan`` comes from services.vm_profiles.vm_plan and was frozen in the approval; it is rebuilt from
+        the profile here and refused unless identical, so nothing but a reviewed profile reaches Proxmox.
+        Steps, each sent once and never repeated: the create (pool ``janus``, no tags: Proxmox checks tags
+        before the new VM is in the pool), the tags, then (cloud images) the disk grown to the profile's size.
+        A step that fails leaves the VM as it is and says so; nothing is undone silently.
+        """
+        from urllib.parse import unquote
+
+        from services.vm_profiles import IMAGE_STORAGE, VmProfileRefused, image, profile, vm_plan
+
+        try:
+            chosen = profile(str(plan.get("profile")))
+            keys = unquote(plan["create"]["sshkeys"]).split("\n") if "sshkeys" in plan.get("create", {}) else None
+            rebuilt = vm_plan(profile_key=chosen.key, node=plan.get("node"), vmid=plan.get("vmid"),
+                              name=plan.get("name"), address=plan.get("address"), ssh_public_keys=keys)
+        except (VmProfileRefused, KeyError, AttributeError, TypeError):
+            raise ValueError("The approval carries no frozen plan built from a VM profile.") from None
+        if rebuilt != plan:
+            raise ValueError("The approval carries no frozen plan built from a VM profile.")
+        node, vmid, name = plan["node"], plan["vmid"], plan["name"]
+        if not isinstance(node, str) or not NODE_ID.fullmatch(node):
+            raise ValueError("Enter one exact Proxmox node name.")
+        picked = image(chosen.image)
+        receipt = self._change_receipt("vm_create_from_plan", node, vmid)
+        receipt.update(name=name, profile=chosen.key, image=picked.volume, address=plan["address"])
+        try:
+            existing = self._guest_exists(node, vmid)
+            stored = self._stored_volumes(node, IMAGE_STORAGE, picked.content)
+            used = self.guest_addresses(node, "10.77.0.0/24")
+        except (httpx.HTTPError, RuntimeError, ProviderResourceNotFound):
+            return self._change_outcome(receipt, False, "error",
+                                        "Proxmox could not confirm the guest list, the image or the addresses in "
+                                        "use; nothing was created.")
+        if existing is not None:
+            return self._change_outcome(receipt, False, "conflict",
+                                        f"VMID {vmid} is already used on node {existing.get('node')}; "
+                                        "nothing was created.")
+        if plan["address"] in used:
+            return self._change_outcome(receipt, False, "conflict",
+                                        f"Address {plan['address']} is already given to another guest; nothing "
+                                        "was created. Ask again and Janus picks a free one.")
+        if picked.volume not in stored:
+            return self._change_outcome(receipt, False, "denied",
+                                        f"The image {picked.volume} is not stored yet; download it first "
+                                        f"(proxmox_image_download {picked.key}). Nothing was created.")
+        form = dict(plan["create"])
+        if "sshkeys" in form:
+            # Sent as the key lines themselves; the form encoding makes them the URL-encoded value Proxmox wants.
+            form["sshkeys"] = unquote(form["sshkeys"])
+        try:
+            response = self._post(f"/nodes/{node}/qemu", form)
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            return self._change_outcome(receipt, False, "error", "Proxmox could not be reached; nothing was created.")
+        except httpx.HTTPError:
+            return self._change_outcome(receipt, False, "outcome_unknown",
+                                        "Proxmox did not answer the creation request; it may have run. "
+                                        "Check the node before trying again.", retry_safe=False)
+        upid, failure = self._task_response(response, node, receipt)
+        if failure is not None:
+            return failure
+        task = self._follow_task(node, upid, deadline_seconds=GUEST_TASK_DEADLINE_SECONDS, sleep=sleep, clock=clock)
+        if task is None:
+            return self._change_outcome(receipt, False, "outcome_unknown",
+                                        f"Proxmox task {upid} had not finished in time; check the node "
+                                        "before trying again.")
+        exit_status = task.get("exitstatus") if isinstance(task.get("exitstatus"), str) else None
+        receipt["task_exit_status"] = exit_status[:300] if exit_status else exit_status
+        if exit_status != "OK":
+            return self._change_outcome(receipt, False, "failed",
+                                        f"Proxmox task {upid} ended with: {receipt['task_exit_status']}")
+        mismatch = self._confirm_new_guest(receipt, node, vmid, "qemu", name)
+        if mismatch is not None:
+            return mismatch
+        receipt.update(type="qemu", observed_status="stopped")
+        # Tag it now that it is a member of pool janus.
+        unfinished = f"VM {vmid} was created (stopped) but is not tagged {plan['tags']}; tag or delete it through " \
+                     "an approval."
+        try:
+            response = self._put(f"/nodes/{node}/qemu/{vmid}/config", {"tags": plan["tags"]})
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            return self._change_outcome(receipt, False, "failed", "Proxmox could not be reached. " + unfinished)
+        except httpx.HTTPError:
+            return self._change_outcome(receipt, False, "outcome_unknown",
+                                        "The tags may or may not have applied. " + unfinished)
+        if response.status_code != 200:
+            return self._change_outcome(receipt, False, "failed", f"{self._post_refusal(response)} {unfinished}")
+        try:
+            after = self._get(f"/nodes/{node}/qemu/{vmid}/config")
+        except (httpx.HTTPError, RuntimeError, ProviderResourceNotFound):
+            after = None
+        if not isinstance(after, dict) or _tag_set(_text(after, "tags", limit=2048)) != _tag_set(plan["tags"]):
+            return self._change_outcome(receipt, False, "outcome_unknown",
+                                        "The tags did not read back as approved. " + unfinished)
+        receipt["tags"] = plan["tags"]
+        disk = plan.get("resize_disk")
+        if disk:
+            # The imported cloud image keeps the vendor's small disk; grow it to the profile's size.
+            done = f"VM {vmid} was created and tagged, but its disk {disk} was not grown to {plan['disk_gib']} GiB"
+            target = plan["disk_gib"] * 1024 ** 3
+            if (_disk_size_bytes(after.get(disk)) or 0) < target:
+                try:
+                    response = self._put(f"/nodes/{node}/qemu/{vmid}/resize",
+                                         {"disk": disk, "size": f"{plan['disk_gib']}G"})
+                except (httpx.ConnectError, httpx.ConnectTimeout):
+                    return self._change_outcome(receipt, False, "failed", done + ": Proxmox could not be reached.")
+                except httpx.HTTPError:
+                    return self._change_outcome(receipt, False, "outcome_unknown",
+                                                done + ": the resize may or may not have applied.")
+                upid, failure = self._task_response(response, node, receipt)
+                if failure is not None:
+                    return {**failure, "error": f"{done}: {failure.get('error')}"}
+                task = self._follow_task(node, upid, deadline_seconds=CONFIG_TASK_DEADLINE_SECONDS, sleep=sleep,
+                                         clock=clock)
+                if task is None:
+                    return self._change_outcome(receipt, False, "outcome_unknown",
+                                                f"{done}: task {upid} had not finished in time.")
+                if task.get("exitstatus") != "OK":
+                    return self._change_outcome(receipt, False, "failed",
+                                                f"{done}: {str(task.get('exitstatus'))[:200]}")
+                try:
+                    after = self._get(f"/nodes/{node}/qemu/{vmid}/config")
+                except (httpx.HTTPError, RuntimeError, ProviderResourceNotFound):
+                    after = None
+                if not isinstance(after, dict) or (_disk_size_bytes(after.get(disk)) or 0) < target:
+                    return self._change_outcome(receipt, False, "outcome_unknown",
+                                                f"{done}: the new size did not read back.")
+        return self._change_outcome(receipt, True, "executed", core_count=chosen.cores,
+                                    memory_mib=chosen.memory_mib, verification_ok=True)
 
     def guest_clone(self, node: str, vmid: int, *, newid: int, name: str, full: bool, pool: str | None,
                     expected_type: str, expected_name: str | None,

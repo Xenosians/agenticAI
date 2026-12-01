@@ -223,6 +223,56 @@ def test_a_database_proposal_without_a_hostname_reaches_the_gateway_for_the_deri
     assert "hostname" not in gateway.calls[0][3]
 
 
+
+def test_a_profile_vm_is_proposed_from_the_dashboard_with_its_frozen_plan(monkeypatch):
+    # Owner, 1 Dec 2026: VM profiles from official images; the dashboard names the profile, the policy the rest.
+    approval = {
+        **APPROVAL,
+        "tool": "proxmox_vm_create",
+        "approval_arguments": {"node": "hummingbird", "profile": "network-dash", "allocated_vmid": 101,
+                               "plan": {"vmid": 101, "name": "janus-network-dash", "address": "10.77.0.100"}},
+    }
+    gateway = Gateway(approval)
+    client = client_for(monkeypatch, gateway)
+    response = client.post("/internal/v1/proxmox/actions/propose", headers=HEADERS,
+                           json={"owner": "user-1", "node": "hummingbird", "action": "vm_create",
+                                 "params": {"profile": "network-dash"}})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["tool"] == "proxmox_vm_create" and body["vmid"] == 101 and body["new_vmid"] == 101
+    assert body["name"] == "janus-network-dash"
+    assert gateway.calls[0][2:4] == ("proxmox_vm_create", {"node": "hummingbird", "profile": "network-dash"})
+    assert "leave the new VMID for Proxmox to allocate" in gateway.calls[0][1]
+
+
+@pytest.mark.parametrize("params", [{"profile": "ai-server", "plan": {}}, {"profile": "ai-server", "allocated_vmid": 5},
+                                    {"profile": "ai-server", "address": "10.77.0.120"}, {}])
+def test_a_profile_vm_proposal_takes_only_what_the_owner_names(monkeypatch, params):
+    gateway = Gateway(APPROVAL)
+    client = client_for(monkeypatch, gateway)
+    response = client.post("/internal/v1/proxmox/actions/propose", headers=HEADERS,
+                           json={"owner": "user-1", "node": "hummingbird", "action": "vm_create", "params": params})
+    assert response.status_code == 422 and gateway.calls == []
+
+
+def test_an_image_download_is_proposed_for_the_node_with_no_guest(monkeypatch):
+    approval = {**APPROVAL, "tool": "proxmox_image_download", "risk": "low",
+                "approval_arguments": {"node": "hummingbird", "image": "opnsense-26.7"}}
+    gateway = Gateway(approval)
+    client = client_for(monkeypatch, gateway)
+    response = client.post("/internal/v1/proxmox/actions/propose", headers=HEADERS,
+                           json={"owner": "user-1", "node": "hummingbird", "action": "image_download",
+                                 "params": {"image": "opnsense-26.7"}})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["tool"] == "proxmox_image_download" and body["vmid"] is None and "new_vmid" not in body
+    assert body["name"] == "opnsense-26.7"
+    assert gateway.calls[0][2:4] == ("proxmox_image_download", {"node": "hummingbird", "image": "opnsense-26.7"})
+    refused = client.post("/internal/v1/proxmox/actions/propose", headers=HEADERS,
+                          json={"owner": "user-1", "node": "hummingbird", "vmid": 990, "action": "image_download",
+                                "params": {"image": "opnsense-26.7"}})
+    assert refused.status_code == 422 and len(gateway.calls) == 1
+
 def test_explicit_new_vmid_is_mapped_to_the_capability_argument(monkeypatch):
     approval = {
         **APPROVAL,

@@ -47,6 +47,20 @@ class Changes:
         self.calls.append(("addresses", node, subnet))
         return {"10.77.0.10"}
 
+    def nodes(self):
+        return {"ok": True, "status": "success", "data": {"nodes": [{"node": "hummingbird", "status": "online"}]}}
+
+    def guests(self):
+        return {"ok": True, "status": "success", "data": {"guests": [{"vmid": 990, "name": "janus-lab"}]}}
+
+    def vm_profile_catalogue(self, node):
+        # Only the OPNsense ISO is stored: one VM profile can be created, the Kali ISO can be downloaded.
+        from services.vm_profiles import IMAGES
+
+        return {"ok": True, "status": "success", "data": {
+            "node": node, "image_storage_free_bytes": 72 * 2**30,
+            "images": [{"image": key, "stored": key == "opnsense-26.7"} for key in IMAGES]}}
+
     def close(self):
         pass
 
@@ -94,6 +108,8 @@ ONLY_WHAT_THE_USER_NAMED = {
     "proxmox_guest_delete": {"node": "hummingbird", "vmid": 990},
     "proxmox_database_create": {"node": "hummingbird", "engine": "postgresql", "version": "17-alpine",
                                 "hostname": "db-lab"},
+    "proxmox_image_download": {"node": "hummingbird", "image": "kali-2026.3-installer"},
+    "proxmox_vm_create": {"node": "hummingbird", "profile": "network-dash"},
 }
 
 

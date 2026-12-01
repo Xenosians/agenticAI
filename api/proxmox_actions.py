@@ -35,8 +35,12 @@ ACTION_TOOLS = {
     "create": "proxmox_guest_create",
     "delete": "proxmox_guest_delete",
     "database_create": "proxmox_database_create",
+    "vm_create": "proxmox_vm_create",
+    "image_download": "proxmox_image_download",
 }
-NEW_GUEST_ACTIONS = frozenset({"create", "backup_restore", "database_create"})
+NEW_GUEST_ACTIONS = frozenset({"create", "backup_restore", "database_create", "vm_create"})
+# Changes to the node itself, not to a guest (owner decisions 1 Dec 2026): no VMID is taken or returned.
+NODE_ACTIONS = frozenset({"image_download"})
 POWER_ACTIONS = frozenset({"start", "shutdown", "reboot", "force_stop"})
 SPECIALIST = "proxmox-specialist"
 # The signed-in account, sent by Phoenix from its session (never by the browser);
@@ -65,7 +69,7 @@ class ActionProposal(BaseModel):
     action: Literal[
         "start", "shutdown", "reboot", "force_stop", "set_resources", "resize_disk", "set_options",
         "snapshot_create", "snapshot_delete", "snapshot_rollback", "backup_now", "backup_restore", "clone",
-        "create", "delete", "database_create",
+        "create", "delete", "database_create", "vm_create", "image_download",
     ]
     params: dict[str, Any] = Field(default_factory=dict)
 
@@ -80,7 +84,9 @@ def _validate_action_parameters(action: str, vmid: int | None, params: dict[str,
 
     if not isinstance(params, dict):
         raise ValueError("Proxmox action parameters must be an object.")
-    if action not in NEW_GUEST_ACTIONS and vmid is None:
+    if action in NODE_ACTIONS and vmid is not None:
+        raise ValueError("This Proxmox action changes the node, not a guest; it takes no VMID.")
+    if action not in NEW_GUEST_ACTIONS | NODE_ACTIONS and vmid is None:
         raise ValueError("This Proxmox action requires an exact guest VMID.")
 
     tool = get_tool(ACTION_TOOLS[action])
@@ -88,7 +94,7 @@ def _validate_action_parameters(action: str, vmid: int | None, params: dict[str,
         raise ValueError("The Proxmox action has no registered capability.")
 
     normalized = dict(params)
-    if action in ("create", "database_create") and "newid" in normalized:
+    if action in ("create", "database_create", "vm_create") and "newid" in normalized:
         requested = normalized.pop("newid")
         if "vmid" in normalized and normalized["vmid"] != requested:
             raise ValueError("The requested new VMID was supplied twice with different values.")
@@ -185,16 +191,19 @@ async def propose_action(body: ActionProposal, request: Request):
     new_vmid = allocated_vmid
     if new_vmid is None:
         new_vmid = approval_arguments.get("newid")
-    if new_vmid is None and body.action in ("create", "database_create"):
+    if new_vmid is None and body.action in ("create", "database_create", "vm_create"):
         new_vmid = approval_arguments.get("vmid")
 
     if body.action == "clone":
         target_vmid = approval_arguments.get("vmid")
     elif body.action in NEW_GUEST_ACTIONS:
         target_vmid = new_vmid
+    elif body.action in NODE_ACTIONS:
+        target_vmid = None
     else:
         target_vmid = approval_arguments.get("vmid")
-    if type(target_vmid) is not int or not (1 <= target_vmid <= 999_999_999):
+    if body.action not in NODE_ACTIONS and (type(target_vmid) is not int
+                                             or not (1 <= target_vmid <= 999_999_999)):
         raise HTTPException(503, {"code": "proxmox_action_unavailable",
                                   "message": "The AI service did not return the exact approved VMID."})
 
@@ -208,7 +217,8 @@ async def propose_action(body: ActionProposal, request: Request):
         "vmid": target_vmid,
         "type": approval_arguments.get("expected_type") or approval_arguments.get("type"),
         "name": (approval_arguments.get("expected_name") or approval_arguments.get("name")
-                 or approval_arguments.get("hostname")),
+                 or approval_arguments.get("hostname")
+                 or (approval_arguments.get("plan") or {}).get("name") or approval_arguments.get("image")),
         "approval_text": format_approval_required(tool, approval_arguments, None),
     }
     if approval_arguments.get("node") != body.node:

@@ -15,7 +15,8 @@ DESTRUCTIVE_TOOLS = frozenset({
     "proxmox_guest_delete", "proxmox_snapshot_delete", "proxmox_snapshot_rollback", "proxmox_backup_restore",
     "network_tailnet_device_remove", "network_tailnet_grant_remove", "network_tailnet_key_revoke",
 })
-NEW_GUEST_TOOLS = frozenset({"proxmox_guest_create", "proxmox_backup_restore", "proxmox_database_create"})
+NEW_GUEST_TOOLS = frozenset({"proxmox_guest_create", "proxmox_backup_restore", "proxmox_database_create",
+                             "proxmox_vm_create"})
 TAILNET_WIDE_TOOLS = frozenset({"network_tailnet_dns_set", "network_tailnet_grant_add",
                                 "network_tailnet_grant_remove", "network_tailnet_key_revoke"})
 DEVICE_TOOLS = frozenset({"network_tailnet_device_set", "network_tailnet_device_remove"})
@@ -78,8 +79,9 @@ def _device_placement(device) -> dict:
 
 
 def _new_guest_placement(name: str, arguments: dict) -> dict:
-    if name == "proxmox_database_create":
-        # The frozen plan the approval executes (services/database_guests.py): its create form names the pool.
+    if name in ("proxmox_database_create", "proxmox_vm_create"):
+        # The frozen plan the approval executes (services/database_guests.py, services/vm_profiles.py): its
+        # create form names the pool and the plan the tags set right after the create.
         plan = arguments.get("plan")
         plan = plan if isinstance(plan, dict) else {}
         create = plan.get("create")

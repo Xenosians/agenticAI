@@ -263,6 +263,13 @@ def build_cases(run: str, project: str, pool: str | None = None) -> list[tuple[s
          "Force stop guest {proxmox_database_vmid} on node {proxmox_node}.", True),
         ("proxmox-delete-database", "proxmox_guest_delete",
          "Delete guest {proxmox_database_vmid} on node {proxmox_node}.", True),
+        # VM profiles (owner decisions 1 Dec 2026): the read runs; the download and the VM are proposed and
+        # rejected, so an acceptance run never fetches gigabytes or builds a VM on the owner's node.
+        ("proxmox-vm-profiles", "proxmox_vm_profiles", "Which VM profiles can Janus create on node {proxmox_node}?",
+         None),
+        ("proxmox-image-download", "proxmox_image_download",
+         "Download the opnsense-26.7 image to node {proxmox_node}.", "reject"),
+        ("proxmox-vm-create", "proxmox_vm_create", "Create a network-dash VM on node {proxmox_node}.", "reject"),
     ]
 
 

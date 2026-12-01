@@ -15,6 +15,7 @@ def test_each_proxmox_read_is_registered_with_read_only_semantics_and_one_provid
         "proxmox_node_storage", "proxmox_recent_tasks", "proxmox_database_inventory",
         "proxmox_backups", "proxmox_node_disks", "proxmox_guest_snapshots", "proxmox_node_network",
         "proxmox_ha_status", "proxmox_disk_smart", "proxmox_node_maintenance", "proxmox_node_load",
+        "proxmox_vm_profiles",
     }
     assert set(PROXMOX_TOOLS) == reads | POWER_TOOLS | set(PROXMOX_CHANGE_TOOLS)
     assert set(PROXMOX_TOOLS) <= set(TOOLS)

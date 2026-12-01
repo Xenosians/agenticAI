@@ -701,6 +701,10 @@ class Settings(
     proxmox_alt_urls: str | None = None
     proxmox_read_attempts: int = Field(default=3, ge=1, le=5)
     proxmox_retry_wait_seconds: float = Field(default=0.5, ge=0, le=3)
+    # The public SSH key(s) a cloud-image VM profile installs through cloud-init (an authorized_keys-style
+    # file of 1-4 OpenSSH public key lines; no password is ever set). Without it only installer VMs can be
+    # created.
+    proxmox_vm_ssh_public_key_file: Path | None = None
 
     # DNS integrity check: a public resolver asked by plain DNS, the same
     # provider's DNS-over-HTTPS address, and the names checked when the user
