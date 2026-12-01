@@ -30,7 +30,7 @@ from .guard import FitGuard, StageGate
 from .job import TrainingJob, load_job
 from .loading import (NotAdmitted, admitted_load, fetch_dataset, fetch_model, load_base, load_tokenizer,
                       lora_targets, own_output, require_admissions)
-from .loss import answer_only_trainer
+from .loss import answer_only_preference_trainer, answer_only_trainer
 from .prompts import encode_prompt, render_prompt, tokenizes_messages_itself
 from .scoring import score_case, tool_call_reward
 
@@ -460,7 +460,9 @@ class Run:
                               per_device_train_batch_size=1, gradient_accumulation_steps=settings.gradient_accumulation,
                               save_strategy="no", lr_scheduler_type="cosine")
         common.pop("save_only_model")
-        trainer = pretokenized(DPOTrainer)(model=model, ref_model=None, args=DPOConfig(
+        # Logits only for the answer positions (25 Nov 2026: the full-sequence logits ran a 15 GB T4 out of
+        # memory with a 3k-token specialist prompt); the loss and gradients are TRL's own (tests pin them).
+        trainer = pretokenized(answer_only_preference_trainer(DPOTrainer))(model=model, ref_model=None, args=DPOConfig(
             **common, beta=settings.beta, loss_type=[settings.loss_type], max_length=max_length),
             train_dataset=dataset, processing_class=self.tokenizer, peft_config=peft_config,
             callbacks=[self.stop_callback()])

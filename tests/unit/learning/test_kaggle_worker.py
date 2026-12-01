@@ -137,6 +137,8 @@ def test_the_kernel_runs_the_shared_worker_and_zips_the_run_into_its_output():
     compile(script, "kernel.py", "exec")                  # a valid Python script
     # The worker may fetch a base the job names by its pinned public commit (it runs offline otherwise).
     assert "HF_HUB_OFFLINE='0'" in script and "HF_HUB_DISABLE_TELEMETRY='1'" in script
+    # 25 Nov 2026: DPO's out-of-memory error on the T4 named fragmentation; the worker asks for growable blocks.
+    assert "PYTORCH_CUDA_ALLOC_CONF='expandable_segments:True'" in script
 
 
 def test_the_kernel_finds_the_job_whether_kaggle_kept_the_zip_or_unpacked_it(tmp_path, monkeypatch):
