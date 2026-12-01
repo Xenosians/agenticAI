@@ -66,6 +66,17 @@ specialist (`learning/continual/automation/specialists.py`):
   tokens), then DPO on the model's own wrong answers. A stage is kept only
   when it beats the specialist it started from on the held-out cases; when
   none does, the cycle ends `rejected` without a candidate.
+- Every training stage runs under the fit guard (owner, 1 December 2026), not
+  SFT alone. SFT is scored on its validation rows, DPO on preference pairs held
+  out from training (`guard.validation_fraction`, at least one), and PPO on the
+  mean reward over the job's validation prompts (the guard sees `1 - reward`).
+  A stage stops on overfitting (the held-out figure stalls while the training
+  figure keeps improving), a plateau, underfitting or a non-finite figure, and
+  keeps the adapter of its best held-out evaluation: SFT through its
+  checkpoints; DPO and PPO save none, so the best adapter weights are kept in
+  memory and put back. Each stage's result reports `guard` (best step, fit
+  verdict, why it stopped, `restored_best_step`). With nothing to hold out
+  (one preference pair, one prompt), DPO and PPO do not train.
 - The job carries the limits above: the worker pauses
   `CONTINUAL_STEP_PAUSE_SECONDS` (at most 60) between optimizer steps and
   holds at most `CONTINUAL_GPU_MEMORY_FRACTION` of GPU memory. For a request,

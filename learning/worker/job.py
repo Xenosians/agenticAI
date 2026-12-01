@@ -151,6 +151,8 @@ class DPOSettings(Strict):
     gradient_accumulation: int = Field(default=8, ge=1, le=256)
     self_generated_pairs: bool = True   # the model's own wrong answers become the rejected side
     pair_limit: int = Field(default=64, ge=1, le=10000)
+    # How often the fit guard scores the held-out pairs (job.guard.validation_fraction of them).
+    evaluations_per_epoch: int = Field(default=2, ge=1, le=100)
 
 
 class PPOSettings(Strict):
@@ -162,6 +164,8 @@ class PPOSettings(Strict):
     clip_range: float = Field(default=0.2, gt=0, lt=1)
     kl_beta: float = Field(default=0.04, ge=0, le=1)
     max_new_tokens: int = Field(default=256, ge=8, le=4096)
+    # How often the fit guard scores the reward on held-out prompts (the job's validation rows).
+    evaluations_per_epoch: int = Field(default=2, ge=1, le=100)
 
 
 class GuardSettings(Strict):

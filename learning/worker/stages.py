@@ -22,7 +22,7 @@ import time
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .data import (Collator, cases_digest, encode_answer, encode_pair_ids, heldout_cases, preference_rows, sft_rows,
                    split)
@@ -96,6 +96,66 @@ def pretokenized(trainer_class):
             return dataset
 
     return PreTokenized
+
+
+def adapter_state(model) -> dict:
+    """The trainable (adapter) weights only, on the CPU: a few megabytes, never the frozen base."""
+    return {name: parameter.detach().to("cpu", copy=True)
+            for name, parameter in model.named_parameters() if parameter.requires_grad}
+
+
+def guarded_by(guard: FitGuard, *, train_metric: str, validation_metric: str, loss=None):
+    """A trainer callback that runs a stage under the fit guard (owner, 1 Dec 2026: the whole sequence).
+
+    The trainer evaluates on held-out rows it never trains on (DPO: held-out preference pairs; PPO: the job's
+    validation prompts). Each evaluation goes to the guard with the latest training figure; ``loss`` maps a
+    figure where higher is better (PPO's reward) to one where lower is (``1 - reward``). The guard stops the
+    stage on overfitting, a plateau or underfitting, and at once on a non-finite figure. DPO and PPO save no
+    checkpoints (a reference copy and a sampler make them costly), so the adapter weights of the best
+    evaluation are kept in memory and ``restore_best`` puts them back when a later evaluation was worse.
+    """
+    from transformers import TrainerCallback
+
+    convert = loss or (lambda value: value)
+
+    class Guarded(TrainerCallback):
+        def __init__(self):
+            self.latest: float | None = None
+            self.best_state: dict | None = None
+            self.restored_best_step: int | None = None
+            self.model: Callable[[], Any] | None = None   # set by the stage: returns the model being trained
+
+        def on_log(self, args, state, control, logs=None, **kwargs):
+            logs = logs or {}
+            if train_metric in logs and logs[train_metric] is not None:
+                self.latest = convert(float(logs[train_metric]))
+            if validation_metric not in logs:
+                return
+            value = logs[validation_metric]
+            validation = convert(float(value)) if value is not None else float("nan")
+            train = self.latest if self.latest is not None else validation
+            before = guard.best_step
+            if guard.observe(step=state.global_step, train_loss=train, validation_loss=validation) == "stop":
+                control.should_training_stop = True
+            if guard.best_step != before and self.model is not None:
+                self.best_state = adapter_state(self.model())
+
+        def restore_best(self, model, *, final_step: int) -> int | None:
+            if self.best_state is None or guard.best_step is None or guard.best_step == final_step:
+                return None
+            current = dict(model.named_parameters())
+            import torch
+
+            with torch.no_grad():
+                for name, saved in self.best_state.items():
+                    current[name].copy_(saved.to(current[name].device))
+            self.restored_best_step = guard.best_step
+            return guard.best_step
+
+        def summary(self) -> dict:
+            return guard.summary() | {"restored_best_step": self.restored_best_step}
+
+    return Guarded()
 
 
 def pin_one_gpu() -> None:
@@ -444,9 +504,19 @@ class Run:
             return {"ran": False, "max_length": max_length, "dropped_pairs": dropped,
                     "reason": f"every preference pair needs more than {max_length} tokens; "
                               f"dropped {dropped} pair(s)"}
-        dataset = self.as_dataset([{"prompt_ids": prompt_ids, "chosen_ids": chosen_ids,
-                                    "rejected_ids": rejected_ids}
-                                   for prompt_ids, chosen_ids, rejected_ids in kept])
+        # Pairs held out for the fit guard, never trained on (owner, 1 Dec 2026: the whole training sequence
+        # runs under the underfit/overfit guard). With fewer than two pairs nothing could be held out.
+        train_pairs, validation_pairs = split(kept, job.guard.validation_fraction, job.seed)
+        if not validation_pairs:
+            return {"ran": False, "max_length": max_length, "pairs": len(kept), "dropped_pairs": dropped,
+                    "reason": "DPO needs at least two preference pairs: one is held out for the fit guard"}
+
+        def rows(items):
+            return self.as_dataset([{"prompt_ids": prompt_ids, "chosen_ids": chosen_ids,
+                                     "rejected_ids": rejected_ids}
+                                    for prompt_ids, chosen_ids, rejected_ids in items])
+
+        dataset, validation = rows(train_pairs), rows(validation_pairs)
         model = self.with_adapter(current, trainable=True)
         peft_config = None
         if current is None:
@@ -456,28 +526,36 @@ class Run:
                                      target_modules=lora_targets(self.model_directory),
                                      lora_dropout=job.sft.lora_dropout, task_type="CAUSAL_LM")
         directory = self.output / "stages" / "dpo"
+        steps_per_epoch = max(1, math.ceil(len(train_pairs) / settings.gradient_accumulation))
+        eval_every = max(1, steps_per_epoch // settings.evaluations_per_epoch)
+        guard = FitGuard(patience=job.guard.patience, min_improvement=job.guard.min_improvement,
+                         underfit_loss=job.guard.underfit_loss)
+        watch = guarded_by(guard, train_metric="loss", validation_metric="eval_loss")
         common, _ = self.args(directory, num_train_epochs=settings.epochs, learning_rate=settings.learning_rate,
-                              per_device_train_batch_size=1, gradient_accumulation_steps=settings.gradient_accumulation,
-                              save_strategy="no", lr_scheduler_type="cosine")
+                              per_device_train_batch_size=1, per_device_eval_batch_size=1,
+                              gradient_accumulation_steps=settings.gradient_accumulation, save_strategy="no",
+                              eval_strategy="steps", eval_steps=eval_every, lr_scheduler_type="cosine")
         common.pop("save_only_model")
         # Logits only for the answer positions (25 Nov 2026: the full-sequence logits ran a 15 GB T4 out of
         # memory with a 3k-token specialist prompt); the loss and gradients are TRL's own (tests pin them).
         trainer = pretokenized(answer_only_preference_trainer(DPOTrainer))(model=model, ref_model=None, args=DPOConfig(
             **common, beta=settings.beta, loss_type=[settings.loss_type], max_length=max_length),
-            train_dataset=dataset, processing_class=self.tokenizer, peft_config=peft_config,
-            callbacks=[self.stop_callback()])
+            train_dataset=dataset, eval_dataset=validation, processing_class=self.tokenizer,
+            peft_config=peft_config, callbacks=[self.stop_callback(), watch])
+        watch.model = lambda: trainer.model
         trainer.train()
         adapter = directory / "adapter"
         trained = trainer.model
+        watch.restore_best(trained, final_step=trainer.state.global_step)
         if "ref" in getattr(trained, "peft_config", {}):
             trained.delete_adapter("ref")
         trained.save_pretrained(str(adapter), selected_adapters=["default"])
         losses = [entry["loss"] for entry in trainer.state.log_history if "loss" in entry]
         evaluation = self.evaluate(trained, "dpo")
-        return {"ran": True, "adapter": adapter, "pairs": len(kept), "dropped_pairs": dropped,
-                "max_length": max_length, "self_generated": bool(mined),
+        return {"ran": True, "adapter": adapter, "pairs": len(train_pairs), "validation_pairs": len(validation_pairs),
+                "dropped_pairs": dropped, "max_length": max_length, "self_generated": bool(mined),
                 "beta": settings.beta, "first_loss": losses[0] if losses else None,
-                "last_loss": losses[-1] if losses else None, **evaluation}
+                "last_loss": losses[-1] if losses else None, "guard": watch.summary(), **evaluation}
 
     def mine_pairs(self, current: Path | None, limit: int) -> list[dict]:
         """The model's own wrong answers to training prompts, paired with the reviewed answer."""
@@ -509,8 +587,20 @@ class Run:
             # trl's GRPO samples from text prompts; this tokenizer's prompt as text re-tokenizes to other ids.
             return {"ran": False, "reason": "PPO needs a text chat template; this tokenizer encodes messages itself"}
         rows = sft_rows(train_path)
-        dataset = self.as_dataset([{"prompt": self.render(row["prompt_messages"]),
-                                    "expected": row["chosen"]} for row in rows])
+        validation_path = self.dataset_directory / job.dataset.validation if job.dataset.validation else None
+        validation_rows = (sft_rows(validation_path)
+                           if validation_path is not None and validation_path.is_file() else None)
+        if validation_rows is None:
+            rows, validation_rows = split(rows, job.guard.validation_fraction, job.seed)
+        if not rows or not validation_rows:
+            # Owner, 1 Dec 2026: the whole sequence runs under the fit guard, which needs held-out prompts.
+            return {"ran": False, "reason": "PPO needs training prompts and held-out prompts for its fit guard"}
+
+        def prompts(items):
+            return self.as_dataset([{"prompt": self.render(row["prompt_messages"]), "expected": row["chosen"]}
+                                    for row in items])
+
+        dataset, validation = prompts(rows), prompts(validation_rows)
         rewards: list[float] = []
 
         def reward(completions, expected, **kwargs):
@@ -527,25 +617,39 @@ class Run:
                                      target_modules=lora_targets(self.model_directory),
                                      lora_dropout=job.sft.lora_dropout, task_type="CAUSAL_LM")
         directory = self.output / "stages" / "ppo"
+        eval_every = max(1, len(rows) // settings.evaluations_per_epoch)
+        guard = FitGuard(patience=job.guard.patience, min_improvement=job.guard.min_improvement,
+                         underfit_loss=job.guard.underfit_loss)
+        # A reward is better when higher: the guard sees 1 - mean reward, a loss in [0, 1].
+        watch = guarded_by(guard, train_metric="reward", validation_metric="eval_reward",
+                           loss=lambda value: 1.0 - value)
         common, _ = self.args(directory, num_train_epochs=settings.epochs, learning_rate=settings.learning_rate,
                               per_device_train_batch_size=settings.samples_per_prompt,
-                              gradient_accumulation_steps=1, save_strategy="no")
+                              per_device_eval_batch_size=settings.samples_per_prompt,
+                              gradient_accumulation_steps=1, save_strategy="no",
+                              eval_strategy="steps", eval_steps=eval_every)
         common.pop("save_only_model")
         trainer = GRPOTrainer(model=model, reward_funcs=[reward], args=GRPOConfig(
             **common, num_generations=settings.samples_per_prompt, max_completion_length=settings.max_new_tokens,
             beta=settings.kl_beta, epsilon=settings.clip_range, loss_type="grpo"),
-            train_dataset=dataset, processing_class=self.tokenizer, peft_config=peft_config,
-            callbacks=[self.stop_callback()])
+            train_dataset=dataset, eval_dataset=validation, processing_class=self.tokenizer,
+            peft_config=peft_config, callbacks=[self.stop_callback(), watch])
+        watch.model = lambda: trainer.model
         trainer.train()
         adapter = directory / "adapter"
         trained = trainer.model
+        watch.restore_best(trained, final_step=trainer.state.global_step)
         if "ref" in getattr(trained, "peft_config", {}):
             trained.delete_adapter("ref")
         trained.save_pretrained(str(adapter), selected_adapters=["default"])
         evaluation = self.evaluate(trained, "ppo")
         steps = trainer.state.global_step
+        summary = watch.summary()
+        summary["best_validation_reward"] = (None if summary["best_validation_loss"] is None
+                                             else round(1.0 - summary["best_validation_loss"], 4))
         return {"ran": True, "adapter": adapter, "method": "ppo-clip, group-relative baseline (GRPO)",
                 "steps": steps, "samples_per_prompt": settings.samples_per_prompt,
+                "validation_prompts": len(validation_rows), "guard": summary,
                 "mean_reward": round(sum(rewards) / len(rewards), 4) if rewards else None, **evaluation}
 
     @staticmethod

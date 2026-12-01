@@ -3,6 +3,7 @@
 The held-out gate decides what is kept; nothing here mocks the training libraries.
 """
 import json
+import math
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -169,11 +170,124 @@ def test_dpo_trains_on_the_jobs_preference_pairs(tmp_path, tiny_base):
         for target in TRAIN_TARGETS[:4]])
     result = run(job, tmp_path / "out")
     dpo = stage(result, "dpo")
-    assert dpo["ran"] and dpo["pairs"] == 4
+    # One of the four pairs is held out: the fit guard's validation pair, never trained on.
+    assert dpo["ran"] and (dpo["pairs"], dpo["validation_pairs"]) == (3, 1)
     assert dpo["kept"] in (True, False) and dpo["reason"] in {"better", "not_better", "nothing_passed"}
     adapter = tmp_path / "out" / dpo["adapter"]
     assert (adapter / "adapter_model.safetensors").is_file()
     assert not (adapter / "ref").exists()      # the frozen reference copy is never saved as the result
+
+
+def test_dpo_trains_under_the_fit_guard_on_held_out_pairs(tmp_path, tiny_base):
+    """Owner, 1 Dec 2026: the whole training sequence runs under the underfit/overfit guard, not SFT alone."""
+    from learning.worker.guard import FIT_VERDICTS
+
+    job = make_job(tmp_path, tiny_base, stages=["dpo"], dpo={
+        "epochs": 2, "learning_rate": 0.001, "max_length": 256, "gradient_accumulation": 1,
+        "self_generated_pairs": False, "evaluations_per_epoch": 2})
+    _write_jsonl(job.parent / "data/preferences.jsonl", [
+        {"prompt_messages": _messages(f"check {target}"), "chosen": ANSWER, "rejected": "I cannot help."}
+        for target in TRAIN_TARGETS])
+    dpo = stage(run(job, tmp_path / "out"), "dpo")
+    assert dpo["ran"], dpo
+    assert dpo["pairs"] + dpo["validation_pairs"] == len(TRAIN_TARGETS) and dpo["validation_pairs"] >= 1
+    guard = dpo["guard"]
+    assert guard["evaluations"] >= 2 and guard["fit"] in FIT_VERDICTS
+    assert guard["best_step"] is not None and math.isfinite(guard["best_validation_loss"])
+
+
+def test_dpo_never_trains_without_a_pair_held_out_for_its_fit_guard(tmp_path, tiny_base, monkeypatch):
+    job = make_job(tmp_path, tiny_base, stages=["dpo"],
+                   dpo={"epochs": 1, "max_length": 256, "self_generated_pairs": False})
+    _write_jsonl(job.parent / "data/preferences.jsonl",
+                 [{"prompt_messages": _messages("check host"), "chosen": ANSWER, "rejected": "No."}])
+    runner = _stage_runner(tmp_path, tiny_base, monkeypatch, job_path=job)
+    monkeypatch.setattr(runner, "with_adapter", lambda *a, **k: pytest.fail("one pair: nothing is trained"))
+    outcome = runner.dpo(None)
+    assert outcome["ran"] is False and outcome["pairs"] == 1
+    assert "fit guard" in outcome["reason"]
+
+
+def test_ppo_never_trains_without_prompts_held_out_for_its_fit_guard(tmp_path, tiny_base, monkeypatch):
+    job = make_job(tmp_path, tiny_base, stages=["ppo"], role="hub")
+    (job.parent / "data/validation.jsonl").unlink()
+    _write_jsonl(job.parent / "data/train.jsonl", [{"prompt_messages": _messages("check host"), "chosen": ANSWER}])
+    runner = _stage_runner(tmp_path, tiny_base, monkeypatch, job_path=job)
+    monkeypatch.setattr(runner, "with_adapter", lambda *a, **k: pytest.fail("one prompt: nothing is trained"))
+    outcome = runner.ppo(None)
+    assert outcome["ran"] is False and "fit guard" in outcome["reason"]
+
+
+def _lora(tiny_base):
+    from peft import LoraConfig, get_peft_model
+    from transformers import AutoModelForCausalLM
+
+    return get_peft_model(AutoModelForCausalLM.from_pretrained(tiny_base),
+                          LoraConfig(r=4, lora_alpha=8, target_modules="all-linear", task_type="CAUSAL_LM"))
+
+
+def _nudge(model):
+    with torch.no_grad():
+        for name, parameter in model.named_parameters():
+            if "lora_B" in name:
+                parameter.add_(0.01)
+
+
+def test_the_guard_stops_a_stage_that_overfits_and_puts_back_its_best_adapter(tiny_base):
+    """DPO and PPO save no checkpoints: the guard keeps the adapter of the best evaluation in memory."""
+    from transformers import TrainerControl
+
+    from learning.worker.guard import FitGuard
+    from learning.worker.stages import adapter_state, guarded_by
+
+    model = _lora(tiny_base)
+    guard = FitGuard(patience=2, min_improvement=0.01)
+    watch = guarded_by(guard, train_metric="loss", validation_metric="eval_loss")
+    watch.model = lambda: model
+    control = TrainerControl()
+
+    def step(number, train, validation):
+        _nudge(model)
+        state = SimpleNamespace(global_step=number)
+        watch.on_log(None, state, control, logs={"loss": train})
+        watch.on_log(None, state, control, logs={"eval_loss": validation})
+
+    step(1, 0.69, 0.69)
+    step(2, 0.50, 0.55)
+    best = adapter_state(model)
+    step(3, 0.30, 0.60)
+    assert not control.should_training_stop
+    step(4, 0.10, 0.70)          # held-out loss worse twice while the training loss keeps falling
+    assert control.should_training_stop and guard.reason == "overfit"
+    assert watch.restore_best(model, final_step=4) == 2
+    restored = adapter_state(model)
+    assert restored.keys() == best.keys() and all(torch.equal(restored[key], best[key]) for key in best)
+    assert watch.summary()["restored_best_step"] == 2
+
+
+def test_a_reward_stage_is_guarded_on_its_held_out_reward(tiny_base):
+    """PPO has no validation loss: one minus the mean held-out reward stands in for it (lower is better)."""
+    from transformers import TrainerControl
+
+    from learning.worker.guard import FitGuard
+    from learning.worker.stages import guarded_by
+
+    model = _lora(tiny_base)
+    guard = FitGuard(patience=2, min_improvement=0.01)
+    watch = guarded_by(guard, train_metric="reward", validation_metric="eval_reward",
+                       loss=lambda reward: 1.0 - reward)
+    watch.model = lambda: model
+    control = TrainerControl()
+    for number, (train, held_out) in enumerate([(0.2, 0.25), (0.6, 0.5)], start=1):
+        _nudge(model)
+        state = SimpleNamespace(global_step=number)
+        watch.on_log(None, state, control, logs={"reward": train, "loss": 0.0})
+        watch.on_log(None, state, control, logs={"eval_reward": held_out, "eval_loss": 0.0})
+    assert [(row[1], row[2]) for row in guard.history] == [(0.8, 0.75), (0.4, 0.5)]
+    assert guard.best_step == 2 and not control.should_training_stop
+    assert watch.restore_best(model, final_step=2) is None      # the last evaluation was the best
+    watch.on_log(None, SimpleNamespace(global_step=3), control, logs={"eval_reward": None})
+    assert control.should_training_stop and guard.reason == "diverged"
 
 
 def test_dpo_without_any_pairs_is_skipped_not_failed(tmp_path, tiny_base):
@@ -211,6 +325,8 @@ def test_the_weight_space_merge_combines_adapters_of_the_same_base(tmp_path, tin
 
 
 def test_ppo_optimises_the_tool_call_reward_for_the_hub(tmp_path, tiny_base):
+    from learning.worker.guard import FIT_VERDICTS
+
     result = run(add_unlearnable_case(make_job(tmp_path, tiny_base, stages=["sft", "ppo"], role="hub")),
                  tmp_path / "out")
     ppo = stage(result, "ppo")
@@ -218,6 +334,10 @@ def test_ppo_optimises_the_tool_call_reward_for_the_hub(tmp_path, tiny_base):
     assert ppo["method"].startswith("ppo-clip")
     assert ppo["steps"] >= 1 and "mean_reward" in ppo
     assert ppo["reason"] in {"better", "not_better", "nothing_passed"}
+    # Under the fit guard on the job's validation prompts (owner, 1 Dec 2026), like SFT and DPO.
+    assert ppo["validation_prompts"] == len(VALIDATION_TARGETS)
+    assert ppo["guard"]["evaluations"] >= 1 and ppo["guard"]["fit"] in FIT_VERDICTS
+    assert 0.0 <= ppo["guard"]["best_validation_reward"] <= 1.0
 
 
 def test_a_start_that_already_passes_every_case_trains_nothing(tmp_path, tiny_base, monkeypatch):
@@ -332,10 +452,11 @@ def test_dpo_raises_its_budget_so_trls_prompt_filter_cannot_empty_the_dataset(tm
     captured = {}
 
     class FakeDPOTrainer:
-        def __init__(self, *, model, ref_model, args, train_dataset, processing_class, peft_config, callbacks):
-            captured.update(args=args, dataset=train_dataset)
+        def __init__(self, *, model, ref_model, args, train_dataset, eval_dataset, processing_class, peft_config,
+                     callbacks):
+            captured.update(args=args, dataset=train_dataset, validation=eval_dataset)
             self.model = _FakeModel()
-            self.state = SimpleNamespace(log_history=[])
+            self.state = SimpleNamespace(log_history=[], global_step=0)
 
         def train(self):
             pass
@@ -345,7 +466,8 @@ def test_dpo_raises_its_budget_so_trls_prompt_filter_cannot_empty_the_dataset(tm
                         "self_generated_pairs": False})
     long_messages = _messages("check host " + "x" * 300)
     _write_jsonl(job.parent / "data/preferences.jsonl",
-                 [{"prompt_messages": long_messages, "chosen": ANSWER, "rejected": "I cannot help."}])
+                 [{"prompt_messages": long_messages, "chosen": ANSWER, "rejected": rejected}
+                  for rejected in ("I cannot help.", "No.")])
     runner = _stage_runner(tmp_path, tiny_base, monkeypatch, job_path=job)
     # The real DPOConfig is built from these arguments: pin CPU precision, or TRL's bf16 default makes the
     # test depend on whether this machine's GPU is visible and supports bf16 (Run.args always sets them).
@@ -358,11 +480,14 @@ def test_dpo_raises_its_budget_so_trls_prompt_filter_cannot_empty_the_dataset(tm
 
     outcome = runner.dpo(Path("adapter"))
     prompt_ids = runner.encode(long_messages)
-    assert outcome["ran"] is True and outcome["pairs"] == 1 and outcome["dropped_pairs"] == 0
+    assert outcome["ran"] is True and outcome["dropped_pairs"] == 0
+    assert (outcome["pairs"], outcome["validation_pairs"]) == (1, 1)
     assert outcome["max_length"] >= len(prompt_ids) + len(encode_answer(runner.tokenizer, ANSWER))
     assert captured["args"].max_length == outcome["max_length"]
     [row] = list(captured["dataset"])
     assert row["prompt_ids"] == prompt_ids
+    [held_out] = list(captured["validation"])
+    assert held_out["prompt_ids"] == prompt_ids
 
 
 def test_dpo_counts_pairs_over_the_ceiling_and_returns_no_improvement_instead_of_crashing(tmp_path, tiny_base,

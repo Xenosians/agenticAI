@@ -149,4 +149,5 @@ def test_the_dpo_stage_trains_with_the_answer_only_trainer(tmp_path, tiny, monke
     result = run(job, tmp_path / "out")
     dpo = stage(result, "dpo")
     assert built == ["DPOTrainer"]
-    assert dpo["ran"] and dpo["pairs"] == 4 and dpo["first_loss"] is not None
+    # One of the four pairs is held out for the fit guard (owner, 1 Dec 2026), never trained on.
+    assert dpo["ran"] and (dpo["pairs"], dpo["validation_pairs"]) == (3, 1) and dpo["first_loss"] is not None
