@@ -183,8 +183,13 @@ def load_base(job: TrainingJob, directory: Path, gguf_file: str | None, *, devic
 
         AutoModelForCausalLM = getattr(transformers, MISTRAL3_CLASS)  # noqa: N806
 
+    from .attention import EQUAL_HEADS_SDPA, register_equal_heads_sdpa
+
     dtype = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}[dtype_name]
-    options: dict = {"trust_remote_code": False, "dtype": dtype}
+    # SDPA with equal head counts (1 Dec 2026): grouped key/value heads sent PyTorch's SDPA to its math kernel
+    # on a T4, building the whole fp32 attention matrix (see attention.py).
+    register_equal_heads_sdpa()
+    options: dict = {"trust_remote_code": False, "dtype": dtype, "attn_implementation": EQUAL_HEADS_SDPA}
     if gguf_file:
         options["gguf_file"] = gguf_file
     if quantize_4bit:
