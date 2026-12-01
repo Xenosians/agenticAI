@@ -35,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -273,12 +274,17 @@ class SpecialistCandidateStore:
             if not last or last.get("fingerprint") != fingerprint:
                 return True
             outcome = last.get("outcome")
-            if outcome in self.DONE or outcome in self.PENDING:
+            recorded = last.get("worker_digest")
+            worker_changed = bool(worker_digest and recorded and recorded != worker_digest)
+            if outcome in self.PENDING:
                 return False
+            if outcome in self.DONE:
+                # A stage that crashed (a worker bug) never had its chance: the verdict stands only until the
+                # worker code changes (DPO under fp16 on Kaggle, 1 Dec 2026).
+                return worker_changed and bool(_stage_errors(last))
             if outcome != self.FAILED:
                 return True                      # interrupted or an unknown outcome: try again
-            recorded = last.get("worker_digest")
-            if worker_digest and recorded and recorded != worker_digest:
+            if worker_changed:
                 return True                      # the worker changed: the old failure may be fixed
             attempted = _attempted_at(last)
             if attempted is None:
@@ -351,6 +357,28 @@ def candidate_manifest(target: SpecialistTarget, candidate: dict, run_directory:
     profile = resolve_worker_prompt_profile(config=load_training_config(target.config_path), base_profile=base)
     return SimpleNamespace(base_model_path=str(base.model_path), adapter_directory=candidate["adapter_directory"],
                            worker_prompt_profile=profile, output_directory=str(run_directory))
+
+
+def crashed_stages(result: dict) -> list[str]:
+    """The stages of a worker run that crashed (an error, not a verdict), in run order."""
+    return [str(stage.get("stage")) for stage in result.get("stages") or []
+            if isinstance(stage, dict) and stage.get("error")]
+
+
+def _stage_errors(last: dict) -> list[str]:
+    """The crashed stages of a recorded run: kept with the record, else read from its fetched run, else taken
+    from a no-improvement reason naming a crash (records written before stage errors were kept)."""
+    if isinstance(last.get("stage_errors"), list):
+        return [str(stage) for stage in last["stage_errors"]]
+    run_directory = last.get("run_directory")
+    if run_directory:
+        try:
+            return crashed_stages(json.loads((Path(run_directory) / "result.json").read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            pass
+    reason = str(last.get("reason") or "")
+    crashed = re.match(r"(\w+) failed: ", reason)
+    return [crashed.group(1)] if crashed else []
 
 
 def _no_improvement_reason(result: dict) -> str:
@@ -735,6 +763,7 @@ class SpecialistIdleTrainer:
         except (OSError, ValueError, TransportError) as error:
             result, candidate = {"outcome": "failed", "error": f"{type(error).__name__}: {error}"}, None
         outcome = result.get("outcome")
+        details["stage_errors"] = crashed_stages(result)
         if candidate is not None:
             recorded = SpecialistCycleResult(specialist=target.name, outcome="fetched",
                                              candidate=candidate["adapter_directory"])
@@ -934,6 +963,7 @@ class SpecialistIdleTrainer:
         """A run a remote worker trained: Janus's own gate on this machine, in an idle window."""
         started = time.monotonic()
         details = {key: last.get(key) for key in ("job_id", "worker", "worker_digest", "run_directory")}
+        details["stage_errors"] = _stage_errors(last)
 
         def work() -> SpecialistCycleResult:
             if self.yield_reason() is not None:

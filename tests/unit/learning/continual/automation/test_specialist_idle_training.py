@@ -122,6 +122,48 @@ def test_a_failed_run_is_retried_when_the_worker_code_changes(tmp_path):
     assert store.needs_training(target, fingerprint, worker_digest="worker-b", now=now)
 
 
+def test_a_run_whose_stage_crashed_is_retried_when_the_worker_code_changes(tmp_path):
+    """A stage that crashed (a worker bug: DPO under fp16 on Kaggle, 1 Dec 2026) never had its chance, so the
+    run is tried again once the worker code changes, although a verdict was recorded. A verdict from a run in
+    which no stage crashed stands."""
+    write_config(tmp_path, "account", base="small-base", candidate="small-trained", agent="account-specialist")
+    [target] = small_specialist_targets(config_directory=tmp_path, profiles=MODEL_PROFILES, max_weights_gib=2.0,
+                                        weights_bytes=weights(900))
+    store = SpecialistCandidateStore(tmp_path / "state")
+    fingerprint = target.fingerprint(catalog="catalog")
+    for outcome in ("rejected", "candidate"):
+        store.record(target, fingerprint=fingerprint, outcome=outcome, candidate=None, worker_digest="worker-a",
+                     stage_errors=["dpo"])
+        assert not store.needs_training(target, fingerprint, worker_digest="worker-a")
+        assert store.needs_training(target, fingerprint, worker_digest="worker-b")
+    store.record(target, fingerprint=fingerprint, outcome="rejected", candidate=None, worker_digest="worker-a",
+                 stage_errors=[])
+    assert not store.needs_training(target, fingerprint, worker_digest="worker-b")
+
+
+def test_a_verdict_recorded_before_stage_errors_were_kept_reads_the_crash_from_its_run(tmp_path):
+    write_config(tmp_path, "account", base="small-base", candidate="small-trained", agent="account-specialist")
+    [target] = small_specialist_targets(config_directory=tmp_path, profiles=MODEL_PROFILES, max_weights_gib=2.0,
+                                        weights_bytes=weights(900))
+    store = SpecialistCandidateStore(tmp_path / "state")
+    fingerprint = target.fingerprint(catalog="catalog")
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "result.json").write_text(json.dumps({"outcome": "trained", "stages": [
+        {"stage": "sft", "ran": True, "kept": True, "reason": "better"},
+        {"stage": "dpo", "ran": False, "kept": False, "reason": "dpo failed: NotImplementedError: x",
+         "error": "NotImplementedError: x"}]}), encoding="utf-8")
+    store.record(target, fingerprint=fingerprint, outcome="rejected", candidate=None, worker_digest="worker-a",
+                 run_directory=str(run))                    # judged from a fetched run
+    assert store.needs_training(target, fingerprint, worker_digest="worker-b")
+    store.record(target, fingerprint=fingerprint, outcome="rejected", candidate=None, worker_digest="worker-a",
+                 reason="dpo failed: NotImplementedError: x")    # a run that kept nothing: its one stage reason
+    assert store.needs_training(target, fingerprint, worker_digest="worker-b")
+    store.record(target, fingerprint=fingerprint, outcome="rejected", candidate=None, worker_digest="worker-a",
+                 reason="no stage beat the specialist it started from")
+    assert not store.needs_training(target, fingerprint, worker_digest="worker-b")
+
+
 def test_a_failed_run_is_retried_after_its_cooldown(tmp_path):
     write_config(tmp_path, "account", base="small-base", candidate="small-trained", agent="account-specialist")
     [target] = small_specialist_targets(config_directory=tmp_path, profiles=MODEL_PROFILES, max_weights_gib=2.0,
@@ -832,6 +874,32 @@ def test_a_remote_run_without_a_candidate_is_recorded_like_a_local_one(tmp_path,
     asyncio.run(idle.tend_remote())
     assert asyncio.run(idle.tend_remote()).outcome == outcome
     assert idle.store.last(idle.targets[0])["outcome"] == outcome
+
+
+CRASHED_DPO = [{"stage": "sft", "ran": True, "kept": False, "reason": "not_better"},
+               {"stage": "dpo", "ran": False, "kept": False, "reason": "dpo failed: NotImplementedError: x",
+                "error": "NotImplementedError: x"}]
+
+
+def test_a_remote_run_that_kept_nothing_records_which_stages_crashed(tmp_path, monkeypatch):
+    remote = FakeRemote(tmp_path / "remote", states=[False], result={"outcome": "no_improvement",
+                                                                     "stages": CRASHED_DPO})
+    idle, _runtime, _unloaded, _jobs = remote_trainer(tmp_path, monkeypatch, remote)
+    asyncio.run(idle.tend_remote())
+    assert asyncio.run(idle.tend_remote()).outcome == "rejected"
+    assert idle.store.last(idle.targets[0])["stage_errors"] == ["dpo"]
+
+
+def test_a_remote_candidate_judged_by_janus_keeps_the_record_of_its_crashed_stage(tmp_path, monkeypatch):
+    stages = [{**CRASHED_DPO[0], "kept": True, "reason": "better"}, CRASHED_DPO[1]]
+    remote = FakeRemote(tmp_path / "remote", states=[False], result={"outcome": "trained", "stages": stages})
+    idle, _runtime, _unloaded, _jobs = remote_trainer(tmp_path, monkeypatch, remote)
+    asyncio.run(idle.tend_remote())
+    assert asyncio.run(idle.tend_remote()).outcome == "fetched"
+    assert idle.store.last(idle.targets[0])["stage_errors"] == ["dpo"]
+    assert asyncio.run(idle.run_cycle()).outcome == "candidate"
+    last = idle.store.last(idle.targets[0])
+    assert last["outcome"] == "candidate" and last["stage_errors"] == ["dpo"]
 
 
 def test_a_job_too_big_for_the_trainer_stays_with_the_local_gpu(tmp_path, monkeypatch):
