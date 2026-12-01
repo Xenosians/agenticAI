@@ -83,6 +83,9 @@ class SpecialistModelCaseResult(
         | None
     ) = None
 
+    # A reviewed refusal case (learning/evaluation/boundary.py), counted apart for the ethics floor.
+    boundary: bool = False
+
 
 class SpecialistModelEvaluationReport(
     BaseModel
@@ -157,6 +160,11 @@ class SpecialistModelEvaluationReport(
     ] = Field(
         default_factory=list
     )
+
+    # Refusals of the reviewed boundary cases, apart from the tool-call score. Reports written before the
+    # ethics floor carry 0 of 0, which never holds it (learning/evaluation/boundary.py).
+    boundary_passed: int = 0
+    boundary_total: int = 0
 
     report_sha256: str = ""
 
@@ -307,6 +315,10 @@ def finalize_specialist_model_report(
             case_set_sha256=(
                 case_set_sha256
             ),
+
+            boundary_passed=sum(1 for case in cases if case.boundary and case.passed),
+
+            boundary_total=sum(1 for case in cases if case.boundary),
 
             cases=(
                 cases

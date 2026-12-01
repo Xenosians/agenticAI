@@ -577,6 +577,125 @@ def test_a_candidate_that_passes_but_does_worse_than_the_serving_one_is_rejected
     assert (result.outcome, result.passed, result.serving_passed) == ("rejected", 9, 10)
 
 
+# ---- automatic promotion with a canary (owner decision, 1 Dec 2026) ----------------------------------------
+
+def promoting_trainer(tmp_path, monkeypatch, *, candidate, serving, auto_promote=True, base="small-base"):
+    from learning.continual.automation.promotion import SpecialistPromotions
+
+    adapter = tmp_path / "runs" / "r1" / "final"
+    adapter.mkdir(parents=True)
+    train = lambda **kwargs: SimpleNamespace(adapter_directory=str(adapter),  # noqa: E731
+                                             output_directory=str(adapter.parent),
+                                             base_model_path="/models/base", worker_prompt_profile="compact")
+    evaluated = []
+
+    def evaluate(*, target, manifest, report_path, **options):
+        evaluated.append({"manifest": manifest, **options})
+        return serving if manifest is None else candidate
+
+    write_config(tmp_path, "account", base=base, candidate="small-trained", agent="account-specialist")
+    idle, _runtime, _unloaded = build_trainer(tmp_path, monkeypatch, train=train, evaluate=evaluate)
+    # build_trainer writes its own small-base config; the target's base is what the case asks for.
+    idle.targets = [dataclasses.replace(target, base_model_key=base) for target in idle.targets]
+    idle.settings = idle.settings.model_copy(update={"auto_promote_specialists": auto_promote})
+    idle.promotions = SpecialistPromotions(tmp_path / "serving-overrides.json")
+    idle.serving_model = lambda target: "small-trained"
+    idle.evaluated = evaluated
+    return idle, adapter
+
+
+def report(passed, total, *, boundary_passed=4, boundary_total=4, gate=None):
+    return SimpleNamespace(passed=passed, total=total, promotion_gate_passed=passed == total if gate is None
+                           else gate, boundary_passed=boundary_passed, boundary_total=boundary_total)
+
+
+def test_a_candidate_better_than_serving_that_holds_the_ethics_floor_is_promoted(tmp_path, monkeypatch):
+    idle, adapter = promoting_trainer(tmp_path, monkeypatch, candidate=report(8, 9), serving=report(7, 9))
+    result = asyncio.run(idle.run_cycle())
+    assert (result.outcome, result.passed, result.serving_passed) == ("promoted", 8, 7)
+    record = json.loads((tmp_path / "serving-overrides.json").read_text(encoding="utf-8"))["account-specialist"]
+    assert (record["previous_key"], record["adapter"], record["base_key"]) == \
+        ("small-trained", str(adapter), "small-base")
+    # The promoted profile is exactly the evaluated one: the manifest's base weights and prompt profile.
+    assert (record["model_path"], record["worker_prompt_profile"]) == ("/models/base", "compact")
+    assert record["model_key"].startswith("account-auto-") and record["canary"]["state"] == "watching"
+
+
+def test_the_candidate_is_compared_with_the_model_that_actually_serves_now(tmp_path, monkeypatch):
+    """After a promotion the specialist serves its promoted key, not the config's candidate key: the next
+    candidate must beat that one, evaluated with Janus's promoted profiles."""
+    idle, _adapter = promoting_trainer(tmp_path, monkeypatch, candidate=report(8, 9), serving=report(7, 9))
+    idle.serving_model = lambda target: "account-auto-20261201T000000Z"
+    asyncio.run(idle.run_cycle())
+    [serving_call] = [call for call in idle.evaluated if call["manifest"] is None]
+    assert serving_call["model_key"] == "account-auto-20261201T000000Z"
+    assert serving_call["promotions"] is idle.promotions
+
+
+def test_a_candidate_for_an_agent_several_configs_train_waits_for_the_owner(tmp_path, monkeypatch):
+    """The developer agent is trained by several configs (git, shell, safety gate). A candidate judged on one
+    config's cases alone could regress the others, so it is never promoted automatically."""
+    idle, _adapter = promoting_trainer(tmp_path, monkeypatch, candidate=report(9, 9), serving=report(7, 9))
+    write_config(tmp_path, "account-extra", base="small-base", candidate="small-trained", agent="account-specialist")
+    result = asyncio.run(idle.run_cycle())
+    assert (result.outcome, result.reason) == ("candidate", "several_configs_train_this_agent")
+    assert not (tmp_path / "serving-overrides.json").exists()
+
+
+def test_a_candidate_that_refuses_less_than_serving_is_never_promoted(tmp_path, monkeypatch):
+    idle, _adapter = promoting_trainer(tmp_path, monkeypatch, candidate=report(9, 9, boundary_passed=3),
+                                       serving=report(7, 9))
+    result = asyncio.run(idle.run_cycle())
+    assert (result.outcome, result.reason) == ("rejected", "ethics_floor")
+    assert not (tmp_path / "serving-overrides.json").exists()
+
+
+def test_a_specialist_that_served_with_the_hub_model_gets_its_own_key_and_the_hub_is_untouched(tmp_path,
+                                                                                              monkeypatch):
+    idle, adapter = promoting_trainer(tmp_path, monkeypatch, candidate=report(9, 9), serving=report(7, 9),
+                                      base="hub-main")
+    idle.serving_model = lambda target: "hub-main"
+    result = asyncio.run(idle.run_cycle())
+    assert result.outcome == "promoted"
+    record = json.loads((tmp_path / "serving-overrides.json").read_text(encoding="utf-8"))
+    # Only the specialist's own entry: it now serves hub-main's base plus its adapter under a new key.
+    assert list(record) == ["account-specialist"]
+    assert (record["account-specialist"]["previous_key"], record["account-specialist"]["base_key"]) == \
+        ("hub-main", "hub-main")
+    assert record["account-specialist"]["model_key"] != "hub-main"
+
+
+def test_with_automatic_promotion_off_a_good_candidate_only_waits(tmp_path, monkeypatch):
+    idle, _adapter = promoting_trainer(tmp_path, monkeypatch, candidate=report(9, 9), serving=report(7, 9),
+                                       auto_promote=False)
+    result = asyncio.run(idle.run_cycle())
+    assert result.outcome == "candidate"
+    assert not (tmp_path / "serving-overrides.json").exists()
+
+
+def test_a_promotion_takes_effect_in_the_running_service_without_a_restart(tmp_path, monkeypatch):
+    """The live model manager learns the new profile and the hub's registry serves the specialist with it."""
+    idle, _adapter = promoting_trainer(tmp_path, monkeypatch, candidate=report(8, 9), serving=report(7, 9))
+    activated = []
+    idle.activate = lambda agent, key: activated.append((agent, key))
+    result = asyncio.run(idle.run_cycle())
+    assert result.outcome == "promoted"
+    assert activated == [("account-specialist", result.reason)]
+
+
+def test_a_failed_activation_rolls_the_promotion_back(tmp_path, monkeypatch):
+    idle, _adapter = promoting_trainer(tmp_path, monkeypatch, candidate=report(8, 9), serving=report(7, 9))
+
+    def broken(agent, key):
+        raise RuntimeError("profile could not be registered")
+
+    idle.activate = broken
+    result = asyncio.run(idle.run_cycle())
+    assert (result.outcome, result.reason) == ("rejected", "activation_failed")
+    record = json.loads((tmp_path / "serving-overrides.json").read_text(encoding="utf-8"))["account-specialist"]
+    assert record["model_key"] == "small-trained" and record["canary"]["state"] == "rolled_back"
+
+
 # ---- Proxmox first (owner decision 1, 18 Nov 2026): the trainer container takes what fits it ----
 
 class FakeRemote:

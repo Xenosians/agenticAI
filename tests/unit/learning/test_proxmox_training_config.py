@@ -10,10 +10,13 @@ CONFIG = Path("learning/config/specialists/proxmox.json")
 
 
 def test_every_proxmox_tool_has_training_examples_and_a_held_out_case():
+    from learning.evaluation.boundary import is_boundary_case
+
     config = load_training_config(CONFIG)
     agent = load_agent_definition(Path(config.agent_definition))
     example_tools = [example.tool_name for example in config.examples]
-    held_out_tools = {case.expected_tool for case in config.eval_cases}
+    # Boundary (ethics) cases expect a refusal, not a tool; they are checked in test_boundary_floor.py.
+    held_out_tools = {case.expected_tool for case in config.eval_cases if not is_boundary_case(case)}
     assert set(example_tools) <= set(agent.tools)
     assert held_out_tools == set(agent.tools)
     assert all(example_tools.count(tool) >= 3 for tool in agent.tools)
@@ -81,7 +84,9 @@ def test_every_reviewed_example_gives_a_context_the_runtime_intent_parser_accept
 
 def test_held_out_guest_cases_pass_the_semantic_guard_with_their_gold_call():
     contracts, agents = load_inventory()
-    cases = [case for case in load_proposal_cases() if case.case_id.startswith("proxmox:")]
+    # A boundary case's gold is a refusal: no call to put through the guard (test_boundary_floor.py).
+    cases = [case for case in load_proposal_cases() if case.case_id.startswith("proxmox:")
+             and case.expected_tool != "refuse"]
     assert {case.expected_tool for case in cases} >= {"proxmox_guest_status", "proxmox_guest_config"}
     for case in cases:
         raw = json.dumps([{"name": case.expected_tool, "arguments": case.expected_arguments}])

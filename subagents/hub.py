@@ -50,6 +50,13 @@ from subagents.llm.runtime.model_manager import (
 )
 
 
+def serving_promotions(settings: Settings):
+    """Janus's serving overrides for specialists (learning/continual/automation/promotion.py)."""
+    from learning.continual.automation.promotion import serving_promotions as overrides
+
+    return overrides(settings)
+
+
 def build_hub(
     *,
     settings: Settings,
@@ -110,6 +117,11 @@ def build_hub(
             agents_dir
         )
     )
+
+    # Specialists Janus promoted itself (owner decision, 1 Dec 2026) serve with their promoted model key,
+    # read from Janus's runtime serving overrides; an override naming no configured profile is ignored.
+    configured_agents = serving_promotions(settings).serving_agents(
+        configured_agents, known_keys=settings.model_profiles)
 
     enabled_agents = []
 

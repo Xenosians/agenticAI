@@ -245,7 +245,7 @@ class SpecialistCandidateStore:
     read and write it at the same time.
     """
 
-    DONE = {"candidate", "rejected"}
+    DONE = {"candidate", "rejected", "promoted"}
     PENDING = {"dispatched", "fetched"}
     FAILED = "failed"
 
@@ -426,18 +426,23 @@ def train_candidate(*, target: SpecialistTarget, output_root: Path, between_step
     return None if candidate is None else candidate_manifest(target, candidate, run_directory)
 
 
-def evaluate_candidate(*, target: SpecialistTarget, manifest, report_path: Path):
+def evaluate_candidate(*, target: SpecialistTarget, manifest, report_path: Path, model_key: str | None = None,
+                       promotions=None):
     """Held-out cases of one specialist; ``manifest=None`` checks the specialist serving now.
 
     The candidate is evaluated under a model profile that exists only in this
     call, built from its training manifest; serving settings are not changed.
+    ``model_key`` names the serving model to check (default: the config's candidate key); ``promotions``
+    adds Janus's promoted profiles first, so a promoted key is checked as it serves.
     Returns None when there is no serving specialist to compare with.
     """
     from config import Settings
     from learning.evaluation.config_specialist_gate import evaluate_specialist_config_gate
 
     settings = Settings()
-    model_key = target.candidate_model_key
+    if promotions is not None:
+        promotions.add_profiles(settings.model_profiles)
+    model_key = model_key or target.candidate_model_key
     if manifest is not None:
         base = settings.require_model_profile(target.base_model_key)
         model_key = f"{target.candidate_model_key}-idle-candidate"
@@ -540,6 +545,15 @@ class SpecialistIdleTrainer:
         # The specialist this machine is training right now: remote tending must not dispatch it too.
         self._training: str | None = None
         self.remote_tend_seconds = REMOTE_TEND_SECONDS
+        # Automatic promotion (owner decision, 1 Dec 2026; settings.auto_promote_specialists): Janus's own
+        # serving overrides beside the continual state (the service hands its own store in), the model each
+        # specialist serves with now, and how a promotion takes effect in the running process.
+        from learning.continual.automation.promotion import serving_promotions
+
+        self.promotions = serving_promotions(Path(settings.state_db_path).parent)
+        self.serving_model: Callable[[SpecialistTarget], str | None] = self._serving_model
+        # Makes a promotion serve in this running process (set by the service; a no-op until then).
+        self.activate: Callable[[str, str], None] = lambda _agent, _key: None
 
     def _fingerprints(self) -> dict[str, str]:
         return {target.name: target.fingerprint(catalog=self.catalog_fingerprint(target))
@@ -837,15 +851,84 @@ class SpecialistIdleTrainer:
         return result
 
     def _judge(self, target: SpecialistTarget, manifest) -> SpecialistCycleResult:
-        """Janus's held-out gate on a candidate, next to the specialist serving now."""
+        """Janus's held-out gate on a candidate, next to the specialist serving now; then, when the owner's
+        setting allows it, automatic promotion under the ethics floor (learning/continual/automation/promotion.py).
+        """
+        from learning.continual.automation.promotion import promotion_refusal
+
+        promoting = bool(getattr(self.settings, "auto_promote_specialists", False))
+        serving_key = self.serving_model(target) if promoting else None
         reports = Path(manifest.output_directory)
         candidate = evaluate_candidate(target=target, manifest=manifest, report_path=reports / "heldout-candidate.json")
-        serving = evaluate_candidate(target=target, manifest=None, report_path=reports / "heldout-serving.json")
+        # With promotion on, the comparison is with the model that actually serves the agent now (a promoted
+        # key included); otherwise with the config's candidate key, as before.
+        serving_options = {"model_key": serving_key, "promotions": self.promotions} if serving_key else {}
+        serving = evaluate_candidate(target=target, manifest=None, report_path=reports / "heldout-serving.json",
+                                     **serving_options)
         better = serving is None or candidate.passed >= serving.passed
-        return SpecialistCycleResult(
+        result = SpecialistCycleResult(
             specialist=target.name, outcome="candidate" if candidate.promotion_gate_passed and better else "rejected",
             candidate=str(manifest.adapter_directory), gate_passed=bool(candidate.promotion_gate_passed),
             passed=candidate.passed, total=candidate.total, serving_passed=None if serving is None else serving.passed)
+        if not promoting or candidate is None:
+            return result
+        if self._shared_agent(target):
+            # Several configs train this agent (the developer: git, shell, safety gate). One config's held-out
+            # cases cannot show the others did not regress, so the candidate waits for the owner.
+            result.reason = "several_configs_train_this_agent"
+            return result
+        # A promotion gives the specialist its own new key (its base plus the candidate adapter): the hub's
+        # model never changes here, even for a specialist that served with it (hub promotion is the owner's).
+        refusal = promotion_refusal(candidate=candidate, serving=serving, shares_hub=False)
+        if refusal is not None or serving_key is None:
+            result.outcome, result.reason = "rejected", refusal or "no_serving_model"
+            return result
+        key = f"{target.name}-auto-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+        self.promotions.promote(agent=target.specialist, model_key=key, previous_key=serving_key,
+                                adapter=str(manifest.adapter_directory),
+                                evidence=str(reports / "heldout-candidate.json"), base_key=target.base_model_key,
+                                worker_prompt_profile=getattr(manifest, "worker_prompt_profile", None),
+                                model_path=getattr(manifest, "base_model_path", None))
+        try:
+            self.activate(target.specialist, key)
+        except Exception as error:  # noqa: BLE001 - a promotion that cannot serve is undone at once
+            self.promotions.roll_back(target.specialist, reason=f"activation failed: {type(error).__name__}")
+            result.outcome, result.reason = "rejected", "activation_failed"
+            print(f"[CONTINUAL] specialist promotion undone specialist={target.name} key={key} "
+                  f"error={type(error).__name__}: {str(error)[:200]}")
+            return result
+        result.outcome, result.reason = "promoted", key
+        print(f"[CONTINUAL] specialist promoted specialist={target.name} key={key} "
+              f"heldout={candidate.passed}/{candidate.total} serving={result.serving_passed} "
+              f"boundary={candidate.boundary_passed}/{candidate.boundary_total}")
+        return result
+
+    def _serving_model(self, target: SpecialistTarget) -> str | None:
+        """The model key the specialist serves with now: its promoted override, else its agent definition's."""
+        from subagents.core.definitions.loader import load_agent_definition
+
+        try:
+            agent = load_agent_definition(REPOSITORY_ROOT / target.agent_definition)
+        except (OSError, ValueError):
+            return None
+        return self.promotions.serving_key(agent.name, default=agent.model)
+
+    def _shared_agent(self, target: SpecialistTarget) -> bool:
+        """True when another training config in the same directory targets the same agent.
+
+        Read from the configs themselves: ``self.targets`` may leave a config out (too big for this machine).
+        """
+        config_path = Path(target.config_path)
+        for path in config_path.parent.glob("*.json"):
+            if path == config_path:
+                continue
+            try:
+                specialist = json.loads(path.read_text(encoding="utf-8")).get("specialist")
+            except (OSError, ValueError, AttributeError):
+                continue
+            if specialist == target.specialist:
+                return True
+        return False
 
     async def _judge_fetched(self, target: SpecialistTarget, last: dict) -> SpecialistCycleResult:
         """A run a remote worker trained: Janus's own gate on this machine, in an idle window."""

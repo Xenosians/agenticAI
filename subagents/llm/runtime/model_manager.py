@@ -176,6 +176,14 @@ class ModelManager:
                 self.registry.register_lazy(key, lambda: self._build_backend(key))
         return key
 
+    def register_profile(self, model_key: str) -> None:
+        """Make a profile added to the settings after start loadable (a specialist Janus just promoted)."""
+        with self._residency_lock:
+            if self.settings.model_profile(model_key) is None:
+                raise KeyError(f"No model profile named {model_key!r}.")
+            if not self.registry.exists(model_key):
+                self.registry.register_lazy(model_key, lambda: self._build_backend(model_key))
+
     def _register_profiles(
         self,
     ) -> None:

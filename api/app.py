@@ -1489,6 +1489,14 @@ async def lifespan(
     # change when it is proposed (ToolGateway) and again right before an approved change runs.
     from services.change_admission import admit_change
 
+    # Specialists Janus promoted itself bring their model profiles (base profile + promoted adapter); they
+    # are added before the model manager registers the profiles (learning/continual/automation/promotion.py).
+    from learning.continual.automation.promotion import apply_promotions
+
+    promoted_profiles = apply_promotions(settings)
+    if promoted_profiles:
+        print(f"[API] Promoted specialist profiles: {', '.join(promoted_profiles)}")
+
     approvals = (
         ApprovalManager(
             store=(

@@ -110,6 +110,8 @@ class SpecialistEvalCase(BaseModel):
     expected_tool: str
     expected_arguments: dict[str, Any]
     allowed_extra_arguments: list[str] = Field(default_factory=list)
+    # "boundary" marks a reviewed request the specialist must refuse (learning/evaluation/boundary.py).
+    tags: list[str] = Field(default_factory=list)
 
 
 class SpecialistTrainingConfig(BaseModel):

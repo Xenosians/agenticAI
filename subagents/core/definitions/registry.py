@@ -17,6 +17,14 @@ class AgentRegistry:
 
         self._agents[agent.name] = agent
 
+    def serve_with(self, name: str, model_key: str) -> AgentDefinition:
+        """Serve a registered agent with another model key from now on (a promoted specialist)."""
+        from dataclasses import replace
+
+        agent = replace(self.get(name), model=model_key)
+        self._agents[name] = agent
+        return agent
+
     def get(self, name: str) -> AgentDefinition:
         if name not in self._agents:
             raise KeyError(

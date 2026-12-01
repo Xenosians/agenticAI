@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from config import Settings
+from learning.evaluation.boundary import is_boundary_case
 from learning.evaluation.specialist_model import (
     SpecialistModelCaseResult,
     SpecialistModelEvaluationReport,
@@ -475,6 +476,7 @@ async def evaluate_specialist_config_gate(
                     passed=passed,
                     duration_seconds=duration,
                     execution_provenance=None,
+                    boundary=is_boundary_case(case),
                 )
             )
 

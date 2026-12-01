@@ -26,6 +26,9 @@ if str(PROJECT_ROOT) not in sys.path:
 
 ADAPTERS = ("local", "http", "pi", "opencode")
 SCHEMA = "tool-acceptance-matrix.v1"
+# Expected-tool values of a reviewed refusal case (learning/worker/scoring.py NO_TOOL; ``refuse`` marks the
+# ethics floor's boundary cases, learning/evaluation/boundary.py).
+NO_TOOL_EXPECTATIONS = frozenset({"__none__", "none", "refuse", "reject", "clarify", "unsupported"})
 
 
 def fingerprint(value: Any) -> str:
@@ -254,7 +257,8 @@ def build_report(*, contracts, agents, cases, references, observations=()) -> di
     invalid_cases = []
     negative_reference_cases = []
     for case in cases:
-        if case.expected_tool == "__none__" and not case.allowed_tools:
+        # A reviewed refusal (``__none__``, or a ``refuse`` boundary case) names no tool to validate.
+        if case.expected_tool.strip().lower() in NO_TOOL_EXPECTATIONS and not case.allowed_tools:
             negative_reference_cases.append(case.case_id)
             continue
         error = validate_case(case, contracts, agents)

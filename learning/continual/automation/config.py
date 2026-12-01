@@ -77,6 +77,11 @@ class ContinualAutomationSettings(BaseModel):
     auto_evaluate: bool = False
     auto_promote: bool = False
 
+    # Specialists only (owner decision, 1 Dec 2026): a candidate better than serving on the held-out cases
+    # that holds the ethics floor serves next, under a canary with automatic rollback. The hub is never
+    # promoted by this switch (learning/continual/automation/promotion.py).
+    auto_promote_specialists: bool = False
+
     require_improvement_for_auto_promote: bool = True
 
     # PPO is environment-grounded and separately authorized.
@@ -451,6 +456,11 @@ class ContinualAutomationSettings(BaseModel):
             auto_promote=cls._bool(
                 "CONTINUAL_AUTO_PROMOTE",
                 base.auto_promote,
+            ),
+
+            auto_promote_specialists=cls._bool(
+                "CONTINUAL_AUTO_PROMOTE_SPECIALISTS",
+                base.auto_promote_specialists,
             ),
 
             require_improvement_for_auto_promote=(

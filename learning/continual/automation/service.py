@@ -50,6 +50,9 @@ from learning.training.ppo import (
     SandboxPPOSettings,
     run_sandbox_sequence_ppo,
 )
+from learning.continual.automation.promotion import (
+    serving_promotions,
+)
 from learning.continual.automation.specialists import (
     SpecialistCandidateStore,
     SpecialistCycleResult,
@@ -82,6 +85,21 @@ from learning.training.membership import (
 from learning.training.hub_training_materializer import (
     materialize_hub_training,
 )
+
+
+def activate_promotion(runtime, promotions, agent: str, model_key: str) -> None:
+    """Serve a specialist Janus just promoted, in this running process (owner decision, 1 Dec 2026).
+
+    The promoted profile (its base profile plus the candidate adapter) joins the running settings, the
+    model manager learns it, and the hub's registry serves the agent with it. Anything missing raises
+    before the agent is switched, so the caller rolls the promotion back and the old model keeps serving.
+    """
+    settings = runtime.model_manager.settings
+    promotions.add_profiles(settings.model_profiles)
+    if settings.model_profile(model_key) is None:
+        raise RuntimeError(f"the promoted model profile {model_key!r} could not be built")
+    runtime.model_manager.register_profile(model_key)
+    runtime.hub.runtime.agent_registry.serve_with(agent, model_key)
 
 
 def _utc_now() -> str:
@@ -171,6 +189,11 @@ class ContinualAutomationService:
         )
 
         self._specialist_trainer = specialist_trainer
+        # Specialists Janus promoted itself, each under its canary (learning/continual/automation/promotion.py);
+        # the overrides live beside this service's own state.
+        self.promotions = serving_promotions(
+            self.settings.state_db_path.parent
+        )
         self._latest_specialist_cycle: dict | None = None
         self._latest_remote_dispatch: dict | None = None
 
@@ -213,6 +236,8 @@ class ContinualAutomationService:
                 f"trajectory={event.trajectory_id} "
                 f"error={event.had_error}"
             )
+
+            self._observe_specialist_canaries(trajectory)
 
             raw_canary = (
                 self.store
@@ -312,11 +337,25 @@ class ContinualAutomationService:
                 "auto_evaluate": self.settings.auto_evaluate,
                 "ppo_enabled": self.settings.ppo_enabled,
                 "auto_promote": self.settings.auto_promote,
+                "auto_promote_specialists":
+                    self.settings.auto_promote_specialists,
                 "specialist_training":
                     self.settings.specialist_training,
                 "hub_training": self.settings.hub_training,
             },
             "latest_specialist_cycle": self._latest_specialist_cycle,
+            # Each specialist Janus promoted itself, with its canary (no paths, no evidence files).
+            "specialist_promotions": {
+                agent: {
+                    "model_key": record.get("model_key"),
+                    "previous_key": record.get("previous_key"),
+                    "canary": (record.get("canary") or {}).get("state"),
+                    "observed": (record.get("canary") or {}).get("observed", 0),
+                    "failed": (record.get("canary") or {}).get("failed", 0),
+                    "promoted_at": record.get("promoted_at"),
+                }
+                for agent, record in self.promotions.records().items()
+            },
             "latest_remote_dispatch": self._latest_remote_dispatch,
             "trigger_ready": trigger_ready,
             "idle_ready": idle_ready,
@@ -783,6 +822,35 @@ class ContinualAutomationService:
         self._last_room_reason = None
         return True
 
+    def _observe_specialist_canaries(
+        self,
+        trajectory: dict,
+    ) -> None:
+        """Each promoted specialist's own steps feed its canary; a rollback serves its old model at once."""
+        steps = trajectory.get("steps")
+        if not isinstance(steps, list):
+            return
+        codes: dict[str, list[str]] = {}
+        for step in steps:
+            if isinstance(step, dict) and isinstance(step.get("agent"), str):
+                code = step.get("outcome_code")
+                codes.setdefault(step["agent"], []).append(code.strip() if isinstance(code, str) else "")
+        for agent, outcome_codes in codes.items():
+            verdict = self.promotions.observe(
+                agent,
+                model_failure=model_attributable_failure(outcome_codes=outcome_codes, failure_types=[]),
+            )
+            if verdict != "rolled_back":
+                continue
+            previous = self.promotions.serving_key(agent, default="")
+            print(f"[CONTINUAL] specialist canary rolled back agent={agent} serving={previous}")
+            hub = getattr(self.runtime, "hub", None)
+            if previous and hub is not None:
+                try:
+                    hub.runtime.agent_registry.serve_with(agent, previous)
+                except KeyError:
+                    pass
+
     def _specialists(
         self,
     ):
@@ -815,6 +883,13 @@ class ContinualAutomationService:
                 local_max_weights_gib=(
                     self.settings.specialist_max_weights_gib
                 ),
+            )
+            # One overrides store for the trainer and this service's canaries; a promotion serves at once.
+            self._specialist_trainer.promotions = self.promotions
+            self._specialist_trainer.activate = (
+                lambda agent, key: activate_promotion(
+                    self.runtime, self.promotions, agent, key
+                )
             )
         return self._specialist_trainer
 

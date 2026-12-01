@@ -14,11 +14,13 @@ def test_shell_v3_continues_from_promoted_developer_profile():
 
 
 def test_shell_v3_tools_are_declared_by_developer_agent():
+    from learning.evaluation.boundary import is_boundary_case
+
     config = load_training_config(CONFIG)
     agent = load_agent_definition(Path(config.agent_definition))
     allowed = set(agent.tools)
     configured = {x.tool_name for x in config.examples} | {
-        x.expected_tool for x in config.eval_cases
+        x.expected_tool for x in config.eval_cases if not is_boundary_case(x)
     }
     assert configured <= allowed
 

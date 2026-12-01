@@ -75,3 +75,39 @@ def test_an_account_request_without_a_family_name_asks_for_it(no_captured_signat
 
     assert intent.clarification_required is True
     assert intent.missing_required_arguments == ["family_name"]
+
+
+def test_the_hub_serves_a_specialist_janus_promoted_with_its_promoted_model(tmp_path, monkeypatch):
+    """Automatic promotion (owner decision, 1 Dec 2026) changes no repository file: the hub reads Janus's
+    serving overrides when it loads the agents. A key without a configured profile is ignored."""
+    import subagents.hub as hub_module
+    from learning.continual.automation.promotion import SpecialistPromotions
+    from subagents.core.definitions.types import AgentDefinition
+    from subagents.hub import build_hub
+
+    agents = [AgentDefinition(name="proxmox-specialist", description="d", model="hub-main", tools=["proxmox_guests"]),
+              AgentDefinition(name="networking-specialist", description="d", model="hub-main",
+                              tools=["network_interfaces"])]
+    monkeypatch.setattr(hub_module, "load_agent_directory", lambda _directory: agents)
+    promotions = SpecialistPromotions(tmp_path / "serving-overrides.json")
+    promotions.promote(agent="proxmox-specialist", model_key="proxmox-auto-1", previous_key="hub-main",
+                       adapter=str(tmp_path), evidence="/e", base_key="hub-main")
+    promotions.promote(agent="networking-specialist", model_key="gone", previous_key="hub-main",
+                       adapter=str(tmp_path), evidence="/e", base_key="missing-base")
+    monkeypatch.setattr(hub_module, "serving_promotions", lambda _settings: promotions)
+    profile = ModelProfileSettings(backend="ministral", model_path=tmp_path)
+    settings = Settings(_env_file=None, asset_backend="mock", knowledge_backend="mock", agents_dir=tmp_path,
+                        model_profiles={"hub-main": profile, "proxmox-auto-1": profile})
+
+    class Models:
+        def exists(self, _key):
+            return True
+
+        def model_profile(self, key):
+            return settings.require_model_profile(key)
+
+    hub = build_hub(settings=settings, model_manager=Models(), inference=object(), tool_gateway=object())
+    registry = hub.runtime.agent_registry
+    assert registry.get("proxmox-specialist").model == "proxmox-auto-1"
+    assert registry.get("networking-specialist").model == "hub-main"
+    assert agents[0].model == "hub-main"

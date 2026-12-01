@@ -150,6 +150,18 @@ def test_status_reports_the_last_specialist_runs(tmp_path, monkeypatch):
     assert status["latest_specialist_cycle"]["specialist"] == "account"
 
 
+def test_status_shows_the_promotion_switch_and_each_promoted_specialists_canary(tmp_path, monkeypatch):
+    service, _runtime, _specialists = build(tmp_path, monkeypatch)
+    assert service.status()["controls"]["auto_promote_specialists"] is False
+    assert service.status()["specialist_promotions"] == {}
+    service.promotions.promote(agent="proxmox-specialist", model_key="proxmox-auto-1", previous_key="hub-main",
+                               adapter="/a", evidence="/e", base_key="hub-main")
+    service.promotions.observe("proxmox-specialist", model_failure=True)
+    assert service.status()["specialist_promotions"] == {"proxmox-specialist": {
+        "model_key": "proxmox-auto-1", "previous_key": "hub-main", "canary": "watching", "observed": 1,
+        "failed": 1, "promoted_at": service.promotions.records()["proxmox-specialist"]["promoted_at"]}}
+
+
 def test_the_proxmox_trainer_is_tended_on_every_tick_even_while_this_machine_is_busy(tmp_path, monkeypatch):
     # Proxmox first (owner decision 1): sending it work needs neither this GPU nor an idle machine.
     dispatched = SpecialistCycleResult(specialist="account", outcome="dispatched", reason="janus-trainer")
@@ -222,3 +234,83 @@ def test_with_kaggle_the_big_specialists_become_targets_and_the_laptop_keeps_its
     assert seen["max_weights_gib"] == float("inf")              # the 3B specialists are targets now
     assert seen["local_max_weights_gib"] == service.settings.specialist_max_weights_gib
     assert seen["kaggle"].name == "kaggle"
+
+
+# ---- a promotion serves at once (owner decision, 1 Dec 2026) ------------------------------------------------
+
+def test_a_promotion_registers_its_profile_and_swaps_the_agents_model_in_the_running_hub(tmp_path):
+    from config import ModelProfileSettings, Settings
+    from learning.continual.automation.promotion import SpecialistPromotions
+    from subagents.core.definitions.registry import AgentRegistry
+    from subagents.core.definitions.types import AgentDefinition
+
+    adapter = tmp_path / "final"
+    adapter.mkdir()
+    settings = Settings(_env_file=None, model_profiles={
+        "hub-main": ModelProfileSettings(backend="ministral", model_path=tmp_path)})
+    registered = []
+    model_manager = SimpleNamespace(settings=settings, register_profile=lambda key: registered.append(key))
+    registry = AgentRegistry()
+    registry.register(AgentDefinition(name="proxmox-specialist", description="d", model="hub-main",
+                                      tools=["proxmox_guests"]))
+    runtime = SimpleNamespace(settings=settings, model_manager=model_manager,
+                              hub=SimpleNamespace(runtime=SimpleNamespace(agent_registry=registry)))
+    promotions = SpecialistPromotions(tmp_path / "serving-overrides.json")
+    promotions.promote(agent="proxmox-specialist", model_key="proxmox-auto-1", previous_key="hub-main",
+                       adapter=str(adapter), evidence="/e", base_key="hub-main")
+
+    service_module.activate_promotion(runtime, promotions, "proxmox-specialist", "proxmox-auto-1")
+
+    assert registered == ["proxmox-auto-1"]
+    assert settings.require_model_profile("proxmox-auto-1").adapter_path == adapter
+    assert registry.get("proxmox-specialist").model == "proxmox-auto-1"
+
+
+def test_an_activation_without_its_profile_changes_nothing_and_says_so(tmp_path):
+    import pytest
+
+    from config import Settings
+    from learning.continual.automation.promotion import SpecialistPromotions
+    from subagents.core.definitions.registry import AgentRegistry
+    from subagents.core.definitions.types import AgentDefinition
+
+    settings = Settings(_env_file=None, model_profiles={})
+    registry = AgentRegistry()
+    registry.register(AgentDefinition(name="proxmox-specialist", description="d", model="hub-main"))
+    runtime = SimpleNamespace(settings=settings, model_manager=SimpleNamespace(settings=settings,
+                                                                               register_profile=lambda key: None),
+                              hub=SimpleNamespace(runtime=SimpleNamespace(agent_registry=registry)))
+    promotions = SpecialistPromotions(tmp_path / "serving-overrides.json")
+    promotions.promote(agent="proxmox-specialist", model_key="proxmox-auto-1", previous_key="hub-main",
+                       adapter=str(tmp_path / "missing"), evidence="/e", base_key="hub-main")
+    with pytest.raises(RuntimeError, match="profile"):
+        service_module.activate_promotion(runtime, promotions, "proxmox-specialist", "proxmox-auto-1")
+    assert registry.get("proxmox-specialist").model == "hub-main"
+
+
+def test_each_specialists_own_steps_feed_its_canary_and_a_rollback_serves_the_old_model_again(tmp_path,
+                                                                                               monkeypatch):
+    from learning.continual.automation.promotion import SpecialistPromotions
+    from subagents.core.definitions.registry import AgentRegistry
+    from subagents.core.definitions.types import AgentDefinition
+
+    service, runtime, _specialists = build(tmp_path, monkeypatch)
+    registry = AgentRegistry()
+    registry.register(AgentDefinition(name="proxmox-specialist", description="d", model="proxmox-auto-1"))
+    runtime.hub = SimpleNamespace(runtime=SimpleNamespace(agent_registry=registry))
+    promotions = SpecialistPromotions(tmp_path / "serving-overrides.json", min_events=2, canary_events=50)
+    promotions.promote(agent="proxmox-specialist", model_key="proxmox-auto-1", previous_key="hub-main",
+                       adapter=str(tmp_path), evidence="/e", base_key="hub-main")
+    service.promotions = promotions
+
+    def trajectory(number, *, agent, code):
+        return {"trajectory_id": f"t{number}", "model_key": "hub-main", "created_at": "2026-12-01T00:00:00Z",
+                "steps": [{"agent": agent, "outcome_code": code}]}
+
+    # Another specialist's failure is not this canary's business.
+    service.enqueue_trajectory(trajectory(1, agent="networking-specialist", code="semantic_tool_not_allowed"))
+    assert promotions.serving_key("proxmox-specialist", default="x") == "proxmox-auto-1"
+    service.enqueue_trajectory(trajectory(2, agent="proxmox-specialist", code="semantic_tool_not_allowed"))
+    service.enqueue_trajectory(trajectory(3, agent="proxmox-specialist", code="semantic_tool_not_allowed"))
+    assert promotions.serving_key("proxmox-specialist", default="x") == "hub-main"
+    assert registry.get("proxmox-specialist").model == "hub-main"
