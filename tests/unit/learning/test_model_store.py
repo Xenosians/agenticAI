@@ -253,7 +253,8 @@ def test_unchanged_files_are_not_hashed_again_even_after_a_restart(tmp_path, mon
     folder = model_folder(tmp_path, "Qwen3-0.6B", {"model.safetensors": b"w" * 9, "config.json": b"{}"})
     hashed = []
     real = model_store._file_sha256
-    monkeypatch.setattr(model_store, "_file_sha256", lambda path: hashed.append(path.name) or real(path))
+    monkeypatch.setattr(model_store, "_file_sha256",
+                        lambda path, *rest: hashed.append(path.name) or real(path, *rest))
     store(fake, HashCache(tmp_path / "hashes.json")).put_model(folder)
     assert sorted(hashed) == ["config.json", "model.safetensors"]
     hashed.clear()
@@ -415,6 +416,23 @@ def test_a_request_stops_a_long_upload_within_one_chunk_and_nothing_half_sent_is
     with pytest.raises(Needed):
         sync_models(store(fake), {"Big": folder}, between=between)
     assert blob(b"0123456789ab") not in fake.objects and fake.objects == {}
+
+
+def test_a_request_stops_hashing_a_big_file_and_nothing_is_cached_or_sent(tmp_path, monkeypatch):
+    monkeypatch.setattr(model_store, "CHUNK", 4)
+    fake = FakeS3()
+    folder = model_folder(tmp_path, "Big", {"model.safetensors": b"x" * 40})          # ten chunks
+    hashes = HashCache(tmp_path / "hashes.json")
+
+    class Needed(Exception):
+        pass
+
+    def between():
+        raise Needed()
+
+    with pytest.raises(Needed):
+        store(fake, hashes).put_model(folder, between=between)
+    assert fake.objects == {} and hashes.entries == {}
 
 
 def test_archived_best_adapters_and_candidate_adapters_are_models_too(tmp_path):

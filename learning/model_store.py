@@ -132,10 +132,15 @@ def sign_request(*, method: str, url: str, headers: Mapping[str, str], payload_s
 
 # ---- the store ------------------------------------------------------------------------------------------------
 
-def _file_sha256(path: Path) -> str:
+def _file_sha256(path: Path, between: Callable[[], None] | None = None) -> str:
+    """SHA-256 of a file; ``between`` runs every 8 chunks (64 MiB), so hashing a big file also yields."""
     digest = hashlib.sha256()
     with path.open("rb") as handle:
+        count = 0
         while chunk := handle.read(CHUNK):
+            if between is not None and count and count % 8 == 0:
+                between()
+            count += 1
             digest.update(chunk)
     return digest.hexdigest()
 
@@ -157,13 +162,13 @@ class HashCache:
                 self.entries = {}
         self._dirty = False
 
-    def sha256(self, path: Path) -> str:
+    def sha256(self, path: Path, between: Callable[[], None] | None = None) -> str:
         info = path.stat()
         key = str(path.resolve())
         entry = self.entries.get(key)
         if entry and entry[0] == info.st_size and entry[1] == info.st_mtime_ns:
             return entry[2]
-        digest = _file_sha256(path)
+        digest = _file_sha256(path, between)
         self.entries[key] = [info.st_size, info.st_mtime_ns, digest]
         self._dirty = True
         return digest
@@ -276,8 +281,8 @@ class ModelStore:
             return None
         return data if isinstance(data, dict) and isinstance(data.get("files"), dict) else None
 
-    def _local_files(self, files: Mapping[str, Path]) -> dict:
-        return {relative: {"size": path.stat().st_size, "sha256": self.hashes.sha256(path)}
+    def _local_files(self, files: Mapping[str, Path], between: Callable[[], None] | None = None) -> dict:
+        return {relative: {"size": path.stat().st_size, "sha256": self.hashes.sha256(path, between)}
                 for relative, path in files.items()}
 
     def stored(self, folder: Path, *, name: str | None = None) -> bool:
@@ -303,7 +308,7 @@ class ModelStore:
         name = self._checked(name or folder.name)
         try:
             files = _folder_files(folder)
-            local = self._local_files(files)
+            local = self._local_files(files, between)
         finally:
             self.hashes.save()
         remote = self.manifest(name)
