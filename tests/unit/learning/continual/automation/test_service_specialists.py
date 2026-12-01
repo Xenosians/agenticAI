@@ -314,3 +314,87 @@ def test_each_specialists_own_steps_feed_its_canary_and_a_rollback_serves_the_ol
     service.enqueue_trajectory(trajectory(3, agent="proxmox-specialist", code="semantic_tool_not_allowed"))
     assert promotions.serving_key("proxmox-specialist", default="x") == "hub-main"
     assert registry.get("proxmox-specialist").model == "hub-main"
+
+
+# ---- every local model kept on Proxmox (owner, 2 Dec 2026) ------------------------------------------------------
+
+class ModelStoreSpy:
+    def __init__(self, stored=()):
+        self.stored_names = set(stored)
+        self.puts = []
+
+    def put_model(self, folder, *, name=None, between=None, deadline=None):
+        name = name or folder.name
+        if between is not None:
+            between()
+        if name in self.stored_names:
+            return {"model": name, "uploaded": 0, "bytes": 0, "changed": [], "missing": [], "complete": True}
+        self.puts.append(name)
+        self.stored_names.add(name)
+        return {"model": name, "uploaded": 1, "bytes": 1, "changed": [], "missing": [], "complete": True}
+
+
+def test_without_a_store_file_no_model_is_synced(tmp_path, monkeypatch):
+    service, _runtime, _specialists = build(tmp_path, monkeypatch, specialist_training=False)
+    assert service.settings.model_store_file is None
+    assert asyncio.run(service._sync_model_store()) is None
+
+
+def with_store_file(service, tmp_path):
+    service.settings = service.settings.model_copy(update={"model_store_file": tmp_path / "janus-data.json"})
+    return service
+
+
+def test_an_idle_service_puts_every_local_model_folder_in_the_store_once(tmp_path, monkeypatch):
+    service, runtime, _specialists = build(tmp_path, monkeypatch, specialist_training=False)
+    with_store_file(service, tmp_path)
+    folders = {"Qwen3-0.6B": tmp_path / "Qwen3-0.6B", "runs/access/access-1": tmp_path / "final"}
+    spy = ModelStoreSpy(stored={"Qwen3-0.6B"})
+    service._model_store = lambda: spy
+    service._model_folders = lambda: folders
+    report = asyncio.run(service._sync_model_store())
+    assert report == {"stored": ["Qwen3-0.6B"], "uploaded": ["runs/access/access-1"], "failed": {}, "changed": {},
+                      "missing": {}, "incomplete": False}
+    assert spy.puts == ["runs/access/access-1"]
+    assert service.status()["model_store"]["uploaded"] == ["runs/access/access-1"]
+    # A second pass right away does not contact the store again (it looks again after its interval).
+    assert asyncio.run(service._sync_model_store()) is None
+
+
+def test_a_request_stops_the_sync_and_it_resumes_in_a_later_idle_window(tmp_path, monkeypatch):
+    service, runtime, _specialists = build(tmp_path, monkeypatch, specialist_training=False)
+    with_store_file(service, tmp_path)
+    spy = ModelStoreSpy()
+    service._model_store = lambda: spy
+    service._model_folders = lambda: {"A": tmp_path / "A", "B": tmp_path / "B"}
+    runtime.active_jobs["chat"] = object()
+    report = asyncio.run(service._sync_model_store())
+    assert report is None and spy.puts == []
+    runtime.active_jobs.clear()
+    service._next_model_sync = 0.0
+    assert asyncio.run(service._sync_model_store())["uploaded"] == ["A", "B"]
+
+
+def test_the_folders_synced_are_the_configured_local_profiles_and_finished_runs(tmp_path, monkeypatch):
+    """The real folder list, from the profiles the API serves: no outbound model, no duplicate name."""
+    from config.settings import Settings as AppSettings
+    from learning.continual.automation import service as service_module
+
+    models = tmp_path / "models"
+    for name in ("Qwen3-0.6B", "Unused-Base"):
+        (models / name).mkdir(parents=True)
+        (models / name / "model.safetensors").write_bytes(b"w")
+    final = tmp_path / "runtime" / "continuous" / "specialists" / "access" / "runs" / "access-1" / "final"
+    final.mkdir(parents=True)
+    (final / "adapter_model.safetensors").write_bytes(b"a")
+    profiles = {"qwen3-0.6b": {"backend": "qwen3", "model_path": str(models / "Qwen3-0.6B")},
+                "outbound": {"backend": "http", "model": "gpt-x"}}
+    # Only these profiles: pydantic-settings merges a dict field across sources, so no .env and no env value.
+    monkeypatch.delenv("MODEL_PROFILES", raising=False)
+    monkeypatch.setattr(service_module, "Settings",
+                        lambda: AppSettings(_env_file=None, model_profiles=profiles))
+    monkeypatch.setattr(service_module, "RUNTIME_LEARNING_ROOT", tmp_path / "runtime")
+    service, _runtime, _specialists = build(tmp_path, monkeypatch, specialist_training=False)
+    folders = service._model_folders()
+    assert set(folders) == {"Qwen3-0.6B", "Unused-Base", "runs/access/access-1"}
+    assert folders["runs/access/access-1"] == final

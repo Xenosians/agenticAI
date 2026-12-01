@@ -149,6 +149,11 @@ class ContinualAutomationSettings(BaseModel):
     # trainer (the 3B ones) train there. None keeps them untrained.
     kaggle_worker_file: Path | None = None
 
+    # The model store on Proxmox (janus-data, owner 2 Dec 2026: every local model kept on Proxmox): a 0600
+    # file naming the store's tailnet HTTPS endpoint, bucket and key pair (learning/model_store.py). With it,
+    # every local model folder, current and future, is copied there in idle time. None syncs nothing.
+    model_store_file: Path | None = None
+
     # Keep the previous physical runtime location for backward-compatible
     # recovery of any already-persisted state. The Python namespace itself
     # is now consistently "continual".
@@ -558,6 +563,12 @@ class ContinualAutomationSettings(BaseModel):
             kaggle_worker_file=(
                 Path(os.environ["CONTINUAL_KAGGLE_WORKER_FILE"])
                 if os.getenv("CONTINUAL_KAGGLE_WORKER_FILE")
+                else None
+            ),
+
+            model_store_file=(
+                Path(os.environ["CONTINUAL_MODEL_STORE_FILE"])
+                if os.getenv("CONTINUAL_MODEL_STORE_FILE")
                 else None
             ),
 

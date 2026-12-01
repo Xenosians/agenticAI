@@ -102,6 +102,12 @@ def activate_promotion(runtime, promotions, agent: str, model_key: str) -> None:
     runtime.hub.runtime.agent_registry.serve_with(agent, model_key)
 
 
+# How often an idle service compares the local model folders with the store on Proxmox.
+MODEL_SYNC_SECONDS = 900.0
+# One pass starts no new file after this long, so training and other idle work get their turn.
+MODEL_SYNC_BUDGET_SECONDS = 600.0
+
+
 def _utc_now() -> str:
     return datetime.now(
         timezone.utc
@@ -196,6 +202,9 @@ class ContinualAutomationService:
         )
         self._latest_specialist_cycle: dict | None = None
         self._latest_remote_dispatch: dict | None = None
+        # Every local model kept on Proxmox (owner, 2 Dec 2026): the last sync and when to look again.
+        self._latest_model_sync: dict | None = None
+        self._next_model_sync = 0.0
 
     @property
     def enabled(
@@ -357,6 +366,7 @@ class ContinualAutomationService:
                 for agent, record in self.promotions.records().items()
             },
             "latest_remote_dispatch": self._latest_remote_dispatch,
+            "model_store": self._latest_model_sync,
             "trigger_ready": trigger_ready,
             "idle_ready": idle_ready,
             "training_stage_ready": bool(
@@ -925,6 +935,87 @@ class ContinualAutomationService:
             "completed_at": _utc_now(),
         }
 
+    def _model_store(self):
+        """The model store on Proxmox, or None while its file is absent or invalid.
+
+        File hashes are kept beside the continual state, so a restart does not read every model again.
+        """
+        from learning.model_store import HashCache, ModelStore, load_store_config
+
+        config = load_store_config(self.settings.model_store_file)
+        if config is None:
+            return None
+        hashes = HashCache(self.settings.state_db_path.parent / "model-store-hashes.json")
+        return ModelStore(config, hashes=hashes)
+
+    def _model_folders(self) -> dict:
+        """Every local model folder, current and future: model roots, local profiles, finished runs."""
+        from learning.model_store import local_model_folders
+
+        profiles = {
+            key: profile.model_dump(mode="json")
+            for key, profile in Settings().model_profiles.items()
+        }
+        roots = sorted({
+            Path(profile["model_path"]).parent
+            for profile in profiles.values()
+            if profile.get("model_path")
+            and Path(profile["model_path"]).parent.name == "models"
+        })
+        return local_model_folders(
+            profiles=profiles,
+            model_roots=roots,
+            run_roots=[RUNTIME_LEARNING_ROOT / "continuous" / "specialists"],
+            archive_roots=[RUNTIME_LEARNING_ROOT / "training-archive" / "training-runs"],
+            candidate_roots=[RUNTIME_LEARNING_ROOT / "runs"],
+        )
+
+    async def _sync_model_store(
+        self,
+    ) -> dict | None:
+        """Copy every local model the store lacks, in idle time; a request stops it between files.
+
+        Only adds: nothing is ever deleted on either side. Looks again after MODEL_SYNC_SECONDS.
+        """
+        if self.settings.model_store_file is None:
+            return None
+        now = time.monotonic()
+        if now < self._next_model_sync:
+            return None
+        if self._yield_reason() is not None:
+            return None
+        store = self._model_store()
+        if store is None:
+            self._next_model_sync = now + MODEL_SYNC_SECONDS
+            return None
+        from learning.model_store import sync_models
+
+        def between() -> None:
+            reason = self._yield_reason()
+            if reason is not None:
+                raise TrainingYielded(reason)
+
+        try:
+            folders = await asyncio.to_thread(self._model_folders)
+            report = await asyncio.to_thread(sync_models, store, folders, between=between,
+                                             budget_seconds=MODEL_SYNC_BUDGET_SECONDS)
+        except TrainingYielded:
+            return None
+        except Exception as exc:
+            print(f"[CONTINUAL] model store sync failed error={type(exc).__name__}: {str(exc)[:200]}")
+            self._next_model_sync = time.monotonic() + MODEL_SYNC_SECONDS
+            return None
+        # An unfinished pass (its time budget ran out) continues at the next idle tick.
+        self._next_model_sync = time.monotonic() + (0.0 if report["incomplete"] else MODEL_SYNC_SECONDS)
+        self._latest_model_sync = {**report, "completed_at": _utc_now()}
+        print(
+            "[CONTINUAL] model store sync "
+            f"stored={len(report['stored'])} uploaded={len(report['uploaded'])} "
+            f"failed={len(report['failed'])} changed={len(report['changed'])} "
+            f"missing={len(report['missing'])} incomplete={report['incomplete']}"
+        )
+        return report
+
     async def _run_specialist_cycle(
         self,
     ) -> SpecialistCycleResult | None:
@@ -983,6 +1074,8 @@ class ContinualAutomationService:
             # they do not wait for queued events.
             if not self._idle_ready() or not self._room_ready():
                 return None
+            # Every local model kept on Proxmox before more training adds new ones (owner, 2 Dec 2026).
+            await self._sync_model_store()
             specialist = await self._run_specialist_cycle()
             if specialist is not None:
                 return specialist
