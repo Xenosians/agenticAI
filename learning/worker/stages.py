@@ -183,6 +183,25 @@ def choose_dtype(*, device: str, precision: str, capability: tuple[int, int] | N
     return "bf16" if capability is not None and capability[0] >= 8 else "fp16"
 
 
+def trainable_in_fp32(model) -> int:
+    """Put every trainable (adapter) weight back in fp32; the frozen base keeps its dtype. Returns how many moved.
+
+    TRL 1.12's DPO and GRPO trainers cast the trainable weights of a 4-bit model to bf16 (the QLoRA paper's
+    choice, made for GPUs that compute bf16). Kaggle's T4 trains in fp16 instead, and fp16 mixed precision's
+    gradient scaler cannot unscale bf16 gradients ("_amp_foreach_non_finite_check_and_unscale_cuda not
+    implemented for 'BFloat16'", developer-git and operations on 1 Dec 2026). fp32 adapters are what PEFT
+    itself gives a quantized model and what the scaler unscales; they cost a few megabytes.
+    """
+    import torch
+
+    moved = 0
+    for parameter in model.parameters():
+        if parameter.requires_grad and parameter.dtype != torch.float32:
+            parameter.data = parameter.data.to(torch.float32)
+            moved += 1
+    return moved
+
+
 def release_freed_memory() -> None:
     """Give freed heap pages back to the system (glibc keeps them after a model is freed).
 
@@ -262,6 +281,13 @@ class Run:
                       gradient_checkpointing_kwargs={"use_reentrant": False})
         common.update(overrides)
         return common, TrainingArguments
+
+    def adapters_for_precision(self, model) -> None:
+        """After a TRL trainer is built: fp32 adapters unless the run itself is bf16 (see trainable_in_fp32)."""
+        if self.dtype != "bf16":
+            moved = trainable_in_fp32(model)
+            if moved:
+                self.notes.append(f"{moved} adapter tensors kept in fp32 for {self.dtype} mixed precision")
 
     def collect(self) -> None:
         """Return a finished step's memory; call it after the step's own references are gone."""
@@ -542,6 +568,7 @@ class Run:
             **common, beta=settings.beta, loss_type=[settings.loss_type], max_length=max_length),
             train_dataset=dataset, eval_dataset=validation, processing_class=self.tokenizer,
             peft_config=peft_config, callbacks=[self.stop_callback(), watch])
+        self.adapters_for_precision(trainer.model)
         watch.model = lambda: trainer.model
         trainer.train()
         adapter = directory / "adapter"
@@ -634,6 +661,7 @@ class Run:
             beta=settings.kl_beta, epsilon=settings.clip_range, loss_type="grpo"),
             train_dataset=dataset, eval_dataset=validation, processing_class=self.tokenizer,
             peft_config=peft_config, callbacks=[self.stop_callback(), watch])
+        self.adapters_for_precision(trainer.model)
         watch.model = lambda: trainer.model
         trainer.train()
         adapter = directory / "adapter"

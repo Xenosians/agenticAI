@@ -218,6 +218,64 @@ def test_ppo_never_trains_without_prompts_held_out_for_its_fit_guard(tmp_path, t
     assert outcome["ran"] is False and "fit guard" in outcome["reason"]
 
 
+def test_trainable_weights_follow_the_runs_half_precision_after_trls_qlora_cast(tiny_base):
+    """Kaggle's T4 trains in fp16 (no native bf16), but TRL 1.12's DPO and GRPO trainers cast every trainable
+    weight of a 4-bit model to bf16 (the QLoRA paper's choice). fp16 mixed precision's gradient scaler then met
+    bf16 gradients: "_amp_foreach_non_finite_check_and_unscale_cuda not implemented for 'BFloat16'" (developer-git
+    and operations, 1 Dec 2026). The adapters must train in fp32, the dtype the scaler unscales."""
+    from learning.worker.stages import trainable_in_fp32
+
+    model = _lora(tiny_base)
+    for parameter in model.parameters():
+        if parameter.requires_grad:
+            parameter.data = parameter.data.to(torch.bfloat16)        # what TRL does for a quantized model
+    frozen = {name: parameter.dtype for name, parameter in model.named_parameters() if not parameter.requires_grad}
+    assert trainable_in_fp32(model) > 0
+    assert all(parameter.dtype == torch.float32 for parameter in model.parameters() if parameter.requires_grad)
+    assert {name: parameter.dtype for name, parameter in model.named_parameters()
+            if not parameter.requires_grad} == frozen                  # the frozen base is left as loaded
+    assert trainable_in_fp32(model) == 0                               # already fp32: nothing to change
+
+
+def test_the_dpo_and_ppo_stages_restore_fp32_adapters_before_training_when_the_run_is_not_bf16(
+        tmp_path, tiny_base, monkeypatch):
+    from learning.worker import stages as stages_module
+
+    restored, trained_after = [], []
+    monkeypatch.setattr(stages_module, "trainable_in_fp32", lambda model: restored.append(model) or 1)
+
+    class FakeDPOTrainer:
+        def __init__(self, *, model, ref_model, args, train_dataset, eval_dataset, processing_class, peft_config,
+                     callbacks):
+            self.model = _FakeModel()
+            self.state = SimpleNamespace(log_history=[], global_step=0)
+
+        def train(self):
+            trained_after.append(list(restored))           # what was restored before this first step
+
+    job = make_job(tmp_path, tiny_base, stages=["dpo"],
+                   dpo={"epochs": 1, "learning_rate": 0.001, "max_length": 256, "gradient_accumulation": 1,
+                        "self_generated_pairs": False})
+    _write_jsonl(job.parent / "data/preferences.jsonl",
+                 [{"prompt_messages": _messages(f"check {target}"), "chosen": ANSWER, "rejected": "No."}
+                  for target in TRAIN_TARGETS[:3]])
+    runner = _stage_runner(tmp_path, tiny_base, monkeypatch, job_path=job)
+    runner.dtype = "fp16"
+    monkeypatch.setattr(runner, "args", lambda directory, **overrides: (
+        {"save_only_model": True, "use_cpu": True, "bf16": False, "fp16": False}, _FakeArguments))
+    monkeypatch.setattr(runner, "with_adapter", lambda current, trainable: _FakeModel())
+    monkeypatch.setattr(runner, "evaluate", lambda model, label: {
+        "passed": 1, "total": 2, "cases_sha256": runner.cases_sha256, "needs_host_policy": 0})
+    monkeypatch.setattr(stages_module, "pretokenized", lambda trainer: FakeDPOTrainer)
+    assert runner.dpo(Path("adapter"))["ran"] is True
+    assert len(trained_after) == 1 and len(trained_after[0]) == 1      # fp32 adapters before the first step
+    # A bf16 run keeps TRL's bf16 adapters (bf16 mixed precision has no gradient scaler).
+    restored.clear()
+    runner.dtype = "bf16"
+    runner.dpo(Path("adapter"))
+    assert restored == [] and trained_after[-1] == []
+
+
 def _lora(tiny_base):
     from peft import LoraConfig, get_peft_model
     from transformers import AutoModelForCausalLM
@@ -396,6 +454,9 @@ class _FakeModel:
 
     def __init__(self, adapter: Path | None = None):
         self.adapter = adapter
+
+    def parameters(self):
+        return iter(())
 
     def save_pretrained(self, directory, **kwargs):
         Path(directory).mkdir(parents=True, exist_ok=True)
