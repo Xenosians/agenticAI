@@ -2836,9 +2836,9 @@ class ProxmoxService:
                                         f"The image {picked.volume} is not stored yet; download it first "
                                         f"(proxmox_image_download {picked.key}). Nothing was created.")
         form = dict(plan["create"])
-        if "sshkeys" in form:
-            # Sent as the key lines themselves; the form encoding makes them the URL-encoded value Proxmox wants.
-            form["sshkeys"] = unquote(form["sshkeys"])
+        # `sshkeys` stays exactly as frozen: URL-encoded key lines. Proxmox's "urlencoded" format wants the value
+        # still encoded after the form body is decoded once, as its own UI sends it; the plain lines were refused
+        # live on 1 Dec 2026 ("sshkeys: invalid format - invalid urlencoded string").
         try:
             response = self._post(f"/nodes/{node}/qemu", form)
         except (httpx.ConnectError, httpx.ConnectTimeout):

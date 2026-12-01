@@ -249,7 +249,11 @@ def test_a_cloud_vm_is_created_stopped_then_tagged_then_its_disk_grown_and_read_
                              ("PUT", "/api2/json/nodes/pve-a/qemu/900/config"),
                              ("PUT", "/api2/json/nodes/pve-a/qemu/900/resize")]
     [(_, _, form)] = [call for call in fake.calls if call[0] == "POST"]
-    assert form == {**frozen["create"], "sshkeys": unquote(frozen["create"]["sshkeys"])}
+    # Proxmox's `sshkeys` is "urlencoded" format: after the form layer decodes the body once, the value must
+    # STILL be URL-encoded (its own UI sends encodeURIComponent(keys) inside the form). Live, 1 Dec 2026, the
+    # plain key lines were refused: "sshkeys: invalid format - invalid urlencoded string".
+    assert form == frozen["create"] and form["sshkeys"].startswith("ssh-ed25519%20")
+    assert unquote(form["sshkeys"]) == KEY
     resize = [call[2] for call in fake.calls if call[1].endswith("/resize")][0]
     assert resize == {"disk": "scsi0", "size": "40G"}
     config = fake.vms[900]["config"]
