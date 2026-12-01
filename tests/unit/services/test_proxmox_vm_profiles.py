@@ -299,6 +299,28 @@ def test_a_failed_resize_leaves_a_working_vm_with_its_image_size_and_says_so():
     assert "VM 900 was created and tagged" in receipt["error"] and "no space left" in receipt["error"]
 
 
+def test_a_refused_create_names_the_parameters_proxmox_refused():
+    """Live, 1 Dec 2026: "Proxmox refused the action (HTTP 400): Parameter verification failed." said nothing
+    about which parameter. Proxmox names each refused parameter and its reason in `errors`; keep them."""
+
+    class Refusing(FakeNode):
+        def __call__(self, request):
+            if request.url.path == "/api2/json/nodes/pve-a/qemu" and request.method == "POST":
+                self.calls.append(("POST", request.url.path, {}))
+                return httpx.Response(400, json={"data": None, "message": "Parameter verification failed.\n",
+                                                 "errors": {"sshkeys": "invalid urlencoded string: %0A",
+                                                            "scsi0": "value does not match the regex pattern"}},
+                                      request=request)
+            return super().__call__(request)
+
+    fake = Refusing(stored=[IMAGES["fedora-cloud-45"].volume])
+    receipt = service_for(fake).vm_create_from_plan(plan(), sleep=no_sleep)
+    assert receipt["ok"] is False and receipt["status"] == "failed" and 900 not in fake.vms
+    assert "Parameter verification failed" in receipt["error"]
+    assert "sshkeys: invalid urlencoded string" in receipt["error"]
+    assert "scsi0: value does not match the regex pattern" in receipt["error"]
+
+
 def test_a_plan_that_was_not_built_from_a_profile_is_refused():
     frozen = plan()
     tampered = {**frozen, "create": {**frozen["create"], "args": "-device x"}}

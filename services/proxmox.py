@@ -1648,17 +1648,25 @@ class ProxmoxService:
     @staticmethod
     def _post_refusal(response: httpx.Response) -> str:
         """The status and Proxmox's own short reason. Proxmox puts it in the
-        HTTP reason phrase or a `message` field; never the request or token."""
-        message = ""
+        HTTP reason phrase or a `message` field; never the request or token.
+        A refused parameter check also names each parameter and why in `errors`
+        (1 Dec 2026: "Parameter verification failed." alone hid which one)."""
+        message, refused = "", ""
         try:
             body = response.json()
             if isinstance(body, dict) and isinstance(body.get("message"), str):
                 message = body["message"]
+            errors = body.get("errors") if isinstance(body, dict) else None
+            if isinstance(errors, dict):
+                refused = "; ".join(f"{name}: {' '.join(str(reason).split())[:160]}"
+                                    for name, reason in sorted(errors.items())[:6] if isinstance(name, str))
         except (ValueError, UnicodeError):
             pass
         if not message:
             message = response.reason_phrase or ""
         message = " ".join(message.split())[:200]
+        if refused:
+            message = f"{message.rstrip('.')}: {refused}"[:600]
         return f"Proxmox refused the action (HTTP {response.status_code})" + (f": {message}" if message else ".")
 
     def guest_power(self, node: str, vmid: int, action: str, *, expected_type: str, expected_name: str | None,
