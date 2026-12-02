@@ -95,7 +95,9 @@ change is recorded as failed with the guard's reason and is never sent. Reads
 are never judged.
 
 The host gathers the facts (`services/change_admission.py`) from the providers
-themselves, never from a model: the tool, the phase (`propose` or `execute`),
+themselves, never from a model: who asks (`principal`: the owner's account, or
+Janus on its own), the lab VMs running now (`lab_running`, automation only), the
+tool, the phase (`propose` or `execute`),
 whether the requesting account is known and how many changes it ran in the last
 hour, the change's kind, whether it is destructive and asks for the typed name,
 and where its target lives (a guest's pool and tags read from Proxmox, a new
@@ -114,7 +116,16 @@ The packaged policy's defaults:
 - tailnet devices only when tagged `tag:janus-<role>`: the owner's own untagged
   devices stay out of Janus's reach;
 - tailnet-wide changes (DNS, access rules, keys) by the allowlist, still with
-  the owner's approval.
+  the owner's approval;
+- Janus acting on its own (`principal = "automation"`, no person asked; owner
+  decisions 2 and 3 December 2026) may only start and stop guests tagged
+  `janus-vm` (the profile VMs), never a destructive change, never anything
+  else (`automation_not_allowed`, `automation_outside_lab`), and starts one only
+  while fewer than two lab VMs run, counted live by the host (`lab_full`; a
+  start without that count is refused). Stopping is never limited. The lab
+  lease (`services/lab_lease.py`) checks the same limits itself, records each
+  start and stop in the automation ledger, and stops every lease at its
+  deadline.
 
 To change a rule, copy `services/lua_adapters/plugins/change_guard.lua` next to
 the machine profile, edit it, and select it with its digest:

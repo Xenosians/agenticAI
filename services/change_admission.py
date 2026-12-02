@@ -104,8 +104,13 @@ def _placement(name: str, scope: str, arguments: dict) -> Callable[[], dict] | N
 
 
 def change_facts(name: str, arguments: dict[str, Any], *, owner: str | None, phase: str, changes_last_hour: int,
-                 target: Callable[[], dict] | None = None) -> dict[str, Any]:
-    """The guard's facts for one change; ``target`` overrides where the target's placement is read from."""
+                 target: Callable[[], dict] | None = None, principal: str = "owner",
+                 lab_running: int | None = None) -> dict[str, Any]:
+    """The guard's facts for one change; ``target`` overrides where the target's placement is read from.
+
+    ``principal`` is ``"automation"`` when Janus acts on its own (no person asked), with ``lab_running``, the lab
+    VMs running now as Proxmox reports them; the policy decides what Janus may do on its own.
+    """
     tool = _tool(name)
     scope = scope_of(name)
     kind = str(tool.get("operation_kind") or "action")
@@ -124,16 +129,19 @@ def change_facts(name: str, arguments: dict[str, Any], *, owner: str | None, pha
                 "create", "update", "delete", "action"} else "action",
             "destructive": destructive,
             "typed_name_required": destructive and bool(tool.get("confirmation_argument")),
-            "scope": scope, "pool": pool, "tags": tags, "target_known": known}
+            "scope": scope, "pool": pool, "tags": tags, "target_known": known, "principal": principal,
+            "lab_running": lab_running}
 
 
 def admit_change(name: str, arguments: dict[str, Any], *, owner: str | None, phase: str,
-                 changes_last_hour: int) -> dict[str, Any]:
+                 changes_last_hour: int, principal: str = "owner", lab_running: int | None = None,
+                 target: Callable[[], dict] | None = None) -> dict[str, Any]:
     """Judge one change with the Lua policy: ``{allowed, code, message, policy_sha256}``."""
     from services.lua_adapters.change_guard import judge
 
     try:
-        facts = change_facts(name, arguments, owner=owner, phase=phase, changes_last_hour=changes_last_hour)
+        facts = change_facts(name, arguments, owner=owner, phase=phase, changes_last_hour=changes_last_hour,
+                             target=target, principal=principal, lab_running=lab_running)
         return judge(facts)
     except ValueError:
         return {"allowed": False, "code": "guard_unavailable",

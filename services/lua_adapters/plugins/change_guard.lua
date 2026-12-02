@@ -6,7 +6,8 @@
 --
 -- facts: tool, phase ("propose" | "execute"), owner_known, changes_last_hour, operation_kind
 -- ("create" | "update" | "delete" | "action"), destructive, typed_name_required, scope ("guest" | "new_guest"
--- | "device" | "tailnet" | "other"), pool, tags, target_known.
+-- | "device" | "tailnet" | "other"), pool, tags, target_known, principal ("owner" | "automation": Janus acting
+-- on its own, no person asked), lab_running (lab VMs running now, read from Proxmox; nil when not read).
 -- verdict: {allowed = true|false, code = "<snake_case>", message = "<one sentence for the owner>"}.
 --
 -- To change the rules, copy this file next to the machine profile, edit it, and select it there with its
@@ -39,6 +40,15 @@ local POOL = "janus"
 local GUEST_TAG = "^janus%-"
 local DEVICE_TAG = "^tag:janus%-"
 
+-- What Janus may do on its own (owner decisions 2 December 2026: "lab VM start/stop may be automatic: lab VMs
+-- only, at most 2 running, stopped afterwards"; 3 December: "fully autonomous but knew boundaries"). Only
+-- starting and stopping the profile VMs (tagged janus-vm: the ai-server, ci-build, network-dash and pentest
+-- VMs), never Janus's own trainer, control plane or model store, never anything else, and never a third one.
+local AUTOMATIC_TOOLS = {proxmox_guest_start = "start", proxmox_guest_shutdown = "stop",
+                         proxmox_guest_force_stop = "stop"}
+local LAB_TAG = "janus-vm"
+local MAX_LAB_RUNNING = 2
+
 local allowed = {}
 for _, name in ipairs(ALLOWED_TOOLS) do
   allowed[name] = true
@@ -55,6 +65,33 @@ end
 
 local function verdict(ok, code, message)
   return {allowed = ok, code = code, message = message}
+end
+
+local function has_tag(tags, wanted)
+  for _, tag in ipairs(tags) do
+    if tag == wanted then
+      return true
+    end
+  end
+  return false
+end
+
+local function decide_automatic(f)
+  local kind = AUTOMATIC_TOOLS[f.tool]
+  if kind == nil or f.destructive == true then
+    return verdict(false, "automation_not_allowed",
+      "On its own, Janus only starts and stops its lab VMs; " .. f.tool .. " needs the owner's approval.")
+  end
+  if f.scope ~= "guest" or not has_tag(f.tags, LAB_TAG) then
+    return verdict(false, "automation_outside_lab",
+      "On its own, Janus only starts and stops guests tagged janus-vm; this guest needs the owner's approval.")
+  end
+  if kind == "start" and (type(f.lab_running) ~= "number" or f.lab_running >= MAX_LAB_RUNNING) then
+    return verdict(false, "lab_full",
+      "At most " .. MAX_LAB_RUNNING .. " lab VMs run at once when Janus starts them on its own; wait for one "
+      .. "to stop.")
+  end
+  return nil
 end
 
 local function decide(f)
@@ -79,6 +116,12 @@ local function decide(f)
   if f.target_known ~= true then
     return verdict(false, "target_unknown",
       "Janus could not read where this change's target lives, so the change guard refuses it.")
+  end
+  if f.principal == "automation" then
+    local refusal = decide_automatic(f)
+    if refusal ~= nil then
+      return refusal
+    end
   end
   if f.scope == "guest" then
     if f.pool ~= POOL and not any_tag(f.tags, GUEST_TAG) then

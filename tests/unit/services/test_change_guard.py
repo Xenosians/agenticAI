@@ -20,7 +20,8 @@ from services.lua_adapters.runtime import LuaAdapterError
 def facts(**values):
     base = {"tool": "proxmox_guest_start", "phase": "propose", "owner_known": True, "changes_last_hour": 0,
             "operation_kind": "action", "destructive": False, "typed_name_required": False,
-            "scope": "guest", "pool": None, "tags": [], "target_known": True}
+            "scope": "guest", "pool": None, "tags": [], "target_known": True, "principal": "owner",
+            "lab_running": None}
     return base | values
 
 
@@ -119,7 +120,8 @@ def test_an_unknown_target_or_account_is_refused():
 
 @pytest.mark.parametrize("bad", [
     {"tool": 5}, {"phase": "later"}, {"changes_last_hour": -1}, {"changes_last_hour": True},
-    {"scope": "planet"}, {"tags": "janus-lab"}, {"extra": 1},
+    {"scope": "planet"}, {"tags": "janus-lab"}, {"extra": 1}, {"principal": "root"}, {"principal": None},
+    {"lab_running": -1}, {"lab_running": True}, {"lab_running": "1"},
 ])
 def test_malformed_facts_are_refused_before_lua_runs(bad):
     with pytest.raises(ValueError):
@@ -187,3 +189,50 @@ def test_the_lua_runtime_failure_is_reported_as_unavailable(monkeypatch):
     assert verdict == {"allowed": False, "code": "guard_unavailable",
                        "message": "The change guard could not judge this change, so it is refused.",
                        "policy_sha256": change_guard.policy_artifact().sha256}
+
+
+# ---- Janus acting on its own (owner, 2 Dec 2026: "lab VM start/stop may be automatic: lab VMs only, at most 2
+# running, stopped afterwards"; 3 Dec: "fully autonomous but knew boundaries") --------------------------------
+
+LAB = ["janus-ci-build", "janus-vm"]
+
+
+def automation(**values):
+    return judge(**({"principal": "automation", "phase": "execute", "tags": LAB, "lab_running": 0} | values))
+
+
+def test_janus_may_start_and_stop_its_own_lab_vms_on_its_own():
+    for tool in ("proxmox_guest_start", "proxmox_guest_shutdown", "proxmox_guest_force_stop"):
+        assert automation(tool=tool)["allowed"] is True
+
+
+def test_janus_never_starts_a_third_lab_vm_on_its_own():
+    assert automation(lab_running=1)["allowed"] is True
+    verdict = automation(lab_running=2)
+    assert (verdict["allowed"], verdict["code"]) == (False, "lab_full")
+    assert "2" in verdict["message"]
+    # Stopping is never limited: it is how the lab gets back to rest.
+    assert automation(tool="proxmox_guest_shutdown", lab_running=4)["allowed"] is True
+
+
+def test_an_automatic_start_without_a_count_of_running_lab_vms_is_refused():
+    assert judge(principal="automation", phase="execute", tags=LAB, lab_running=None)["code"] == "lab_full"
+
+
+@pytest.mark.parametrize("tool", ["proxmox_guest_delete", "proxmox_guest_reboot", "proxmox_guest_set_options",
+                                  "proxmox_snapshot_rollback", "ticket_create", "network_tailnet_grant_add",
+                                  "process_exec"])
+def test_on_its_own_janus_does_nothing_but_start_and_stop_lab_vms(tool):
+    verdict = automation(tool=tool, destructive=False)
+    assert (verdict["allowed"], verdict["code"]) == (False, "automation_not_allowed")
+
+
+@pytest.mark.parametrize("tags", [["janus-trainer"], ["janus-control"], ["janus-data"], [], ["vm"]])
+def test_on_its_own_janus_never_touches_a_guest_that_is_not_a_lab_vm(tags):
+    verdict = judge(principal="automation", phase="execute", tags=tags, lab_running=0, pool="janus")
+    assert (verdict["allowed"], verdict["code"]) == (False, "automation_outside_lab")
+
+
+def test_the_owners_changes_are_judged_as_before():
+    assert judge(tags=["janus-trainer"], tool="proxmox_guest_reboot")["allowed"] is True
+    assert judge(tags=["janus-trainer"], lab_running=2)["allowed"] is True

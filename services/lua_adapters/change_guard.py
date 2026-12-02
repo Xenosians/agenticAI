@@ -24,7 +24,10 @@ PHASES = frozenset({"propose", "execute"})
 SCOPES = frozenset({"guest", "new_guest", "device", "tailnet", "other"})
 OPERATION_KINDS = frozenset({"create", "update", "delete", "action"})
 FACT_FIELDS = frozenset({"tool", "phase", "owner_known", "changes_last_hour", "operation_kind", "destructive",
-                         "typed_name_required", "scope", "pool", "tags", "target_known"})
+                         "typed_name_required", "scope", "pool", "tags", "target_known", "principal",
+                         "lab_running"})
+# Who asks for the change: a person's account (owner), or Janus acting on its own (automation).
+PRINCIPALS = frozenset({"owner", "automation"})
 CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 UNAVAILABLE = "The change guard could not judge this change, so it is refused."
 LIMITS = AdapterLimits(instructions=200_000, memory_bytes=8 * 1024 * 1024, output_bytes=4_000, cpu_seconds=2,
@@ -85,6 +88,10 @@ def _checked(facts: dict[str, Any]) -> dict[str, Any]:
     if (type(facts["tags"]) is not list or len(facts["tags"]) > 64
             or not all(type(tag) is str and 0 < len(tag) <= 128 for tag in facts["tags"])):
         raise ValueError("The change guard's tags must be a list of short texts.")
+    if facts["principal"] not in PRINCIPALS:
+        raise ValueError("The change guard needs to know who asks: the owner or Janus on its own.")
+    if facts["lab_running"] is not None and (type(facts["lab_running"]) is not int or facts["lab_running"] < 0):
+        raise ValueError("The change guard's count of running lab VMs must be a whole number.")
     return facts
 
 

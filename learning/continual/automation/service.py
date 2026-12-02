@@ -24,6 +24,7 @@ from learning.continual.automation.config import (
 from learning.continual.automation.ledger import (
     AutomationLedger,
 )
+from services.lab_lease import LabLeases
 from learning.continual.automation.canary import (
     CanaryState,
     model_attributable_failure,
@@ -123,6 +124,13 @@ def _utc_now() -> str:
     return datetime.now(
         timezone.utc
     ).isoformat()
+
+
+def lab_proxmox_service():
+    """The machine's own Proxmox for the lab (controller work has no person behind it)."""
+    from services import proxmox
+
+    return proxmox.build_proxmox_service(Settings())
 
 
 def owner_tailnet(owner: str | None):
@@ -227,6 +235,13 @@ class ContinualAutomationService:
         self.ledger = AutomationLedger(
             self.settings.state_db_path.parent / "automation"
         )
+        # Lab VMs Janus starts on its own for a task, each with a deadline (services/lab_lease.py).
+        self.lab_leases = LabLeases(
+            self.ledger.directory / "lab-leases.json",
+            service=lab_proxmox_service,
+            ledger=self.ledger,
+        )
+        self._lab_cleanup_done = False
         self._latest_specialist_cycle: dict | None = None
         self._latest_remote_dispatch: dict | None = None
         # Every local model kept on Proxmox (owner, 2 Dec 2026): the last sync and when to look again.
@@ -1149,6 +1164,20 @@ class ContinualAutomationService:
         self._record_specialist_result(result)
         return result
 
+    async def _tend_lab_leases(
+        self,
+    ) -> None:
+        """Stop expired lab leases, and once after a start every VM a previous run left running.
+
+        Stopping is always allowed, paused or not; a failure here never stops the cycle."""
+        try:
+            if not self._lab_cleanup_done:
+                self._lab_cleanup_done = True
+                await asyncio.to_thread(self.lab_leases.stop_left_running)
+            await asyncio.to_thread(self.lab_leases.enforce)
+        except Exception as exc:
+            print(f"[CONTINUAL] lab lease watchdog failed error={type(exc).__name__}: {str(exc)[:200]}")
+
     def _record_specialist_result(
         self,
         result: SpecialistCycleResult,
@@ -1238,6 +1267,7 @@ class ContinualAutomationService:
             return None
 
         await self._reconcile_approvals()
+        await self._tend_lab_leases()
         if self.ledger.paused() is not None:
             # The owner paused every automatic action: no crawl, dispatch, training or promotion.
             return None

@@ -80,8 +80,16 @@ def test_a_guest_change_reads_the_guests_tags_from_proxmox(providers):
     assert facts == {"tool": "proxmox_guest_start", "phase": "propose", "owner_known": True,
                      "changes_last_hour": 3, "operation_kind": "action", "destructive": False,
                      "typed_name_required": False, "scope": "guest", "pool": None,
-                     "tags": ["janus-trainer"], "target_known": True}
+                     "tags": ["janus-trainer"], "target_known": True, "principal": "owner", "lab_running": None}
     assert proxmox.closed is True
+
+
+def test_janus_acting_on_its_own_is_named_with_the_lab_vms_running_now(providers):
+    facts = change_facts("proxmox_guest_start", {"node": "hummingbird", "vmid": 991, "expected_type": "lxc",
+                                                 "expected_name": "janus-trainer"},
+                         owner="automation:lab", phase="execute", changes_last_hour=1, principal="automation",
+                         lab_running=1)
+    assert (facts["principal"], facts["lab_running"], facts["owner_known"]) == ("automation", 1, True)
 
 
 def test_a_destructive_change_is_marked_with_its_typed_name():

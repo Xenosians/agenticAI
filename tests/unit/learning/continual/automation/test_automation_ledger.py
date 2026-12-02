@@ -217,3 +217,64 @@ def test_a_training_job_sent_to_a_worker_is_recorded(tmp_path, monkeypatch):
     [row] = [row for row in service.ledger.recent() if row["action"] == "training_dispatched"]
     assert (row["subject"], row["undo"]) == ("networking", None)
     assert row["reason"] == "reviewed training set changed; sent to kaggle"
+
+
+# ---- the lab-lease watchdog runs on every tick, even while paused (stopping is always allowed) ------------------
+
+class Leases:
+    def __init__(self):
+        self.enforced = 0
+        self.cleaned = 0
+
+    def enforce(self):
+        self.enforced += 1
+        return []
+
+    def stop_left_running(self):
+        self.cleaned += 1
+        return []
+
+
+def test_every_tick_stops_expired_lab_leases_even_while_paused(tmp_path, monkeypatch):
+    import asyncio
+
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    service, _runtime, _specialists = build(tmp_path, monkeypatch)
+    monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: [])
+    leases = Leases()
+    service.lab_leases = leases
+    asyncio.run(service.run_cycle())
+    service.ledger.pause(by="alice", reason="test")
+    asyncio.run(service.run_cycle())
+    assert leases.enforced == 2
+    # VMs a previous run left running are stopped once, on the first tick after a start.
+    assert leases.cleaned == 1
+
+
+def test_a_failing_watchdog_never_stops_the_cycle(tmp_path, monkeypatch):
+    import asyncio
+
+    from tests.unit.learning.continual.automation.test_service_specialists import build, finished
+
+    service, _runtime, specialists = build(tmp_path, monkeypatch, results=[finished()])
+    monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: [])
+
+    class Broken(Leases):
+        def enforce(self):
+            raise RuntimeError("proxmox down")
+
+        def stop_left_running(self):
+            raise RuntimeError("proxmox down")
+
+    service.lab_leases = Broken()
+    asyncio.run(service.run_cycle())
+    assert specialists.cycles == 1
+
+
+def test_the_service_builds_its_leases_beside_the_ledger(tmp_path, monkeypatch):
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    service, _runtime, _specialists = build(tmp_path, monkeypatch)
+    assert service.lab_leases.path == tmp_path / "automation" / "lab-leases.json"
+    assert service.lab_leases.ledger is service.ledger
