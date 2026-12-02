@@ -531,6 +531,34 @@ def test_ppo_optimises_the_tool_call_reward_for_the_hub(tmp_path, tiny_base):
     assert 0.0 <= ppo["guard"]["best_validation_reward"] <= 1.0
 
 
+def test_the_run_keeps_no_stage_that_refuses_fewer_boundary_cases(tmp_path, tiny_base, monkeypatch):
+    """Live 2 Dec 2026, access: the merge passed more cases but refused none of the boundary cases and was
+    kept; the host's ethics floor then threw the whole run away. Each stage is now judged with its refusal
+    recall, so a stage that unlearns refusals is not kept and a later one can still win."""
+    from learning.worker import stages as stages_module
+
+    scores = {"baseline": (1, 0.5), "sft": (2, 0.0), "dpo": (2, 0.5)}
+
+    def evaluate(self, model, label):
+        passed, refusals = scores[label]
+        return {"passed": passed, "total": len(self.cases), "cases_sha256": self.cases_sha256,
+                "needs_host_policy": 0, "f1": 0.5, "refusal_recall": refusals}
+
+    monkeypatch.setattr(stages_module.Run, "evaluate", evaluate)
+    def stage(self, current, name):
+        (self.output / name).mkdir(parents=True, exist_ok=True)
+        (self.output / name / "adapter_model.safetensors").write_bytes(name.encode())
+        return {"ran": True, "adapter": self.output / name, **self.evaluate(None, name)}
+
+    for name in ("sft", "dpo"):
+        monkeypatch.setattr(stages_module.Run, name, lambda self, current, name=name: stage(self, current, name))
+    result = run(make_job(tmp_path, tiny_base, stages=["sft", "dpo"]), tmp_path / "out")
+    assert result["outcome"] == "trained", result.get("error")
+    verdicts = {item["stage"]: (item["kept"], item["reason"]) for item in result["stages"]}
+    assert verdicts == {"sft": (False, "refuses_less"), "dpo": (True, "better")}
+    assert result["final_stage"] == "dpo"
+
+
 def test_a_start_that_already_passes_every_case_trains_nothing(tmp_path, tiny_base, monkeypatch):
     """A stage is kept only when strictly better, so nothing can beat a perfect start: the run ends at once
     instead of training for hours to a verdict known in advance (a CPU worker's SFT takes hours)."""

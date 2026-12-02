@@ -836,12 +836,14 @@ class Run:
             outcome = {"stage": name, **outcome, "seconds": round(time.monotonic() - started, 1)}
             if outcome["ran"]:
                 verdict = gate.judge(stage=name, passed=outcome["passed"], total=outcome["total"],
-                                     previous=previous, cases_sha256=self.cases_sha256, f1=outcome.get("f1"))
+                                     previous=previous, cases_sha256=self.cases_sha256, f1=outcome.get("f1"),
+                                     refusal_recall=outcome.get("refusal_recall"))
                 outcome |= {"kept": verdict["kept"], "reason": verdict["reason"]}
                 if verdict["kept"]:
                     current, previous = outcome["adapter"], {"passed": outcome["passed"], "total": outcome["total"],
                                                              "cases_sha256": self.cases_sha256,
-                                                             "f1": outcome.get("f1")}
+                                                             "f1": outcome.get("f1"),
+                                                             "refusal_recall": outcome.get("refusal_recall")}
                 outcome["adapter"] = Path(outcome["adapter"]).relative_to(self.output).as_posix()
             else:
                 outcome["kept"] = False
