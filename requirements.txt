@@ -13,6 +13,10 @@ jsonschema==4.26.0
 # Directory integration
 ldap3>=2.9
 
+# HTTP API (api/app.py) and its server (tmp/live-acceptance/start_stack.py runs `-m uvicorn api.app:app`)
+fastapi>=0.141,<1
+uvicorn>=0.52,<1
+
 # Configuration
 pydantic-settings>=2,<3
 python-dotenv>=1.0

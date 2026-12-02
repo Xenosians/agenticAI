@@ -1,4 +1,9 @@
 -r requirements.txt
 
 pytest>=8
-jsonschema>=4.23,<5
+# format-nongpl: date-time, uri and the other formats are checked only when their validators are installed
+# (scripts/cross_repo_acceptance.py validates public contracts with FormatChecker).
+jsonschema[format-nongpl]>=4.23,<5
+# Browser acceptance drivers (scripts/*_browser_e2e.py); their unit tests skip the browser launch
+# when Chromium is not installed (python -m playwright install chromium).
+playwright>=1.64,<2

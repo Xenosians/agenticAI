@@ -470,13 +470,19 @@ class Settings(
         # host or credential left in either. Explicit arguments still win.
         machine = MachineProfileSource(settings_cls)
         controlled = set(machine())
-        machine.explicit_fields = set(init_settings())
+        explicit = set(init_settings())
+        machine.explicit_fields = explicit
+        # pydantic-settings deep-merges dict fields across sources, so an
+        # allow-list such as git_repositories or model_profiles given
+        # explicitly would gain the environment's entries too (found by the
+        # clean CI run, 2 Dec 2026). A field set explicitly is taken whole:
+        # the lower sources never add to it.
         return (
             init_settings,
             machine,
-            _ProfileEnvSource(env_settings, controlled),
-            _ProfileDotEnvSource(dotenv_settings, controlled),
-            _ProfileSecretSource(file_secret_settings, controlled),
+            _ProfileEnvSource(env_settings, controlled | explicit),
+            _ProfileDotEnvSource(dotenv_settings, controlled | explicit),
+            _ProfileSecretSource(file_secret_settings, controlled | explicit),
         )
 
     # ============================================================
