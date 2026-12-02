@@ -21,6 +21,9 @@ from learning.continual.controller import (
 from learning.continual.automation.config import (
     ContinualAutomationSettings,
 )
+from learning.continual.automation.ledger import (
+    AutomationLedger,
+)
 from learning.continual.automation.canary import (
     CanaryState,
     model_attributable_failure,
@@ -220,6 +223,10 @@ class ContinualAutomationService:
         self.promotions = serving_promotions(
             self.settings.state_db_path.parent
         )
+        # Every automatic action, its reason and its undo; the owner's pause (owner, 3 Dec 2026).
+        self.ledger = AutomationLedger(
+            self.settings.state_db_path.parent / "automation"
+        )
         self._latest_specialist_cycle: dict | None = None
         self._latest_remote_dispatch: dict | None = None
         # Every local model kept on Proxmox (owner, 2 Dec 2026): the last sync and when to look again.
@@ -374,6 +381,11 @@ class ContinualAutomationService:
                 "hub_training": self.settings.hub_training,
             },
             "latest_specialist_cycle": self._latest_specialist_cycle,
+            # What Janus did on its own, newest first, and whether the owner paused it.
+            "automation": {
+                "paused": self.ledger.paused(),
+                "recent": self.ledger.recent(20),
+            },
             # Each specialist Janus promoted itself, with its canary (no paths, no evidence files).
             "specialist_promotions": {
                 agent: {
@@ -893,6 +905,12 @@ class ContinualAutomationService:
             rolled_back.append(agent)
             previous = self.promotions.serving_key(agent, default="")
             print(f"[CONTINUAL] specialist canary rolled back agent={agent} serving={previous}")
+            canary = (self.promotions.records().get(agent) or {}).get("canary") or {}
+            self.ledger.record(
+                "canary_rolled_back", subject=agent,
+                reason=(f"{canary.get('failed', 0)} of {canary.get('observed', 0)} live jobs failed for a model "
+                        f"reason; serving {previous or 'the default'} again"),
+                details={"from": watched[agent], "to": previous})
             hub = getattr(self.runtime, "hub", None)
             if previous and hub is not None:
                 try:
@@ -959,6 +977,7 @@ class ContinualAutomationService:
             return
         if result is None:
             return
+        self._record_specialist_result(result)
         self._latest_remote_dispatch = {
             "specialist": result.specialist,
             "outcome": result.outcome,
@@ -1051,6 +1070,9 @@ class ContinualAutomationService:
             print(f"[CONTINUAL] scheduled crawl failed error={type(exc).__name__}: {str(exc)[:200]}")
             return None
         print(f"[CONTINUAL] scheduled crawl queued owners={len(queued)}")
+        if queued:
+            self.ledger.record("crawl_queued", subject=f"{len(queued)} owner{'s' if len(queued) != 1 else ''}",
+                               reason="scheduled pass over the owners' stale permitted sites")
         return queued
 
     async def _sync_model_store(
@@ -1124,7 +1146,57 @@ class ContinualAutomationService:
             # Whatever needed the machine is activity: wait a full idle
             # window before trying again, instead of retrying at once.
             self._last_activity = time.monotonic()
+        self._record_specialist_result(result)
         return result
+
+    def _record_specialist_result(
+        self,
+        result: SpecialistCycleResult,
+    ) -> None:
+        """A promotion (with its undo) or a training job sent to a worker goes into the ledger."""
+        if result.outcome == "promoted" and result.reason:
+            agent = next((name for name, record in self.promotions.records().items()
+                          if record.get("model_key") == result.reason), None)
+            self.ledger.record(
+                "specialist_promoted", subject=result.specialist,
+                reason=(f"held-out {result.passed}/{result.total}, serving {result.serving_passed}; "
+                        f"served as {result.reason}"),
+                undo=(None if agent is None
+                      else {"kind": "roll_back", "agent": agent, "model_key": result.reason}))
+        elif result.outcome == "dispatched":
+            self.ledger.record("training_dispatched", subject=result.specialist,
+                               reason=f"reviewed training set changed; sent to {result.reason}")
+
+    def undo_automatic_action(
+        self,
+        action_id: str,
+        *,
+        by: str,
+    ) -> dict:
+        """The owner undoes one automatic action from the ledger (today: a specialist promotion)."""
+        row = self.ledger.find(action_id)
+        if row is None:
+            return {"ok": False, "error": "not_found"}
+        undo = row.get("undo")
+        if not isinstance(undo, dict) or undo.get("kind") != "roll_back":
+            return {"ok": False, "error": "no_undo"}
+        if self.ledger.undone(action_id):
+            return {"ok": False, "error": "already_undone"}
+        agent, key = undo.get("agent"), undo.get("model_key")
+        if not isinstance(agent, str) or not isinstance(key, str):
+            return {"ok": False, "error": "no_undo"}
+        serving = self.promotions.owner_undo(agent, model_key=key, by=by)
+        if serving is None:
+            return {"ok": False, "error": "not_serving"}
+        hub = getattr(self.runtime, "hub", None)
+        if hub is not None:
+            try:
+                hub.runtime.agent_registry.serve_with(agent, serving)
+            except KeyError:
+                pass
+        self.ledger.record("owner_undid", subject=agent, reason=f"{row.get('action')} undone by the owner",
+                           details={"undone": action_id, "by": by, "serving": serving})
+        return {"ok": True, "undone": action_id, "serving": serving}
 
     def _resident_models(
         self,
@@ -1166,6 +1238,9 @@ class ContinualAutomationService:
             return None
 
         await self._reconcile_approvals()
+        if self.ledger.paused() is not None:
+            # The owner paused every automatic action: no crawl, dispatch, training or promotion.
+            return None
         self._scheduled_crawl()
 
         if not self.settings.auto_train:

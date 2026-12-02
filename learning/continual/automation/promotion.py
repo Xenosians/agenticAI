@@ -205,6 +205,25 @@ class SpecialistPromotions:
             self._save(data)
             return True
 
+    def owner_undo(self, agent: str, *, model_key: str, by: str) -> str | None:
+        """The owner undoes the promotion that made ``model_key`` serve; returns the key served again.
+
+        Unlike a canary rollback this also undoes a promotion its canary already kept, but only while that
+        exact key still serves: a later promotion is never undone by an older record (None).
+        """
+        with self._lock:
+            data = self._load()
+            record = data.get(agent)
+            if not isinstance(record, dict) or record.get("model_key") != model_key \
+                    or not isinstance(record.get("previous_key"), str) or not record.get("previous_key"):
+                return None
+            if (record.get("canary") or {}).get("state") not in {"watching", "kept"}:
+                return None
+            self._roll_back_record(record, f"undone by the owner ({str(by)[:100]})")
+            data[agent] = record
+            self._save(data)
+            return record["model_key"]
+
     @staticmethod
     def _roll_back_record(record: dict[str, Any], reason: str) -> None:
         canary = record.get("canary") or {}

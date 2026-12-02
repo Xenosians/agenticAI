@@ -2206,3 +2206,5 @@ from api.learning import router as learning_router
 app.include_router(learning_router)
 from api.engineering import router as engineering_router
 app.include_router(engineering_router)
+from api.automation import router as automation_router  # noqa: E402
+app.include_router(automation_router)

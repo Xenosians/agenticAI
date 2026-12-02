@@ -1,0 +1,219 @@
+"""The automation ledger (owner direction 3 Dec 2026: "fully autonomous but knew boundaries ... perform all of it
+safely"): every action Janus takes on its own is recorded where the owner can see it, the owner can pause all
+automatic actions at once, and a promotion Janus made itself can be undone by the owner."""
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from learning.continual.automation.ledger import AutomationLedger, AutomationPaused
+
+
+def test_every_automatic_action_is_appended_with_its_reason_and_survives_a_restart(tmp_path):
+    ledger = AutomationLedger(tmp_path / "automation")
+    first = ledger.record("specialist_promoted", subject="proxmox-specialist", reason="held-out 42/43 vs 40",
+                          undo={"kind": "roll_back", "agent": "proxmox-specialist"})
+    ledger.record("canary_rolled_back", subject="proxmox-specialist", reason="3 of 5 jobs failed")
+    again = AutomationLedger(tmp_path / "automation")
+    rows = again.recent()
+    assert [row["action"] for row in rows] == ["canary_rolled_back", "specialist_promoted"]  # newest first
+    assert rows[1]["id"] == first["id"] and rows[1]["reason"] == "held-out 42/43 vs 40"
+    assert rows[1]["undo"] == {"kind": "roll_back", "agent": "proxmox-specialist"} and rows[0]["undo"] is None
+    assert all(row["at"].endswith("Z") for row in rows)
+
+
+def test_the_ledger_never_keeps_a_secret_or_an_endless_reason(tmp_path):
+    ledger = AutomationLedger(tmp_path / "automation")
+    row = ledger.record("lab_vm_started", subject="102", reason="x" * 5000,
+                        details={"token_secret": "s3cret", "password": "p", "vmid": 102, "node": "hummingbird"})
+    assert len(row["reason"]) <= 300
+    assert row["details"] == {"vmid": 102, "node": "hummingbird"}
+    text = (tmp_path / "automation" / "ledger.jsonl").read_text(encoding="utf-8")
+    assert "s3cret" not in text and "password" not in text
+
+
+def test_a_damaged_line_is_skipped_not_fatal(tmp_path):
+    ledger = AutomationLedger(tmp_path / "automation")
+    ledger.record("crawl_queued", subject="2 owners", reason="scheduled")
+    with (tmp_path / "automation" / "ledger.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write("{not json\n")
+    ledger.record("crawl_queued", subject="1 owner", reason="scheduled")
+    assert [row["subject"] for row in AutomationLedger(tmp_path / "automation").recent()] == ["1 owner", "2 owners"]
+
+
+def test_the_owner_pauses_and_resumes_every_automatic_action(tmp_path):
+    ledger = AutomationLedger(tmp_path / "automation")
+    assert ledger.paused() is None
+    ledger.pause(by="alice", reason="maintenance window")
+    pause = ledger.paused()
+    assert pause["by"] == "alice" and pause["reason"] == "maintenance window"
+    with pytest.raises(AutomationPaused):
+        ledger.require_running("specialist_promoted")
+    # The pause is a file on disk: a restart keeps it, and the owner can also create it by hand.
+    assert AutomationLedger(tmp_path / "automation").paused()["by"] == "alice"
+    ledger.resume(by="alice")
+    assert ledger.paused() is None
+    ledger.require_running("specialist_promoted")
+    assert [row["action"] for row in ledger.recent()] == ["automation_resumed", "automation_paused"]
+
+
+def test_an_unreadable_pause_file_counts_as_paused(tmp_path):
+    ledger = AutomationLedger(tmp_path / "automation")
+    (tmp_path / "automation").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "automation" / "PAUSED").write_text("{broken", encoding="utf-8")
+    assert ledger.paused()["reason"] == "pause file present"
+    with pytest.raises(AutomationPaused):
+        ledger.require_running("lab_vm_started")
+
+
+# ---- the service records what it does and stops when paused -------------------------------------------------
+
+def service_with_ledger(tmp_path, monkeypatch):
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    service, runtime, specialists = build(tmp_path, monkeypatch)
+    served = []
+    runtime.hub = SimpleNamespace(runtime=SimpleNamespace(agent_registry=SimpleNamespace(
+        serve_with=lambda agent, key: served.append((agent, key)))))
+    return service, served
+
+
+def failed_job(agent="proxmox-specialist", key="proxmox-auto-1"):
+    from subagents.core.definitions.types import AgentResult, HubResult
+
+    return HubResult(status="success", user_request="not kept", results=[AgentResult(
+        task_id="t", agent_name=agent, status="error", outcome_code="tool_parse_error",
+        execution_provenance={"model_key": key})])
+
+
+def test_a_canary_rollback_is_recorded_in_the_ledger(tmp_path, monkeypatch):
+    service, _served = service_with_ledger(tmp_path, monkeypatch)
+    service.promotions.promote(agent="proxmox-specialist", model_key="proxmox-auto-1", previous_key="hub-main",
+                               adapter="/a", evidence="/e", base_key="hub-main")
+    for _ in range(5):
+        service.observe_job_outcome(failed_job())
+    rows = service.ledger.recent()
+    assert rows[0]["action"] == "canary_rolled_back" and rows[0]["subject"] == "proxmox-specialist"
+    assert "hub-main" in rows[0]["reason"] and rows[0]["undo"] is None
+
+
+def test_the_owner_undoes_a_promotion_janus_made_itself(tmp_path, monkeypatch):
+    service, served = service_with_ledger(tmp_path, monkeypatch)
+    service.promotions.promote(agent="proxmox-specialist", model_key="proxmox-auto-1", previous_key="hub-main",
+                               adapter="/a", evidence="/e", base_key="hub-main")
+    row = service.ledger.record("specialist_promoted", subject="proxmox-specialist", reason="test",
+                                undo={"kind": "roll_back", "agent": "proxmox-specialist",
+                                      "model_key": "proxmox-auto-1"})
+    outcome = service.undo_automatic_action(row["id"], by="alice")
+    assert outcome == {"ok": True, "undone": row["id"], "serving": "hub-main"}
+    assert served == [("proxmox-specialist", "hub-main")]
+    assert service.promotions.records()["proxmox-specialist"]["canary"]["state"] == "rolled_back"
+    assert service.ledger.recent()[0]["action"] == "owner_undid"
+    # Twice is refused, and an action without an undo cannot be undone.
+    assert service.undo_automatic_action(row["id"], by="alice")["error"] == "already_undone"
+    plain = service.ledger.record("crawl_queued", subject="0 owners", reason="scheduled")
+    assert service.undo_automatic_action(plain["id"], by="alice")["error"] == "no_undo"
+    assert service.undo_automatic_action("missing", by="alice")["error"] == "not_found"
+
+
+def test_while_paused_the_canary_still_counts_but_nothing_acts(tmp_path, monkeypatch):
+    """A pause stops automatic actions; a canary rollback is the safety net, so it is the one action a pause
+    never blocks (it only ever restores the last verified model)."""
+    service, served = service_with_ledger(tmp_path, monkeypatch)
+    service.ledger.pause(by="alice", reason="test")
+    service.promotions.promote(agent="proxmox-specialist", model_key="proxmox-auto-1", previous_key="hub-main",
+                               adapter="/a", evidence="/e", base_key="hub-main")
+    for _ in range(5):
+        service.observe_job_outcome(failed_job())
+    assert served == [("proxmox-specialist", "hub-main")]
+    status = service.status()
+    assert status["automation"]["paused"]["by"] == "alice"
+    assert status["automation"]["recent"][0]["action"] == "canary_rolled_back"
+
+
+def test_a_paused_service_trains_dispatches_and_crawls_nothing(tmp_path, monkeypatch):
+    import asyncio
+
+    from tests.unit.learning.continual.automation.test_service_specialists import build, finished
+
+    service, _runtime, specialists = build(tmp_path, monkeypatch, results=[finished()])
+    crawled = []
+    monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass",
+                        lambda: crawled.append(1) or [])
+    service.ledger.pause(by="alice", reason="test")
+    assert asyncio.run(service.run_cycle()) is None
+    assert (specialists.cycles, specialists.tended, crawled) == (0, 0, [])
+    service.ledger.resume(by="alice")
+    assert asyncio.run(service.run_cycle()) is not None
+    assert (specialists.cycles, specialists.tended, crawled) == (1, 1, [1])
+    # The ledger lives beside the continual state.
+    assert service.ledger.directory == tmp_path / "automation"
+
+
+def test_a_promotion_and_a_queued_crawl_are_recorded(tmp_path, monkeypatch):
+    import asyncio
+
+    from learning.continual.automation.specialists import SpecialistCycleResult
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    promoted = SpecialistCycleResult(specialist="proxmox", outcome="promoted", gate_passed=True, passed=42,
+                                     total=43, serving_passed=40, reason="proxmox-auto-2")
+    service, _runtime, _specialists = build(tmp_path, monkeypatch, results=[promoted])
+    # What the trainer did before returning its result: the override names the agent, not the config.
+    service.promotions.promote(agent="proxmox-specialist", model_key="proxmox-auto-2", previous_key="hub-main",
+                               adapter="/a", evidence="/e", base_key="hub-main")
+    monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: ["alice", "bob"])
+    asyncio.run(service.run_cycle())
+    rows = {row["action"]: row for row in service.ledger.recent()}
+    assert rows["crawl_queued"]["subject"] == "2 owners"
+    assert rows["specialist_promoted"]["subject"] == "proxmox"
+    assert rows["specialist_promoted"]["reason"] == "held-out 42/43, serving 40; served as proxmox-auto-2"
+    assert rows["specialist_promoted"]["undo"] == {"kind": "roll_back", "agent": "proxmox-specialist",
+                                                   "model_key": "proxmox-auto-2"}
+
+
+def test_an_undo_never_rolls_back_a_later_promotion(tmp_path, monkeypatch):
+    """The undo names the exact key it may undo: once the agent serves another key, it is refused."""
+    service, served = service_with_ledger(tmp_path, monkeypatch)
+    service.promotions.promote(agent="proxmox-specialist", model_key="proxmox-auto-1", previous_key="hub-main",
+                               adapter="/a", evidence="/e", base_key="hub-main")
+    old = service.ledger.record("specialist_promoted", subject="proxmox", reason="first",
+                                undo={"kind": "roll_back", "agent": "proxmox-specialist",
+                                      "model_key": "proxmox-auto-1"})
+    for _ in range(20):                                  # kept by its canary
+        service.promotions.observe("proxmox-specialist", model_failure=False)
+    service.promotions.promote(agent="proxmox-specialist", model_key="proxmox-auto-2", previous_key="proxmox-auto-1",
+                               adapter="/a", evidence="/e", base_key="hub-main")
+    assert service.undo_automatic_action(old["id"], by="alice") == {"ok": False, "error": "not_serving"}
+    assert served == []
+    assert service.promotions.serving_key("proxmox-specialist", default="x") == "proxmox-auto-2"
+
+
+def test_the_owner_may_undo_a_promotion_its_canary_already_kept(tmp_path, monkeypatch):
+    service, served = service_with_ledger(tmp_path, monkeypatch)
+    service.promotions.promote(agent="proxmox-specialist", model_key="proxmox-auto-1", previous_key="hub-main",
+                               adapter="/a", evidence="/e", base_key="hub-main")
+    for _ in range(20):
+        service.promotions.observe("proxmox-specialist", model_failure=False)
+    assert service.promotions.records()["proxmox-specialist"]["canary"]["state"] == "kept"
+    row = service.ledger.record("specialist_promoted", subject="proxmox", reason="first",
+                                undo={"kind": "roll_back", "agent": "proxmox-specialist",
+                                      "model_key": "proxmox-auto-1"})
+    assert service.undo_automatic_action(row["id"], by="alice")["serving"] == "hub-main"
+    assert served == [("proxmox-specialist", "hub-main")]
+
+
+def test_a_training_job_sent_to_a_worker_is_recorded(tmp_path, monkeypatch):
+    """Jobs go out from the remote-worker tick (tend_remote), not the local cycle: both are recorded."""
+    import asyncio
+
+    from learning.continual.automation.specialists import SpecialistCycleResult
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    sent = SpecialistCycleResult(specialist="networking", outcome="dispatched", reason="kaggle")
+    service, _runtime, _specialists = build(tmp_path, monkeypatch, remote_results=[sent])
+    monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: [])
+    asyncio.run(service.run_cycle())
+    [row] = [row for row in service.ledger.recent() if row["action"] == "training_dispatched"]
+    assert (row["subject"], row["undo"]) == ("networking", None)
+    assert row["reason"] == "reviewed training set changed; sent to kaggle"
