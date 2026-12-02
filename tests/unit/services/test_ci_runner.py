@@ -181,3 +181,34 @@ def test_the_suite_scripts_never_hold_a_credential():
         assert "token=" not in lowered.replace("itsm_internal_job_token=ci-fixture", "")
         assert "password=" not in lowered.replace("surrealdb_password=ci-fixture", "")
         assert "git push" not in lowered and "deploy" not in lowered
+
+
+def test_main_head_comes_from_git_not_the_rate_limited_api(monkeypatch):
+    """Live, 3 Dec 2026: GitHub's anonymous API answered 403 rate limit exceeded (60 an hour per address, shared
+    with every other reader on this machine). git ls-remote over HTTPS reads the same ref without that limit."""
+    calls = []
+
+    class Done:
+        returncode = 0
+        stdout = "a" * 40 + "\trefs/heads/main\n"
+        stderr = ""
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return Done()
+
+    monkeypatch.setattr(ci_runner.subprocess, "run", run)
+    assert ci_runner.github_head("Xenosians/agenticAI") == "a" * 40
+    assert calls == [["git", "ls-remote", "--exit-code", "https://github.com/Xenosians/agenticAI.git",
+                      "refs/heads/main"]]
+
+
+def test_an_unreadable_head_raises_so_the_repository_is_skipped(monkeypatch):
+    class Failed:
+        returncode = 128
+        stdout = ""
+        stderr = "fatal: unable to access"
+
+    monkeypatch.setattr(ci_runner.subprocess, "run", lambda argv, **kwargs: Failed())
+    with pytest.raises(OSError):
+        ci_runner.github_head("Xenosians/agenticAI")

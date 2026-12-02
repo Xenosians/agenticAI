@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import subprocess
 import time
 import uuid
 
@@ -278,19 +279,26 @@ class CiRunner:
         return result
 
 
-def github_head(name: str, *, branch: str = "main", timeout: float = 20.0) -> str:
-    """main's head commit of a public repository, from GitHub's API without a token."""
-    import httpx
+def github_head(name: str, *, branch: str = "main", timeout: float = 30.0) -> str:
+    """main's head commit of a public repository, read with git over HTTPS (no token).
 
-    response = httpx.get(f"https://api.github.com/repos/{name}/commits/{branch}",
-                         headers={"Accept": "application/vnd.github.sha"}, timeout=timeout)
-    response.raise_for_status()
-    return response.text.strip()
+    Not GitHub's REST API: its anonymous limit (60 an hour per address, shared with every reader on this machine)
+    answered 403 live on 3 Dec 2026. An unreadable head raises OSError; the pass skips that repository.
+    """
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", name) or not re.fullmatch(r"[A-Za-z0-9_./-]+", branch):
+        raise ValueError("a repository is owner/name and a branch name")
+    try:
+        result = subprocess.run(["git", "ls-remote", "--exit-code", f"https://github.com/{name}.git",
+                                 f"refs/heads/{branch}"], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        raise OSError(f"git ls-remote timed out for {name}") from error
+    if result.returncode != 0:
+        raise OSError(f"git ls-remote failed for {name} (exit {result.returncode})")
+    return result.stdout.split()[0] if result.stdout.split() else ""
 
 
 def ssh_remote(*, host: str, user: str, key: Path, known_hosts: Path) -> Callable[..., tuple[int, str, str]]:
     """Run one command on the VM over SSH with the pinned host key only."""
-    import subprocess
 
     def run(command: str, *, timeout: float) -> tuple[int, str, str]:
         try:
