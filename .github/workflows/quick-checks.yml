@@ -69,4 +69,18 @@ jobs:
       - name: Byte-compile every module
         run: python -m compileall -q -x '(^|/)\.' agent api config learning services subagents tools scripts
       - name: Unit tests
-        run: python -m pytest -p no:cacheprovider -q tests/unit
+        # A public repository's job log needs a signed-in reader; each failure is also written as an error
+        # annotation (test id and its first error line), which the public checks API shows to anyone.
+        run: |
+          set -o pipefail
+          python -m pytest -p no:cacheprovider -q -rfE tests/unit 2>&1 | tee "$RUNNER_TEMP/pytest.log"
+      - name: Failures as annotations
+        if: failure()
+        run: |
+          grep -E "^(FAILED|ERROR) " "$RUNNER_TEMP/pytest.log" | head -40 | while IFS= read -r line; do
+            echo "::error title=unit test::${line:0:900}"
+          done
+          grep -E "^E  " "$RUNNER_TEMP/pytest.log" | head -20 | while IFS= read -r line; do
+            echo "::error title=error line::${line:0:900}"
+          done
+          tail -3 "$RUNNER_TEMP/pytest.log" | while IFS= read -r line; do echo "::error title=summary::$line"; done

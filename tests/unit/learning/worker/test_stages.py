@@ -438,6 +438,83 @@ def test_the_weight_space_merge_combines_adapters_of_the_same_base(tmp_path, tin
     assert weights and any(float(tensor.abs().sum()) > 0 for tensor in weights.values())
 
 
+def test_the_merge_holds_only_its_own_weights_and_is_the_weighted_sum_of_the_adapters():
+    """Live 2 Dec 2026, developer-git on Kaggle's T4: the merge stage ran out of GPU memory (14.2 of 14.6 GiB).
+    PEFT's SVD merge keeps every module's full square SVD factor alive behind the merged lora_A (a row slice
+    of it), so memory grew with every layer. The merged adapter must hold only its own weights, and its delta
+    is the weighted sum of the adapters' deltas, each with its own lora_alpha/r scaling (r=12 is exact here)."""
+    from peft import LoraConfig, get_peft_model
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from learning.worker.stages import merge_adapters
+
+    torch.manual_seed(0)
+    config = LlamaConfig(vocab_size=64, hidden_size=32, intermediate_size=160, num_hidden_layers=2,
+                         num_attention_heads=4, num_key_value_heads=2)
+    model = get_peft_model(LlamaForCausalLM(config), LoraConfig(r=4, lora_alpha=8, target_modules="all-linear",
+                                                                init_lora_weights=False, task_type="CAUSAL_LM"))
+    model.add_adapter("second", LoraConfig(r=8, lora_alpha=8, target_modules="all-linear",
+                                           init_lora_weights=False, task_type="CAUSAL_LM"))
+    layers = [module for module in model.modules() if hasattr(module, "lora_A") and "default" in module.lora_A]
+    expected = {id(module): 0.5 * module.get_delta_weight("default").detach()
+                + 0.5 * module.get_delta_weight("second").detach() for module in layers}
+    merge_adapters(model, ["default", "second"], [0.5, 0.5], "merged", method="svd", density=1.0, rank=12)
+    for module in layers:
+        for weight in (module.lora_A["merged"].weight, module.lora_B["merged"].weight):
+            assert weight.untyped_storage().nbytes() == weight.numel() * weight.element_size()
+        assert torch.allclose(module.get_delta_weight("merged").detach(), expected[id(module)], atol=1e-5)
+
+
+def test_a_ties_merge_keeps_the_strongest_agreeing_half_of_each_delta():
+    from peft import LoraConfig, get_peft_model
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from learning.worker.stages import merge_adapters
+
+    torch.manual_seed(1)
+    config = LlamaConfig(vocab_size=64, hidden_size=32, intermediate_size=96, num_hidden_layers=1,
+                         num_attention_heads=4, num_key_value_heads=2)
+    model = get_peft_model(LlamaForCausalLM(config), LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj"],
+                                                                init_lora_weights=False, task_type="CAUSAL_LM"))
+    model.add_adapter("second", LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj"], init_lora_weights=False,
+                                           task_type="CAUSAL_LM"))
+    merge_adapters(model, ["default", "second"], [0.5, 0.5], "merged", method="ties_svd", density=0.5, rank=8)
+    module = next(module for module in model.modules() if hasattr(module, "lora_A") and "merged" in module.lora_A)
+    assert module.lora_A["merged"].weight.shape[0] == 8 and module.scaling["merged"] == 1.0
+    assert float(module.get_delta_weight("merged").abs().sum()) > 0
+
+
+def test_a_ties_merge_of_an_adapter_with_its_copy_gives_that_adapter_back():
+    """TIES averages the deltas that agree (a disjoint mean), so each adapter weighs 1 by default (the paper's
+    lambda = 1); the 1/n of a plain average would shrink the merged delta n times. PEFT's own SVD merge also
+    applied each adapter's lora_alpha/r twice; the merge here applies it once."""
+    from peft import LoraConfig, get_peft_model
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from learning.worker.stages import default_merge_weights, merge_adapters
+
+    assert default_merge_weights("ties_svd", 3) == [1.0, 1.0, 1.0]
+    assert default_merge_weights("dare_ties_svd", 2) == [1.0, 1.0]
+    assert default_merge_weights("svd", 4) == [0.25] * 4
+    torch.manual_seed(2)
+    config = LlamaConfig(vocab_size=64, hidden_size=32, intermediate_size=96, num_hidden_layers=1,
+                         num_attention_heads=4, num_key_value_heads=2)
+    lora = LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "down_proj"], init_lora_weights=False,
+                      task_type="CAUSAL_LM")
+    model = get_peft_model(LlamaForCausalLM(config), lora)
+    model.add_adapter("copy", lora)
+    layers = [module for module in model.modules() if hasattr(module, "lora_A") and "copy" in module.lora_A]
+    with torch.no_grad():
+        for module in layers:
+            module.lora_A["copy"].weight.copy_(module.lora_A["default"].weight)
+            module.lora_B["copy"].weight.copy_(module.lora_B["default"].weight)
+    merge_adapters(model, ["default", "copy"], default_merge_weights("ties_svd", 2), "merged",
+                   method="ties_svd", density=1.0, rank=4)
+    for module in layers:
+        assert torch.allclose(module.get_delta_weight("merged").detach(),
+                              module.get_delta_weight("default").detach(), atol=1e-5)
+
+
 def test_ppo_optimises_the_tool_call_reward_for_the_hub(tmp_path, tiny_base):
     from learning.worker.guard import FIT_VERDICTS
 

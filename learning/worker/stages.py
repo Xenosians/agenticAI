@@ -171,6 +171,91 @@ def pin_one_gpu() -> None:
         os.environ["CUDA_VISIBLE_DEVICES"] = visible.split(",", 1)[0].strip()
 
 
+MERGE_COMBINE = {"svd": "task_arithmetic", "ties_svd": "ties", "dare_ties_svd": "dare_ties",
+                 "dare_linear_svd": "dare_linear", "magnitude_prune_svd": "magnitude_prune"}
+
+
+def default_merge_weights(method: str, count: int) -> list[float]:
+    """Each adapter's weight when the job names none. The TIES and DARE-TIES merges average the agreeing deltas
+    themselves (a disjoint mean), so every adapter weighs 1 (the TIES paper's lambda = 1); a further 1/n would
+    shrink the merged delta n times. The other methods sum their deltas: a plain average, 1/n each."""
+    return [1.0] * count if method in {"ties", "ties_svd", "dare_ties", "dare_ties_svd"} else [1.0 / count] * count
+
+
+def merge_adapters(model, names: list[str], weights: list[float], merged: str, *, method: str, density: float,
+                   rank: int) -> None:
+    """Weight-space merge of LoRA adapters into ``merged``, one module at a time, in bounded memory.
+
+    Each module's full delta (B @ A times the adapter's own lora_alpha/r) is combined by ``method`` and
+    factored back to ``rank`` by a reduced SVD. PEFT's own ``add_weighted_adapter`` takes a full square SVD
+    and keeps it alive behind the merged lora_A (a row slice of it), module after module: on Kaggle's T4 the
+    developer-git merge reached 14.2 of 14.6 GiB and failed (live, 2 Dec 2026). Here every factor is copied
+    out of the SVD, and the deltas are freed before the next module. The non-SVD methods (linear, ties, ...)
+    combine the small A and B factors and keep PEFT's own path.
+    """
+    from peft.tuners.lora import LoraLayer
+
+    embedding = any(name in getattr(module, "lora_embedding_A", {}) for module in model.modules()
+                    if isinstance(module, LoraLayer) for name in names)
+    if method not in MERGE_COMBINE or embedding:
+        # The factor-wise methods hold no SVD; adapters on embeddings keep PEFT's own path.
+        options: dict[str, Any] = {"combination_type": method}
+        if method not in {"linear", "svd", "cat"}:
+            options["density"] = density
+        if method in MERGE_COMBINE:
+            options["svd_rank"] = rank
+        model.add_weighted_adapter(names, weights, merged, **options)
+        return
+    import torch
+    from peft.utils import merge_utils
+
+    from dataclasses import replace
+
+    combine = getattr(merge_utils, MERGE_COMBINE[method])
+    # The merged adapter covers every module any of them adapts (PEFT's own union rule), with lora_alpha == r
+    # and no rsLoRA, so it reloads with scaling 1 as its factors are computed; added through the public API.
+    targets = [model.peft_config[name].target_modules for name in names]
+    if all(isinstance(item, str) for item in targets):
+        union = targets[0] if len(set(targets)) == 1 else "|".join(f"({item})" for item in dict.fromkeys(targets))
+    elif not any(isinstance(item, str) for item in targets):
+        union = set().union(*(set(item or ()) for item in targets))
+    else:
+        raise ValueError("the adapters name their target modules in different forms (a pattern and a list)")
+    model.add_adapter(merged, replace(model.peft_config[names[0]], r=rank, lora_alpha=rank, use_rslora=False,
+                                      target_modules=union, alpha_pattern={}, rank_pattern={}))
+    for module in model.modules():
+        if not isinstance(module, LoraLayer) or merged not in module.lora_A:
+            continue
+        present = [(name, weight) for name, weight in zip(names, weights) if name in module.lora_A]
+        target_a, target_b = module.lora_A[merged].weight, module.lora_B[merged].weight
+        with torch.no_grad():
+            if not present:
+                target_a.zero_()
+                target_b.zero_()
+                continue
+            deltas = [module.get_delta_weight(name).float() for name, _ in present]
+            scale = torch.tensor([weight for _, weight in present], dtype=torch.float32, device=deltas[0].device)
+            delta = combine(deltas, scale) if MERGE_COMBINE[method] == "task_arithmetic" \
+                else combine(deltas, scale, density)
+            del deltas
+            if getattr(module, "fan_in_fan_out", False):
+                delta = delta.T
+            u, s, vh = torch.linalg.svd(delta, full_matrices=False)
+            del delta
+            keep = min(rank, s.shape[0])
+            b = (u[:, :keep] * s[:keep]).clone()
+            a = vh[:keep, :].clone()
+            del u, s, vh
+            target_a.zero_()
+            target_b.zero_()
+            target_a[:keep].copy_(a.to(target_a.dtype))
+            target_b[:, :keep].copy_(b.to(target_b.dtype))
+            del a, b
+        module.scaling[merged] = 1.0
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 def choose_dtype(*, device: str, precision: str, capability: tuple[int, int] | None) -> str:
     """fp32 on a CPU; bf16 only where the GPU computes it natively (compute capability 8.0 and newer).
 
@@ -392,14 +477,9 @@ class Run:
             admitted_load(self.job, admitted(index), lambda index=index: model.load_adapter(
                 str(directories[index]), adapter_name=names[index]))
         ranks = [model.peft_config[name].r for name in names]
-        weights = settings.weights or [1.0 / len(names)] * len(names)
-        options: dict[str, Any] = {"combination_type": settings.method}
-        if settings.method in {"ties", "ties_svd", "dare_ties", "dare_ties_svd", "dare_linear", "dare_linear_svd",
-                               "magnitude_prune", "magnitude_prune_svd"}:
-            options["density"] = settings.density
-        if settings.method.endswith("svd") or settings.method == "svd":
-            options["svd_rank"] = max(ranks)
-        model.add_weighted_adapter(names, weights, "merged", **options)
+        weights = settings.weights or default_merge_weights(settings.method, len(names))
+        merge_adapters(model, names, weights, "merged", method=settings.method, density=settings.density,
+                       rank=max(ranks))
         model.set_adapter("merged")
         for name in names:
             model.delete_adapter(name)
