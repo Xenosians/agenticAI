@@ -436,3 +436,23 @@ def test_the_controller_settles_unknown_approval_outcomes_from_read_back_every_q
     clock[0] += service_module.RECONCILE_SECONDS + 1
     asyncio.run(service.run_cycle())
     assert len(looks) == 2
+
+
+def test_the_controller_reads_permitted_sites_on_a_schedule_only_when_idle(tmp_path, monkeypatch):
+    """Slice E: every CRAWL_SECONDS an idle service queues the scheduled crawl pass (the same
+    owner-permitted, robots.txt-bound reader as a search miss); a busy machine waits, and nothing trains."""
+    service, runtime, _specialists = build(tmp_path, monkeypatch, results=[None, None, None, None])
+    passes = []
+    monkeypatch.setattr(service_module, "scheduled_crawl_pass", lambda: passes.append(1) or ["alice"])
+    clock = [5000.0]
+    monkeypatch.setattr(service_module.time, "monotonic", lambda: clock[0])
+    runtime.active_jobs = {"job": object()}
+    asyncio.run(service.run_cycle())
+    assert passes == []                                   # a request is running: no crawl
+    runtime.active_jobs = {}
+    asyncio.run(service.run_cycle())
+    asyncio.run(service.run_cycle())
+    assert passes == [1]                                  # once per CRAWL_SECONDS
+    clock[0] += service_module.CRAWL_SECONDS + 1
+    asyncio.run(service.run_cycle())
+    assert passes == [1, 1]

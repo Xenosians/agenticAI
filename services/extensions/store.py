@@ -271,6 +271,20 @@ class ExtensionStore:
             db.execute("INSERT INTO crawl_site VALUES (?,?,?)", (owner, key, self.cipher.encrypt(origin.encode())))
         return True
 
+    def crawl_site_owners(self) -> list[str]:
+        """Every owner who registered a crawl site, oldest first."""
+        with self.connect() as db:
+            rows = db.execute("SELECT owner FROM crawl_site GROUP BY owner ORDER BY min(rowid)").fetchall()
+        return [row["owner"] for row in rows]
+
+    def known_owners(self) -> list[str]:
+        """Every owner this store keeps anything for (a resource or a crawl site), oldest first."""
+        with self.connect() as db:
+            rows = db.execute("SELECT owner FROM (SELECT owner, rowid AS at FROM resource UNION ALL "
+                              "SELECT owner, rowid + 1000000000 AS at FROM crawl_site) "
+                              "GROUP BY owner ORDER BY min(at)").fetchall()
+        return [row["owner"] for row in rows]
+
     def remove_crawl_site(self, owner: str, origin: str) -> bool:
         """Forget one of the owner's sites, and when Janus last read it on its own."""
         key = self._site_key(owner, origin)

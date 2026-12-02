@@ -4,7 +4,9 @@ When a knowledge search finds none of the owner's reference passages, the sites
 the owner may crawl (the machine's declared sites plus the ones the owner
 registered) that were not read in the last day are read again, in the
 background, a few per request. The answer never waits: the next question
-searches the new passages. Which passage answers a question is decided by the
+searches the new passages. The continual service also runs a scheduled pass
+(owner plan, 1 Dec 2026, slice E): every owner with stale permitted sites is
+queued for the same pass, so the sites are kept fresh without a question. Which passage answers a question is decided by the
 same passage search as for every other dataset, never by guessing a site from
 the question; no address ever comes from a model or a request.
 
@@ -155,6 +157,24 @@ class AutoCrawler:
 
 
 AUTO_CRAWLER = AutoCrawler()
+
+
+def scheduled_pass() -> list[str]:
+    """Queue every owner whose permitted sites are stale (the same pass as a search miss); returns them.
+
+    Owners are those the extension store knows (a resource or a registered site): the machine's declared
+    sites are every owner's, so each known owner may have some. Nothing is fetched here.
+    """
+    from services.extensions.service import extension_store
+
+    store = extension_store()
+    queued = []
+    for owner in store.known_owners():
+        if AUTO_CRAWLER.pending(owner) or not stale_sites(store, owner):
+            continue
+        AUTO_CRAWLER.submit(owner)
+        queued.append(owner)
+    return queued
 
 
 def request_update(owner: str) -> bool:

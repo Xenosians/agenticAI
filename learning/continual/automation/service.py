@@ -9,6 +9,7 @@ from pathlib import Path
 
 from config import Settings
 from agent.approval_reconcile import reconcile_executing
+from services.knowledge.auto_crawl import scheduled_pass as scheduled_crawl_pass
 from subagents.llm.runtime.stages import InferenceStage
 
 from learning.continual.checkpoints import (
@@ -108,6 +109,9 @@ MODEL_SYNC_SECONDS = 900.0
 # How often approvals left `executing` by an unconfirmed provider answer are settled from the
 # provider's read-back (agent/approval_reconcile.py); never by resending.
 RECONCILE_SECONDS = 900.0
+# How often an idle service queues the scheduled read of the owners' permitted sites (slice E); each
+# site is read at most once a day (services/knowledge/auto_crawl.py), within its robots.txt.
+CRAWL_SECONDS = 3600.0
 # One pass starts no new file after this long, so training and other idle work get their turn.
 MODEL_SYNC_BUDGET_SECONDS = 600.0
 
@@ -222,6 +226,7 @@ class ContinualAutomationService:
         self._latest_model_sync: dict | None = None
         self._next_model_sync = 0.0
         self._next_reconcile = 0.0
+        self._next_crawl = 0.0
 
     @property
     def enabled(
@@ -1012,6 +1017,24 @@ class ContinualAutomationService:
                   f"tool={item['tool']} status={item['status']} evidence={item['evidence']}")
         return settled
 
+    def _scheduled_crawl(
+        self,
+    ) -> list[str] | None:
+        """Queue the owners' stale permitted sites for reading, every CRAWL_SECONDS, only when idle.
+
+        The reader runs in its own background thread (one site at a time); this only queues it."""
+        now = time.monotonic()
+        if now < self._next_crawl or self.runtime.active_jobs:
+            return None
+        self._next_crawl = now + CRAWL_SECONDS
+        try:
+            queued = scheduled_crawl_pass()
+        except Exception as exc:
+            print(f"[CONTINUAL] scheduled crawl failed error={type(exc).__name__}: {str(exc)[:200]}")
+            return None
+        print(f"[CONTINUAL] scheduled crawl queued owners={len(queued)}")
+        return queued
+
     async def _sync_model_store(
         self,
     ) -> dict | None:
@@ -1125,6 +1148,7 @@ class ContinualAutomationService:
             return None
 
         await self._reconcile_approvals()
+        self._scheduled_crawl()
 
         if not self.settings.auto_train:
             # Collection-only mode: evidence remains pending and no cycle

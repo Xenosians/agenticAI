@@ -248,3 +248,46 @@ def test_crawled_pages_that_fail_admission_are_withheld(machine, site, store, cr
     dataset = next(row for row in store.list("alice") if row.get("kind") == "dataset")
     assert dataset["crawl"]["skipped"].get("sensitive") == 1
     assert [page["url"] for page in dataset["crawl"]["pages"]] == [site + "/"]
+
+
+# Slice E (owner plan, 1 Dec 2026): the permitted sites are also read on a schedule, not only after a
+# knowledge search misses. The same per-owner pass runs; only owners with stale permitted sites are queued.
+
+
+def test_a_scheduled_pass_reads_every_owners_stale_permitted_sites_without_a_question(machine, site, store, crawler):
+    machine(user_sites=True)
+    sites = CrawlSites(store)
+    sites.add("alice", site)
+    sites.add("bob", site)
+    assert sorted(store.crawl_site_owners()) == ["alice", "bob"]
+
+    assert sorted(auto_crawl.scheduled_pass()) == ["alice", "bob"]
+    assert crawler.wait(timeout=60)
+    for owner in ("alice", "bob"):
+        datasets = [row for row in store.list(owner) if row.get("kind") == "dataset"]
+        assert [row["crawl"]["automatic"] for row in datasets] == [True], owner
+
+    # Read within the last day: the next scheduled pass queues nobody and fetches nothing.
+    requests = len(Site.requested)
+    assert auto_crawl.scheduled_pass() == []
+    assert crawler.wait(timeout=60)
+    assert len(Site.requested) == requests
+
+
+def test_a_scheduled_pass_includes_owners_who_only_have_the_machines_sites(machine, site, store, crawler):
+    # The machine's declared sites are every owner's; an owner the store knows (any resource) is queued.
+    machine(site)
+    store.dataset("carol", name="notes", text="Change freeze starts Friday.", source="upload",
+                  license="Owner upload", purpose="rag", reviewed=True)
+    assert "carol" in auto_crawl.scheduled_pass()
+    assert crawler.wait(timeout=60)
+    assert any(row.get("crawl", {}).get("automatic") for row in store.list("carol") if row.get("kind") == "dataset")
+
+
+def test_a_scheduled_pass_without_permitted_sites_reads_nothing(machine, site, store, crawler):
+    machine()  # No declared sites, and users may not add any.
+    store.dataset("carol", name="notes", text="Change freeze starts Friday.", source="upload",
+                  license="Owner upload", purpose="rag", reviewed=True)
+    assert auto_crawl.scheduled_pass() == []
+    assert crawler.wait(timeout=60)
+    assert Site.requested == []
