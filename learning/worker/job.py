@@ -35,12 +35,18 @@ class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+COMMIT = re.compile(r"^[0-9a-f]{40}$")
+SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+
 class ModelRef(Strict):
     source: Literal["huggingface", "ollama", "local"]
     name: str | None = None
     revision: str | None = None
     path: str | None = None
     gguf_file: str | None = None
+    # A local arena contender is pinned by its weight files' SHA-256 (as a public one is by its commit).
+    sha256: dict[str, str] | None = None
 
     @field_validator("path")
     @classmethod
@@ -213,8 +219,11 @@ class TrainingJob(Strict):
     role: Literal["specialist", "hub"] = "specialist"
     model: ModelRef
     dataset: DatasetRef
-    stages: list[Literal["merge", "sft", "dpo", "ppo"]] = Field(min_length=1)
+    stages: list[Literal["merge", "sft", "dpo", "ppo"]] = Field(default_factory=list)
     evaluation: EvaluationSettings
+    # Owner answer 8 (2 Dec 2026), "comparison and scoring only (no copying)": open-weight contenders scored on
+    # the same held-out cases as the job's model. An arena job trains nothing; contenders are pinned.
+    arena: list[ModelRef] = Field(default_factory=list, max_length=4)
     baseline_adapter: str | None = None   # the adapter serving now; stages must beat base + this adapter
     device: Literal["auto", "cpu", "cuda"] = "auto"
     precision: Literal["auto", "fp32", "bf16"] = "auto"   # auto: bf16/fp16 on CUDA, fp32 on CPU
@@ -242,6 +251,17 @@ class TrainingJob(Strict):
 
     @model_validator(mode="after")
     def _stages(self):
+        if self.arena and self.stages:
+            raise ValueError("an arena job scores contenders and trains nothing: give stages or arena, not both")
+        if not self.arena and not self.stages:
+            raise ValueError("a job trains at least one stage (or scores an arena)")
+        for contender in self.arena:
+            pinned = (contender.source == "huggingface" and bool(COMMIT.match(contender.revision or ""))) or \
+                (contender.source == "local" and bool(contender.sha256)
+                 and all(SHA256.match(value or "") for value in contender.sha256.values()))
+            if not pinned:
+                raise ValueError("an arena contender must be pinned: a Hugging Face commit, or a local folder's "
+                                 "file SHA-256 digests")
         positions = [STAGE_ORDER.index(stage) for stage in self.stages]
         if positions != sorted(set(positions)):
             raise ValueError("stages run once each in the order " + " -> ".join(STAGE_ORDER))
@@ -257,6 +277,7 @@ class TrainingJob(Strict):
         if "merge" in self.stages:
             keys += [f"local:{item}" for item in self.merge.adapters] if self.merge.adapters else ["local:adapters"]
         keys.append(f"local:{self.evaluation.cases}")
+        keys += [contender.key() for contender in self.arena if contender.key() not in keys]
         return keys
 
     def resolve(self, root: Path, relative: str) -> Path:

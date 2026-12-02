@@ -28,7 +28,7 @@ from .data import (Collator, cases_digest, encode_answer, encode_pair_ids, heldo
                    split)
 from .guard import FitGuard, StageGate
 from .job import TrainingJob, load_job
-from .loading import (NotAdmitted, admitted_load, fetch_dataset, fetch_model, load_base, load_tokenizer,
+from .loading import (NotAdmitted, admitted_load, fetch_contender, fetch_dataset, fetch_model, load_base, load_tokenizer,
                       lora_targets, own_output, require_admissions)
 from .loss import answer_only_preference_trainer, answer_only_trainer
 from .prompts import encode_prompt, render_prompt, tokenizes_messages_itself
@@ -304,9 +304,9 @@ class Run:
             self.torch.cuda.empty_cache()
         release_freed_memory()
 
-    def base(self):
+    def base(self, *, artifact: str | None = None):
         return load_base(self.job, self.model_directory, self.gguf_file, device=self.device,
-                         dtype_name=self.dtype, quantize_4bit=self.quantize)
+                         dtype_name=self.dtype, quantize_4bit=self.quantize, artifact=artifact)
 
     def with_adapter(self, adapter: Path | None, *, trainable: bool, outside: bool = False):
         """The base model plus ``adapter`` (a stage output, or the admitted serving adapter)."""
@@ -725,6 +725,8 @@ class Run:
         del baseline_model
         self.collect()
         self.progress["baseline"] = baseline
+        if job.arena:
+            return {"outcome": "scored", "baseline": baseline, "stages": [], "arena": self.arena(baseline)}
         previous: dict | None = baseline if baseline["passed"] > 0 else None
         gate, stages = StageGate(), self.progress["stages"]
         for name in job.stages:
@@ -773,6 +775,46 @@ class Run:
             result |= {"final_adapter": "final", "final_adapter_sha256": fingerprint_directory(final),
                        "final_stage": next(item["stage"] for item in reversed(stages) if item.get("kept"))}
         return result
+
+    def arena(self, janus: dict) -> dict:
+        """Owner answer 8 (2 Dec 2026), "comparison and scoring only (no copying)": each pinned contender
+        answers the same held-out prompts and is scored the same way. Only scores leave the worker: no
+        contender answer is written as training data, and no adapter is made."""
+        entries = [{"label": "janus", **{key: janus[key] for key in ("passed", "total", "precision", "recall", "f1",
+                                                                      "refusal_recall")}}]
+        per_case = {case.get("name"): {"name": case.get("name")} for case in self.cases}
+        janus_report = json.loads((self.output / "evaluations" / "baseline.json").read_text(encoding="utf-8"))
+        for item in janus_report["cases"]:
+            per_case[item["name"]]["janus"] = bool(item["passed"])
+        own = (self.model_directory, self.gguf_file, self.tokenizer)
+        try:
+            for index, contender in enumerate(self.job.arena, start=1):
+                label = f"contender-{index}"
+                self.check_stop()
+                self.model_directory, self.gguf_file = fetch_contender(self.job, contender, self.root, self.cache)
+                self.tokenizer = load_tokenizer(self.job, self.model_directory, self.gguf_file,
+                                                artifact=contender.key())
+                model = self.base(artifact=contender.key())
+                scored = self.evaluate(model, label)
+                del model
+                self.collect()
+                report = json.loads((self.output / "evaluations" / f"{label}.json").read_text(encoding="utf-8"))
+                for item in report["cases"]:
+                    per_case[item["name"]][label] = bool(item["passed"])
+                # Scores only: the contender's answers are dropped from its report.
+                for item in report["cases"]:
+                    item.pop("raw", None)
+                (self.output / "evaluations" / f"{label}.json").write_text(json.dumps(report, indent=2),
+                                                                           encoding="utf-8")
+                entries.append({"label": label, "model": contender.key(),
+                                **{key: scored[key] for key in ("passed", "total", "precision", "recall", "f1",
+                                                                "refusal_recall")}})
+        finally:
+            self.model_directory, self.gguf_file, self.tokenizer = own
+        return {"entries": entries, "per_case": list(per_case.values()),
+                "janus_behind": sorted(name for name, row in per_case.items()
+                                       if not row.get("janus") and any(value for key, value in row.items()
+                                                                       if key.startswith("contender-")))}
 
     def describe(self) -> dict:
         import importlib.metadata as metadata
@@ -865,7 +907,7 @@ def main(argv: list[str] | None = None) -> int:
     result = run(Path(arguments.job), Path(arguments.output),
                  stop_file=Path(arguments.stop_file) if arguments.stop_file else None)
     print(json.dumps({key: result.get(key) for key in ("job_id", "outcome", "final_stage", "error")}))
-    return 0 if result["outcome"] in {"trained", "no_improvement"} else 1
+    return 0 if result["outcome"] in {"trained", "no_improvement", "scored"} else 1
 
 
 if __name__ == "__main__":

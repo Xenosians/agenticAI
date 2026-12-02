@@ -391,6 +391,32 @@ def test_dpo_pairs_a_refusal_the_model_did_not_give_with_the_call_it_made(tmp_pa
     assert all(pair["chosen"] != pair["rejected"] for pair in pairs)
 
 
+def test_an_arena_run_scores_each_contender_on_the_same_cases_and_writes_no_adapter(tmp_path, tiny_base):
+    """Owner answer 8: comparison and scoring only. The job's own model is scored first, then each contender,
+    with the same prompts and cases; the result ranks them per case so the next run knows the weak skills.
+    No contender output is ever written as training data, and no adapter is produced. (A local contender is
+    pinned by the SHA-256 of its weights, as a public one is by its commit.)"""
+    from learning.worker_jobs import _file_sha256
+
+    job = make_job(tmp_path, tiny_base, stages=["sft"], admit=False)
+    payload = json.loads(job.read_text())
+    weights = sorted((job.parent / "base").glob("*.safetensors"))
+    payload |= {"stages": [], "arena": [{"source": "local", "path": "base",
+                                         "sha256": {path.name: _file_sha256(path) for path in weights}}]}
+    parsed = TrainingJob.model_validate(payload)
+    payload["admissions"] = [{"artifact": key, "receipt_sha256": "0" * 64} for key in parsed.input_artifacts()]
+    job.write_text(json.dumps(payload))
+    result = run(job, tmp_path / "out")
+    assert result["outcome"] == "scored", result.get("error")
+    arena = result["arena"]
+    assert [entry["label"] for entry in arena["entries"]] == ["janus", "contender-1"]
+    assert all({"passed", "total", "f1", "precision", "recall"} <= set(entry) for entry in arena["entries"])
+    assert set(arena["per_case"][0]) >= {"name", "janus", "contender-1"}
+    assert arena["entries"][0]["passed"] == arena["entries"][1]["passed"]      # the same model scores the same
+    assert not (tmp_path / "out" / "final").exists()
+    assert not list((tmp_path / "out").rglob("*.jsonl"))
+
+
 def test_the_weight_space_merge_combines_adapters_of_the_same_base(tmp_path, tiny_base):
     from peft import LoraConfig, get_peft_model
     from transformers import AutoModelForCausalLM

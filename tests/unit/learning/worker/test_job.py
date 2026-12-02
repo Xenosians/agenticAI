@@ -78,3 +78,34 @@ def test_load_job_reads_the_job_file_and_resolves_paths_inside_its_directory(tmp
     assert parsed.resolve(root, parsed.model.path) == (tmp_path / "base").resolve()
     with pytest.raises(ValueError, match="inside the job"):
         parsed.resolve(root, "../outside")
+
+
+
+def test_an_arena_job_scores_pinned_contenders_and_trains_nothing():
+    """Owner answer 8 (2 Dec 2026): "Comparison and scoring only (no copying)". An arena job names open-weight
+    contenders pinned by commit; the worker scores each on the same held-out cases and trains no stage."""
+    commit = "7ae557604adf67be50417f59c2c2f167def9a775"
+    parsed = TrainingJob.model_validate(job(stages=[], arena=[
+        {"source": "huggingface", "name": "Qwen/Qwen2.5-0.5B-Instruct", "revision": commit}]))
+    assert parsed.stages == [] and parsed.arena[0].revision == commit
+    assert f"huggingface:Qwen/Qwen2.5-0.5B-Instruct@{commit}" in parsed.input_artifacts()
+
+
+@pytest.mark.parametrize("contender", [
+    {"source": "huggingface", "name": "Qwen/Qwen2.5-0.5B-Instruct", "revision": "main"},   # moving branch
+    {"source": "huggingface", "name": "Qwen/Qwen2.5-0.5B-Instruct"},                       # no pin at all
+    {"source": "ollama", "name": "qwen2.5:0.5b"},                                           # tag, not a commit
+    {"source": "local", "path": "contender"},                                               # no file digests
+])
+def test_an_arena_contender_must_be_pinned_by_commit(contender):
+    with pytest.raises(ValidationError, match="pinned"):
+        TrainingJob.model_validate(job(stages=[], arena=[contender]))
+
+
+def test_an_arena_job_never_trains_and_a_training_job_needs_stages():
+    commit = "7ae557604adf67be50417f59c2c2f167def9a775"
+    contender = {"source": "huggingface", "name": "Qwen/Qwen2.5-0.5B-Instruct", "revision": commit}
+    with pytest.raises(ValidationError, match="arena"):
+        TrainingJob.model_validate(job(stages=["sft"], arena=[contender]))
+    with pytest.raises(ValidationError):
+        TrainingJob.model_validate(job(stages=[]))

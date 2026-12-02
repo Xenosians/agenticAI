@@ -55,9 +55,9 @@ def _huggingface_token() -> str | None:
     return os.environ.get("HF_TOKEN") or None
 
 
-def fetch_model(job: TrainingJob, root: Path, cache: Path) -> tuple[Path, str | None]:
+def fetch_model(job: TrainingJob, root: Path, cache: Path, reference=None) -> tuple[Path, str | None]:
     """The directory holding the base weights, and the GGUF file name when the weights are GGUF."""
-    reference = job.model
+    reference = reference if reference is not None else job.model
     if reference.source == "local":
         directory = job.resolve(root, str(reference.path))
         if not directory.is_dir():
@@ -134,13 +134,32 @@ def fetch_dataset(job: TrainingJob, root: Path, cache: Path) -> Path:
                                   cache_dir=str(cache / "huggingface"), token=_huggingface_token()))
 
 
-def load_tokenizer(job: TrainingJob, directory: Path, gguf_file: str | None):
+def fetch_contender(job: TrainingJob, contender, root: Path, cache: Path) -> tuple[Path, str | None]:
+    """An arena contender's weights, admitted and pinned: a Hugging Face commit, or a local folder whose
+    weight files match their recorded SHA-256 (owner answer 8: scoring only)."""
+    admitted_load(job, contender.key(), lambda: None)
+    directory, gguf_file = fetch_model(job, root, cache, reference=contender)
+    if contender.source == "local":
+        weights = sorted(path.name for path in Path(directory).glob("*.safetensors"))
+        if not weights or sorted(contender.sha256 or {}) != weights:
+            raise NotAdmitted("the local arena contender's weight files differ from its pinned list")
+        for name in weights:
+            digest = hashlib.sha256()
+            with (Path(directory) / name).open("rb") as handle:
+                while chunk := handle.read(1 << 20):
+                    digest.update(chunk)
+            if digest.hexdigest() != contender.sha256[name]:
+                raise NotAdmitted(f"the local arena contender's {name} does not match its pinned SHA-256")
+    return directory, gguf_file
+
+
+def load_tokenizer(job: TrainingJob, directory: Path, gguf_file: str | None, *, artifact: str | None = None):
     from transformers import AutoTokenizer
 
     options: dict = {"trust_remote_code": False}
     if gguf_file:
         options["gguf_file"] = gguf_file
-    tokenizer = admitted_load(job, job.model.key(),
+    tokenizer = admitted_load(job, artifact or job.model.key(),
                               lambda: AutoTokenizer.from_pretrained(str(directory), **options))
     if tokenizer.pad_token_id is None:
         if tokenizer.eos_token_id is None:
@@ -173,7 +192,7 @@ def lora_targets(directory: Path) -> str:
 
 
 def load_base(job: TrainingJob, directory: Path, gguf_file: str | None, *, device: str, dtype_name: str,
-              quantize_4bit: bool):
+              quantize_4bit: bool, artifact: str | None = None):
     import torch
     from transformers import AutoModelForCausalLM
 
@@ -199,7 +218,7 @@ def load_base(job: TrainingJob, directory: Path, gguf_file: str | None, *, devic
             load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
             bnb_4bit_compute_dtype=dtype)
         options["device_map"] = {"": 0}
-    model = admitted_load(job, job.model.key(),
+    model = admitted_load(job, artifact or job.model.key(),
                           lambda: AutoModelForCausalLM.from_pretrained(str(directory), **options))
     if not quantize_4bit:
         model.to(device)
