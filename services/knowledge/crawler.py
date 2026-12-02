@@ -33,6 +33,7 @@ import httpx
 
 from services.knowledge.address_policy import CheckedAddressTransport, refused_address
 from services.knowledge.errors import CrawlError
+from services.knowledge.licences import page_licence
 from services.knowledge.sites import CrawlAccess, origin_of
 from services.lua_adapters.http_clients import async_client
 
@@ -70,6 +71,8 @@ class CrawledPage:
     url: str
     title: str
     text: str
+    # The page's own allow-listed licence (services/knowledge/licences.py), or None: RAG-only.
+    licence: str | None = None
 
     @property
     def sha256(self) -> str:
@@ -106,7 +109,8 @@ class CrawlResult:
 
     def provenance(self) -> dict:
         return {"schema": "knowledge-crawl.v1", "start_url": self.start_url,
-                "pages": [{"url": page.url, "title": page.title, "sha256": page.sha256} for page in self.pages],
+                "pages": [{"url": page.url, "title": page.title, "sha256": page.sha256, "licence": page.licence}
+                          for page in self.pages],
                 "skipped": dict(sorted(self.skipped.items())), "truncated": self.truncated}
 
 
@@ -120,6 +124,8 @@ class _Readable(HTMLParser):
         self.other_language = 0  # Links the page marks as another language (hreflang).
         # Addresses the page declares as its translations (<link rel=alternate hreflang>).
         self.translations: list[str] = []
+        # The licences the page declares in markup (rel="license", <meta name="license">).
+        self.licences: list[str] = []
 
     def handle_starttag(self, tag, attrs):
         values = dict(attrs)
@@ -132,6 +138,11 @@ class _Readable(HTMLParser):
         if tag == "meta":
             if (values.get("name") or "").lower() in {"robots", "januscrawler"} and values.get("content"):
                 self.robots.append(values["content"])
+            if (values.get("name") or "").lower() in {"license", "dcterms.license", "dc.rights.license"} \
+                    and values.get("content"):
+                self.licences.append(values["content"])
+        if tag in {"link", "a"} and "license" in (values.get("rel") or "").lower().split() and values.get("href"):
+            self.licences.append(values["href"])
         if tag in SKIPPED_ELEMENTS:
             self._skipping += 1
         elif tag == "title":
@@ -360,11 +371,13 @@ async def _crawl(result: CrawlResult, origin: str, prefix: str, limits: CrawlLim
             if page.kind in PLAIN_TYPES:
                 title = posixpath.basename(urlsplit(page.address).path) or page.address
                 text, links = page.document.strip(), []
+                licence = page_licence([], text=text)
             else:
                 parser = _Readable()
                 parser.feed(page.document)
                 parser.close()
                 title, text, links = parser.title.strip() or page.address, parser.text(), parser.links
+                licence = page_licence(parser.licences)
                 translations = {_normalized(page.address, href, origin, "/") for href in parser.translations}
                 kept = [href for href in links if _normalized(page.address, href, origin, "/") not in translations]
                 for _link in range(parser.other_language + len(links) - len(kept)):
@@ -383,7 +396,7 @@ async def _crawl(result: CrawlResult, origin: str, prefix: str, limits: CrawlLim
                 if total + size > limits.max_total_bytes:
                     result.truncated = True
                     return
-                result.pages.append(CrawledPage(page.address, re.sub(r"\s+", " ", title)[:200], text))
+                result.pages.append(CrawledPage(page.address, re.sub(r"\s+", " ", title)[:200], text, licence))
                 digests.add(digest)
                 total += size
             if follow and depth < limits.max_depth:

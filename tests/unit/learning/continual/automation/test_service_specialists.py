@@ -414,3 +414,25 @@ def test_after_training_every_model_that_was_resident_is_warmed_again_not_only_t
                                             list_loaded_models=lambda: ["hub-main", "networking-func-trained"])
     asyncio.run(service.run_cycle())
     assert warmed == ["hub-main", "networking-func-trained"]
+
+
+def test_the_controller_settles_unknown_approval_outcomes_from_read_back_every_quarter_hour(tmp_path, monkeypatch):
+    """Answer 9-era gap (live 63375cf6): an approval left `executing` after an unconfirmed provider answer is
+    settled by agent/approval_reconcile.py from the provider's own read, never by resending; the controller
+    looks every RECONCILE_SECONDS, idle or not."""
+    from learning.continual.automation import service as service_module
+
+    service, runtime, specialists = build(tmp_path, monkeypatch, results=[None, None])
+    looks = []
+    monkeypatch.setattr(service_module, "reconcile_executing",
+                        lambda store, providers: looks.append((store, sorted(providers))) or
+                        [providers["tailnet"] is service_module.owner_tailnet] and [])
+    runtime.approvals = SimpleNamespace(store="approval-store")
+    clock = [1000.0]
+    monkeypatch.setattr(service_module.time, "monotonic", lambda: clock[0])
+    asyncio.run(service.run_cycle())
+    asyncio.run(service.run_cycle())
+    assert looks == [("approval-store", ["tailnet"])]          # once per RECONCILE_SECONDS
+    clock[0] += service_module.RECONCILE_SECONDS + 1
+    asyncio.run(service.run_cycle())
+    assert len(looks) == 2

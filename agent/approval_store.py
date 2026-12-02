@@ -281,6 +281,36 @@ class ApprovalStore:
             for row in rows
         ]
 
+    def list_executing(
+        self,
+    ) -> list[ApprovalEntry]:
+        """Approvals claimed for execution whose outcome was never
+        finished (agent/approval_reconcile.py settles them from the
+        provider's read-back)."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT
+                    approval_id,
+                    tool,
+                    arguments,
+                    risk,
+                    status,
+                    result,
+                    created_at,
+                    updated_at,
+                    owner
+                FROM approvals
+                WHERE status = 'executing'
+                ORDER BY created_at ASC
+                """
+            ).fetchall()
+
+        return [
+            self._row_to_entry(row)
+            for row in rows
+        ]
+
     # ============================================================
     # Execution claim
     # ============================================================

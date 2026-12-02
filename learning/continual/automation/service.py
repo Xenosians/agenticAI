@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from config import Settings
+from agent.approval_reconcile import reconcile_executing
 from subagents.llm.runtime.stages import InferenceStage
 
 from learning.continual.checkpoints import (
@@ -104,6 +105,9 @@ def activate_promotion(runtime, promotions, agent: str, model_key: str) -> None:
 
 # How often an idle service compares the local model folders with the store on Proxmox.
 MODEL_SYNC_SECONDS = 900.0
+# How often approvals left `executing` by an unconfirmed provider answer are settled from the
+# provider's read-back (agent/approval_reconcile.py); never by resending.
+RECONCILE_SECONDS = 900.0
 # One pass starts no new file after this long, so training and other idle work get their turn.
 MODEL_SYNC_BUDGET_SECONDS = 600.0
 
@@ -113,6 +117,18 @@ def _utc_now() -> str:
         timezone.utc
     ).isoformat()
 
+
+def owner_tailnet(owner: str | None):
+    """The Tailscale service of the account an approval ran for (its own link, else this machine's default),
+    resolved exactly as the tool resolved it (services/provider_links.py)."""
+    from services.extensions.context import request_owner
+    from services.provider_links import owner_tailnet_service
+
+    token = request_owner.set(owner)
+    try:
+        return owner_tailnet_service(Settings())
+    finally:
+        request_owner.reset(token)
 
 class ContinualAutomationService:
     """
@@ -205,6 +221,7 @@ class ContinualAutomationService:
         # Every local model kept on Proxmox (owner, 2 Dec 2026): the last sync and when to look again.
         self._latest_model_sync: dict | None = None
         self._next_model_sync = 0.0
+        self._next_reconcile = 0.0
 
     @property
     def enabled(
@@ -970,6 +987,31 @@ class ContinualAutomationService:
             candidate_roots=[RUNTIME_LEARNING_ROOT / "runs"],
         )
 
+    async def _reconcile_approvals(
+        self,
+    ) -> list[dict] | None:
+        """Settle approvals whose provider outcome was unknown, from one read per approval; never resend.
+
+        Runs every RECONCILE_SECONDS whether or not the machine is idle (a read, no training)."""
+        now = time.monotonic()
+        if now < self._next_reconcile:
+            return None
+        self._next_reconcile = now + RECONCILE_SECONDS
+        approvals = getattr(self.runtime, "approvals", None)
+        store = getattr(approvals, "store", None)
+        if store is None:
+            return None
+        try:
+            providers = {"tailnet": owner_tailnet}
+            settled = await asyncio.to_thread(reconcile_executing, store, providers=providers)
+        except Exception as exc:
+            print(f"[CONTINUAL] approval reconcile failed error={type(exc).__name__}: {str(exc)[:200]}")
+            return None
+        for item in settled:
+            print(f"[CONTINUAL] approval settled from read-back approval={item['approval_id']} "
+                  f"tool={item['tool']} status={item['status']} evidence={item['evidence']}")
+        return settled
+
     async def _sync_model_store(
         self,
     ) -> dict | None:
@@ -1081,6 +1123,8 @@ class ContinualAutomationService:
     ) -> ContinualAutomationCycleResult | SpecialistCycleResult | None:
         if not self.enabled:
             return None
+
+        await self._reconcile_approvals()
 
         if not self.settings.auto_train:
             # Collection-only mode: evidence remains pending and no cycle

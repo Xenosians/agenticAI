@@ -10,8 +10,10 @@ the question; no address ever comes from a model or a request.
 
 Each site is kept as one reference dataset, replaced in place when its text
 changes and left alone when it does not. Crawled text passes the same
-admission as an upload, and it is reference knowledge only, never training
-data. One site is read at a time per process, and each owner is queued at
+admission as an upload. A page becomes training text too only when it declares
+an allow-listed licence itself (owner, 2 Dec 2026: "Training data too, where the
+licence allows it"; services/knowledge/licences.py); every other page stays
+reference knowledge only. One site is read at a time per process, and each owner is queued at
 most once. Every request crosses the Lua connection boundary like a manual
 crawl. An owner stops a site being read by removing it from their crawl sites.
 """
@@ -24,6 +26,7 @@ import threading
 import time
 
 from services.knowledge.crawler import CrawlError, crawl
+from services.knowledge.licences import TRAINING_TEXT, append_trainable
 from services.knowledge.sites import CrawlAccess, CrawlSites
 
 REFRESH_SECONDS = 24 * 3600
@@ -64,6 +67,9 @@ async def _read_site(store, owner: str, origin: str, access: CrawlAccess) -> str
         raise CrawlError("crawl_all_pages_withheld", "Every page read contained possible credentials or "
                          "personal identifiers, so nothing was saved.")
     text = crawled.corpus()
+    added = append_trainable(TRAINING_TEXT, crawled.pages)
+    if added:
+        print(f"[KNOWLEDGE] Licensed pages kept for training added={added}")
     previous = store.auto_crawl_dataset(owner, origin)
     if previous is not None and previous["sha256"] == hashlib.sha256(text.encode()).hexdigest():
         return "unchanged"

@@ -465,6 +465,54 @@
         "raw_user_messages_are_training_eligible": false,
         "requires_outcome_or_feedback_signal": true
       }
+    },
+    {
+      "source_id": "crawl-licensed-pages",
+      "provider": "local",
+      "dataset_id": null,
+      "subset": null,
+      "revision": null,
+      "local_path": ".runtime/learning/continuous/crawl-licensed.txt",
+      "license": "per-page (CC-BY/CC-BY-SA/CC0/MIT/Apache-2.0/BSD; each page's header names its own)",
+      "upstream_url": null,
+      "target_component": "hub",
+      "audience": [
+        "hub"
+      ],
+      "objectives": [
+        "sft"
+      ],
+      "trust": "curated",
+      "enabled": true,
+      "training_eligible": true,
+      "evaluation_only": false,
+      "verified_reward": false,
+      "materialization_mode": "manual",
+      "contamination_group": "crawl-licensed",
+      "sampling": {
+        "priority": 20,
+        "max_records_per_cycle": 16,
+        "max_records_per_snapshot": 10000,
+        "replay_weight": 0.1,
+        "max_cycle_fraction": 0.2
+      },
+      "filters": {
+        "languages": [],
+        "include_tasks": [],
+        "exclude_tasks": [],
+        "include_paths": [],
+        "exclude_paths": [],
+        "require_verified_outcome": false,
+        "require_permissive_source_license": true,
+        "deduplicate": true,
+        "secret_scan": true,
+        "benchmark_decontamination": true
+      },
+      "metadata": {
+        "automation_kind": "text",
+        "owner_decision": "2 Dec 2026, answer 7: training data too, where the licence allows it",
+        "writer": "services/knowledge/licences.py append_trainable (automatic crawl)"
+      }
     }
   ]
 }
