@@ -303,15 +303,12 @@ def test_each_specialists_own_steps_feed_its_canary_and_a_rollback_serves_the_ol
                        adapter=str(tmp_path), evidence="/e", base_key="hub-main")
     service.promotions = promotions
 
-    def trajectory(number, *, agent, code):
-        return {"trajectory_id": f"t{number}", "model_key": "hub-main", "created_at": "2026-12-01T00:00:00Z",
-                "steps": [{"agent": agent, "outcome_code": code}]}
-
+    # Fed from finished jobs since 3 Dec 2026 (capture is off live); see observe_job_outcome below.
     # Another specialist's failure is not this canary's business.
-    service.enqueue_trajectory(trajectory(1, agent="networking-specialist", code="semantic_tool_not_allowed"))
+    service.observe_job_outcome(finished_job(outcome("networking-specialist", "semantic_tool_not_allowed")))
     assert promotions.serving_key("proxmox-specialist", default="x") == "proxmox-auto-1"
-    service.enqueue_trajectory(trajectory(2, agent="proxmox-specialist", code="semantic_tool_not_allowed"))
-    service.enqueue_trajectory(trajectory(3, agent="proxmox-specialist", code="semantic_tool_not_allowed"))
+    service.observe_job_outcome(finished_job(outcome("proxmox-specialist", "semantic_tool_not_allowed")))
+    service.observe_job_outcome(finished_job(outcome("proxmox-specialist", "semantic_tool_not_allowed")))
     assert promotions.serving_key("proxmox-specialist", default="x") == "hub-main"
     assert registry.get("proxmox-specialist").model == "hub-main"
 
@@ -456,3 +453,78 @@ def test_the_controller_reads_permitted_sites_on_a_schedule_only_when_idle(tmp_p
     clock[0] += service_module.CRAWL_SECONDS + 1
     asyncio.run(service.run_cycle())
     assert passes == [1, 1]
+
+
+# ---- the canary counts every finished job (owner, 3 Dec 2026: "Capture outcomes only (agent and result
+# code), no chat text") -------------------------------------------------------------------------------------
+
+def outcome(agent, code=None, model_key="proxmox-auto-1"):
+    from subagents.core.definitions.types import AgentResult
+
+    return AgentResult(task_id="t", agent_name=agent, status="error" if code else "success", outcome_code=code,
+                       execution_provenance=None if model_key is None else {"model_key": model_key})
+
+
+def finished_job(*steps):
+    from subagents.core.definitions.types import HubResult
+
+    return HubResult(status="success", user_request="not kept", results=list(steps))
+
+
+def serving_hub(runtime):
+    served = []
+    runtime.hub = SimpleNamespace(runtime=SimpleNamespace(agent_registry=SimpleNamespace(
+        serve_with=lambda agent, key: served.append((agent, key)))))
+    return served
+
+
+def test_a_promoted_specialists_canary_counts_finished_jobs_without_any_capture(tmp_path, monkeypatch):
+    """Live gap (3 Dec 2026): the canary was fed only by captured trajectories, and capture is off, so no
+    promoted specialist was ever watched (observed=0) or rolled back. Each finished job's outcome codes now
+    feed it directly; nothing of the request is stored."""
+    service, runtime, _specialists = build(tmp_path, monkeypatch)
+    served = serving_hub(runtime)
+    service.promotions.promote(agent="proxmox-specialist", model_key="proxmox-auto-1", previous_key="hub-main",
+                               adapter="/a", evidence="/e", base_key="hub-main")
+    for _ in range(service_module.CANARY_MIN_EVENTS if hasattr(service_module, "CANARY_MIN_EVENTS") else 5):
+        service.observe_job_outcome(finished_job(outcome("proxmox-specialist", "tool_parse_error")))
+    record = service.promotions.records()["proxmox-specialist"]
+    assert record["canary"]["state"] == "rolled_back"
+    assert record["model_key"] == "hub-main"
+    assert served == [("proxmox-specialist", "hub-main")]       # the running hub serves the old model at once
+    assert service.store.pending_event_counts()["total"] == 0  # no trajectory, no learning event
+
+
+def test_only_steps_the_promoted_model_produced_count(tmp_path, monkeypatch):
+    service, runtime, _specialists = build(tmp_path, monkeypatch)
+    serving_hub(runtime)
+    service.promotions.promote(agent="proxmox-specialist", model_key="proxmox-auto-1", previous_key="hub-main",
+                               adapter="/a", evidence="/e", base_key="hub-main")
+    service.observe_job_outcome(finished_job(
+        outcome("proxmox-specialist", "tool_parse_error", model_key="hub-main"),   # before the swap
+        outcome("proxmox-specialist", "tool_parse_error", model_key=None),         # determined read or own model
+        outcome("networking-specialist", "tool_parse_error"),                      # no promotion to watch
+    ))
+    assert service.promotions.records()["proxmox-specialist"]["canary"]["observed"] == 0
+    # One job is one observation for each watched agent, a failure when any of its steps failed.
+    service.observe_job_outcome(finished_job(outcome("proxmox-specialist"),
+                                             outcome("proxmox-specialist", "grounding_failed")))
+    canary = service.promotions.records()["proxmox-specialist"]["canary"]
+    assert (canary["observed"], canary["failed"]) == (1, 1)
+    # A refusal is the ethics rule working, not a failure; an infrastructure error is not the model's.
+    service.observe_job_outcome(finished_job(outcome("proxmox-specialist", "worker_refused")))
+    service.observe_job_outcome(finished_job(outcome("proxmox-specialist", "tool_gateway_exception")))
+    canary = service.promotions.records()["proxmox-specialist"]["canary"]
+    assert (canary["observed"], canary["failed"]) == (3, 1)
+
+
+def test_a_captured_trajectory_is_not_counted_a_second_time(tmp_path, monkeypatch):
+    service, runtime, _specialists = build(tmp_path, monkeypatch)
+    serving_hub(runtime)
+    service.promotions.promote(agent="proxmox-specialist", model_key="proxmox-auto-1", previous_key="hub-main",
+                               adapter="/a", evidence="/e", base_key="hub-main")
+    service.enqueue_trajectory({
+        "trajectory_id": "t", "job_id": "j", "attempt": 1, "hub_model": "hub-main",
+        "signals": {"overall_success": False, "had_error": True, "waiting_approval": False},
+        "steps": [{"agent": "proxmox-specialist", "outcome_code": "tool_parse_error"}]})
+    assert service.promotions.records()["proxmox-specialist"]["canary"]["observed"] == 0

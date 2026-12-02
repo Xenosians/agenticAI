@@ -268,7 +268,6 @@ class ContinualAutomationService:
                 f"error={event.had_error}"
             )
 
-            self._observe_specialist_canaries(trajectory)
 
             raw_canary = (
                 self.store
@@ -854,19 +853,36 @@ class ContinualAutomationService:
         self._last_room_reason = None
         return True
 
-    def _observe_specialist_canaries(
+    def observe_job_outcome(
         self,
-        trajectory: dict,
-    ) -> None:
-        """Each promoted specialist's own steps feed its canary; a rollback serves its old model at once."""
-        steps = trajectory.get("steps")
-        if not isinstance(steps, list):
-            return
+        result,
+    ) -> list[str]:
+        """Feed each promoted specialist's canary from one finished job; returns the agents rolled back.
+
+        Called for every finished job, captured or not (owner, 3 Dec 2026: "Capture outcomes only (agent and
+        result code), no chat text"): only each step's agent, outcome code and the model key that produced it
+        are read; nothing of the request is kept. A step counts only when the promoted model produced it (its
+        execution provenance names the watched key): a determined read or the owner's own model connection
+        has no model step, and a step that ran before the swap belongs to the old model. One job is one
+        observation per watched agent, a failure when any of its counted steps failed for a model reason
+        (canary.py); a refusal (``worker_refused``) is the boundary rule working, not a failure. A rollback
+        serves the previous model at once.
+        """
+        records = self.promotions.records()
+        watched = {agent: record.get("model_key") for agent, record in records.items()
+                   if (record.get("canary") or {}).get("state") == "watching"}
+        if not watched:
+            return []
         codes: dict[str, list[str]] = {}
-        for step in steps:
-            if isinstance(step, dict) and isinstance(step.get("agent"), str):
-                code = step.get("outcome_code")
-                codes.setdefault(step["agent"], []).append(code.strip() if isinstance(code, str) else "")
+        for step in getattr(result, "results", None) or []:
+            agent = getattr(step, "agent_name", None)
+            provenance = getattr(step, "execution_provenance", None)
+            key = provenance.get("model_key") if isinstance(provenance, dict) else None
+            if agent not in watched or not key or key != watched[agent]:
+                continue
+            code = getattr(step, "outcome_code", None)
+            codes.setdefault(agent, []).append(code.strip() if isinstance(code, str) else "")
+        rolled_back = []
         for agent, outcome_codes in codes.items():
             verdict = self.promotions.observe(
                 agent,
@@ -874,6 +890,7 @@ class ContinualAutomationService:
             )
             if verdict != "rolled_back":
                 continue
+            rolled_back.append(agent)
             previous = self.promotions.serving_key(agent, default="")
             print(f"[CONTINUAL] specialist canary rolled back agent={agent} serving={previous}")
             hub = getattr(self.runtime, "hub", None)
@@ -882,6 +899,7 @@ class ContinualAutomationService:
                     hub.runtime.agent_registry.serve_with(agent, previous)
                 except KeyError:
                     pass
+        return rolled_back
 
     def _specialists(
         self,

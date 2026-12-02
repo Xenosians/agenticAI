@@ -119,11 +119,23 @@ class SpecialistPromotions:
 
         Each record keeps the profile of every key it may serve (``profiles``): the new key and, when the
         previous key was itself a promotion, that one too, so a rollback still has its profile after a restart.
+
+        A rollback must restore a model that served without failing. When the promotion being replaced is still
+        under its canary (never verified live), the new one's rollback target is the model that one would have
+        restored, and the unverified promotion is kept as ``superseded`` for the record (live, 2 Dec 2026:
+        proxmox was promoted over a canary that had observed nothing).
         """
         with self._lock:
             data = self._load()
             found = data.get(agent)
             earlier: dict[str, Any] = found if isinstance(found, dict) else {}
+            superseded = None
+            if (earlier.get("model_key") == previous_key
+                    and (earlier.get("canary") or {}).get("state") == "watching"
+                    and isinstance(earlier.get("previous_key"), str) and earlier.get("previous_key")):
+                superseded = {"model_key": previous_key, "evidence": earlier.get("evidence"),
+                              "promoted_at": earlier.get("promoted_at"), "canary": dict(earlier.get("canary") or {})}
+                previous_key = earlier["previous_key"]
             kept = {key: spec for key, spec in (earlier.get("profiles") or {}).items()
                     if key == previous_key and isinstance(spec, dict)}
             if not kept and earlier.get("model_key") == previous_key and earlier.get("adapter"):
@@ -133,6 +145,8 @@ class SpecialistPromotions:
             record = {"model_key": model_key, "previous_key": previous_key, "evidence": evidence,
                       "promoted_at": _now(), **spec, "profiles": {**kept, model_key: spec},
                       "canary": {"observed": 0, "failed": 0, "state": "watching"}}
+            if superseded is not None:
+                record["superseded"] = superseded
             data[agent] = record
             self._save(data)
             return record

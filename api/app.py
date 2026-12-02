@@ -1247,6 +1247,27 @@ async def execute_job(
         )
 
         # ========================================================
+        # SPECIALIST CANARIES
+        #
+        # Every finished job, captured or not, reports its steps'
+        # agents and outcome codes to the canaries of specialists
+        # Janus promoted itself (no request text is kept). A failure
+        # here never changes the job's outcome.
+        # ========================================================
+
+        try:
+            continual = runtime.continual_automation_service
+            observe = getattr(continual, "observe_job_outcome", None)
+            if callable(observe):
+                observe(result)
+        except Exception as canary_exc:
+            print(
+                "[CONTINUAL] canary observation failed "
+                f"job_id={job_id} "
+                f"error={type(canary_exc).__name__}"
+            )
+
+        # ========================================================
         # LEARNING TRAJECTORY
         #
         # Learning capture is best-effort observability.

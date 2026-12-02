@@ -168,3 +168,32 @@ def test_the_hub_serves_a_promoted_specialist_with_its_promoted_model(tmp_path, 
     assert [item.model for item in served] == ["proxmox-cand-1", "hub-main"]
     # The definitions themselves are not modified.
     assert agent.model == "hub-main"
+
+
+def test_a_promotion_over_a_watching_canary_rolls_back_to_the_last_verified_model(tmp_path):
+    """Live, 2 Dec 2026: proxmox was promoted twice; the second promotion named the first (never observed
+    live) as its rollback target. A rollback must restore a model that served without failing: the one the
+    watched promotion would itself have restored. A kept canary is verified, so it may be the target."""
+    first, second = tmp_path / "r1" / "final", tmp_path / "r2" / "final"
+    first.mkdir(parents=True)
+    second.mkdir(parents=True)
+    promotions = SpecialistPromotions(tmp_path / "serving-overrides.json", min_events=1, canary_events=2)
+    promotions.promote(agent="proxmox-specialist", model_key="proxmox-auto-1", previous_key="hub-main",
+                       adapter=str(first), evidence="/e1", base_key="hub-main")
+    record = promotions.promote(agent="proxmox-specialist", model_key="proxmox-auto-2",
+                                previous_key="proxmox-auto-1", adapter=str(second), evidence="/e2",
+                                base_key="hub-main")
+    assert record["previous_key"] == "hub-main"
+    assert record["superseded"]["model_key"] == "proxmox-auto-1"
+    assert record["superseded"]["canary"]["state"] == "watching"
+    assert promotions.roll_back("proxmox-specialist", reason="test")
+    assert promotions.serving_key("proxmox-specialist", default="x") == "hub-main"
+
+    # Once a canary keeps its promotion, that model is verified and becomes the next rollback target.
+    promotions.promote(agent="networking-specialist", model_key="net-auto-1", previous_key="hub-main",
+                       adapter=str(first), evidence="/e1", base_key="hub-main")
+    assert [promotions.observe("networking-specialist", model_failure=False) for _ in range(2)][-1] == "kept"
+    record = promotions.promote(agent="networking-specialist", model_key="net-auto-2", previous_key="net-auto-1",
+                                adapter=str(second), evidence="/e2", base_key="hub-main")
+    assert record["previous_key"] == "net-auto-1"
+    assert "net-auto-1" in record["profiles"]
