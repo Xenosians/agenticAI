@@ -1,0 +1,306 @@
+"""The CI runner: Janus tests every new commit on main on its own ci-build VM.
+
+Owner answer 4 (3 Dec 2026): "Full test suites on the ci-build VM for every new commit on main; failures reported;
+no automatic deployment". Owner, 3 Dec: "no fake nodes, actual automation now".
+
+For each repository Janus reads main's head on GitHub (the repositories are public; no token). A commit it has
+not tested gets a run: one lab lease on the ci-build VM (VM 102, services/lab_lease.py) for the whole pass, the
+repository fetched at that exact commit (never a branch name), the repository's own full suite run by a fixed
+script (no argument comes from a model), the result and its log kept here, a failure reported, and the VM
+stopped. The VM holds no credential: the backend's test database is a throwaway in-memory SurrealDB with
+fixture credentials, exactly as the GitHub lane runs it. Nothing is pushed or deployed.
+
+Toolchains are pinned and checked against their vendors' published SHA-256 before use (setup_script()).
+"""
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import time
+import uuid
+
+from services.lab_lease import LeaseRefused
+
+CI_VMID = 102
+LEASE_MINUTES = 150
+SHA = re.compile(r"[0-9a-f]{40}")
+REMOTE_ROOT = "$HOME/ci"
+SSH_WAIT_SECONDS = 300
+SUITE_TIMEOUT_SECONDS = 3600
+MAX_FAILURE_LINES = 40
+
+
+@dataclass(frozen=True)
+class Repository:
+    key: str            # ai | backend | frontend
+    name: str           # owner/repository on GitHub (public)
+    suite: str          # which suite script runs it
+
+
+REPOSITORIES = (
+    Repository(key="ai", name="Xenosians/agenticAI", suite="ai"),
+    Repository(key="backend", name="Xenosians/agenticBackend", suite="backend"),
+    Repository(key="frontend", name="Xenosians/agenticFrontend", suite="frontend"),
+)
+
+# ---- the VM's toolchains, pinned (vendor SHA-256, read 3 Dec 2026) -------------------------------------------
+
+TOOLS = {
+    "uv": ("https://github.com/astral-sh/uv/releases/download/0.13.12/uv-x86_64-unknown-linux-gnu.tar.gz",
+           "0bc2e0afabc7791518b20545e54bc5dec8c401b4063ce4b5060133a73210f8ee"),
+    "otp": ("https://builds.hex.pm/builds/otp/ubuntu-24.04/OTP-29.0.5.tar.gz",
+            "1ecf8a20104afa053e6701e36ec1485cbce1a2fa4aef962d5e73f9eb5c6e9fc0"),
+    "elixir": ("https://builds.hex.pm/builds/elixir/v1.20.3-otp-29.zip",
+               "51f799b78374d569a5df659bdedeb0dd9ef8251230bcdaef00c533019086e625"),
+    "surreal": ("https://download.surrealdb.com/v3.2.4/surreal-v3.2.4.linux-amd64.tgz",
+                "aaf9c8d388248db63e10300385c94ec9f85ef4430e79f9569886045d896df369"),
+    "nim": ("https://nim-lang.org/download/nim-2.2.10-linux_x64.tar.xz",
+            "0a3a38752e97e9d44aa479b3a7b37336dfe0176daf22ee5b5218ad0991ecd211"),
+    "node": ("https://nodejs.org/dist/v26.7.0/node-v26.7.0-linux-x64.tar.xz",
+             "982aa24dd8be4c889c6a8ab337ddff3b0896645b20f4239356e80552c16277ee"),
+}
+
+
+def setup_script() -> str:
+    """Installs the pinned toolchains under ~/ci/tools once (each checked by SHA-256 first); idempotent."""
+    lines = ["set -euo pipefail", f'T="{REMOTE_ROOT}/tools"; mkdir -p "$T/dl"',
+             "command -v unzip >/dev/null && command -v xz >/dev/null && command -v git >/dev/null || "
+             "{ sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq unzip "
+             "xz-utils git build-essential >/dev/null; }",
+             "fetch() { [ -f \"$T/dl/$1.ok\" ] && return 0; curl -fsSL --retry 3 -o \"$T/dl/$1\" \"$2\"; "
+             "echo \"$3  $T/dl/$1\" | sha256sum -c --quiet - && touch \"$T/dl/$1.ok\"; }"]
+    for name, (url, digest) in TOOLS.items():
+        lines.append(f"fetch {name} {shlex.quote(url)} {digest}")
+    lines += [
+        '[ -x "$T/uv/uv" ] || { mkdir -p "$T/uv" && tar -xzf "$T/dl/uv" -C "$T/uv" --strip-components=1; }',
+        '[ -x "$T/otp/bin/erl" ] || { mkdir -p "$T/otp-src" && tar -xzf "$T/dl/otp" -C "$T/otp-src" '
+        '--strip-components=1 && "$T/otp-src/Install" -minimal "$T/otp-src" >/dev/null && '
+        'ln -sfn "$T/otp-src" "$T/otp"; }',
+        '[ -x "$T/elixir/bin/elixir" ] || { mkdir -p "$T/elixir" && unzip -q -o "$T/dl/elixir" -d "$T/elixir"; }',
+        '[ -x "$T/surreal/surreal" ] || { mkdir -p "$T/surreal" && tar -xzf "$T/dl/surreal" -C "$T/surreal"; }',
+        '[ -x "$T/nim/bin/nim" ] || { mkdir -p "$T/nim" && tar -xJf "$T/dl/nim" -C "$T/nim" --strip-components=1; }',
+        '[ -x "$T/node/bin/node" ] || { mkdir -p "$T/node" && tar -xJf "$T/dl/node" -C "$T/node" '
+        '--strip-components=1; }',
+        'echo "tools ready"',
+    ]
+    return "\n".join(lines) + "\n"
+
+
+_ENV = ('export PATH="$HOME/ci/tools/uv:$HOME/ci/tools/otp/bin:$HOME/ci/tools/elixir/bin:'
+        '$HOME/ci/tools/surreal:$HOME/ci/tools/nim/bin:$HOME/.nimble/bin:$HOME/ci/tools/node/bin:$PATH"')
+
+_SUITES = {
+    # The AI unit suite, as the GitHub lane runs it (CPU-only torch, the project's pins), on Python 3.12.
+    "ai": """cd "$HOME/ci/src/agenticAI"
+export PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 CUDA_VISIBLE_DEVICES=
+[ -x .venv/bin/python ] || uv venv -q --python 3.12 .venv
+uv pip install -q --python .venv/bin/python --index-url https://download.pytorch.org/whl/cpu torch
+uv pip install -q --python .venv/bin/python -r requirements-dev.txt -r requirements-control.txt trl==1.12.0
+root="$HOME/ci/workspace"; mkdir -p "$root/agenticaiPersonal" "$root/agenticBackend"
+ln -sfn "$HOME/ci/src/agenticAI" "$root/agenticaiPersonal/itsm-agent"
+ln -sfn "$HOME/ci/src/agenticBackend" "$root/agenticBackend/itsm_backend"
+ln -sfn "$HOME/ci/src/agenticFrontend" "$root/agenticFrontend"
+export PROCESS_WORKSPACE_ROOT="$root" GIT_DEFAULT_REPOSITORY=ai
+export GIT_REPOSITORIES="{\\"ai\\": \\"$root/agenticaiPersonal/itsm-agent\\", \\"backend\\": \\"$root/agenticBackend/itsm_backend\\", \\"frontend\\": \\"$root/agenticFrontend\\"}"
+.venv/bin/python -m pytest -p no:cacheprovider -q -rfE tests/unit
+""",
+    # The backend gate: mix precommit against a throwaway in-memory SurrealDB with fixture credentials.
+    "backend": """cd "$HOME/ci/src/agenticBackend"
+export MIX_ENV=test SURREALDB_URL=http://127.0.0.1:8001 SURREALDB_NAMESPACE=ci SURREALDB_DATABASE=ci_unused
+export SURREALDB_TEST_DATABASE=ci_tests SURREALDB_USERNAME=ci_root SURREALDB_PASSWORD=ci-fixture-only
+export ITSM_INTERNAL_JOB_TOKEN=ci-fixture-only-not-a-real-token QUEUE_WORKER_ENABLED=false MAIL_OUTBOX_ENABLED=false
+surreal start --log warn --bind 127.0.0.1:8001 --user "$SURREALDB_USERNAME" --pass "$SURREALDB_PASSWORD" memory &
+db=$!; trap 'kill $db 2>/dev/null' EXIT
+for _ in $(seq 1 30); do curl -sf -m 2 http://127.0.0.1:8001/health >/dev/null && break; sleep 1; done
+mix local.hex --force --if-missing >/dev/null && mix local.rebar --force --if-missing >/dev/null
+mix deps.get >/dev/null
+mix precommit
+git diff --exit-code
+""",
+    # The frontend gate: Node and Nim units, the compiler check, the release build and every browser suite.
+    "frontend": """cd "$HOME/ci/src/agenticFrontend"
+export PYTHONDONTWRITEBYTECODE=1
+[ -x .venv/bin/python ] || uv venv -q --python 3.12 .venv
+uv pip install -q --python .venv/bin/python playwright
+.venv/bin/python -m playwright install --with-deps chromium >/dev/null
+nimble -y setup >/dev/null
+mkdir -p .runtime
+nim js --hints:off -o:.runtime/job_submission_client_driver.js tests/job_submission_client_driver.nim
+nim js --hints:off -o:.runtime/job_submission_flow_driver.js tests/job_submission_flow_driver.nim
+node --test tests/*.js
+for suite in tests/test_*.nim; do nim js --hints:off -o:".runtime/$(basename "$suite" .nim).js" -r "$suite"; done
+nim js --hints:off -o:.runtime/compiler-checked-app.js src/agenticFrontend.nim
+nimble -y build -d:release
+for suite in tests/test_*.py; do echo "== $suite"; .venv/bin/python "$suite"; done
+""",
+}
+
+
+def suite_script(suite: str) -> str:
+    return "set -euo pipefail\n" + _ENV + "\n" + _SUITES[suite]
+
+
+def checkout_script(repository: Repository, sha: str) -> str:
+    """Fetch exactly ``sha`` of the public repository into ~/ci/src/<name> (a detached checkout)."""
+    if not SHA.fullmatch(sha):
+        raise ValueError("a CI run names one full commit hash")
+    folder = repository.name.split("/", 1)[1]
+    url = f"https://github.com/{repository.name}.git"
+    return ("set -euo pipefail\n"
+            f'd="$HOME/ci/src/{folder}"; mkdir -p "$HOME/ci/src"\n'
+            f'[ -d "$d/.git" ] || git clone -q --filter=blob:none {shlex.quote(url)} "$d"\n'
+            f'cd "$d" && git fetch -q origin {sha} && git checkout -q --detach {sha} && git clean -qfdx -e .venv\n')
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class CiRunner:
+    def __init__(self, directory: Path, *, repositories=REPOSITORIES, leases, ledger,
+                 head: Callable[[str], str], remote: Callable[..., tuple[int, str, str]],
+                 report: Callable[[dict], None] | None = None, sleep: Callable[[float], None] = time.sleep):
+        self.directory = Path(directory)
+        self.repositories = list(repositories)
+        self.leases, self.ledger, self.head, self.remote = leases, ledger, head, remote
+        self.report = report or (lambda result: None)
+        self.sleep = sleep
+
+    # ---- state -----------------------------------------------------------------------------------------------
+
+    def _state(self) -> dict:
+        try:
+            data = json.loads((self.directory / "state.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _save(self, state: dict) -> None:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        temporary = self.directory / f"state.json.{uuid.uuid4().hex}.tmp"
+        temporary.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(temporary, self.directory / "state.json")
+
+    def pending(self) -> list[tuple[Repository, str]]:
+        """The repositories whose main head is a commit Janus has not tested yet."""
+        state, pending = self._state(), []
+        for repository in self.repositories:
+            try:
+                sha = str(self.head(repository.name)).strip()
+            except Exception:  # noqa: BLE001 - an unreadable head is checked again next time
+                continue
+            if not SHA.fullmatch(sha):
+                continue
+            if (state.get(repository.key) or {}).get("sha") == sha:
+                continue
+            pending.append((repository, sha))
+        return pending
+
+    # ---- one pass --------------------------------------------------------------------------------------------
+
+    def run_pending(self) -> list[dict]:
+        if self.ledger.paused() is not None:
+            return []
+        pending = self.pending()
+        if not pending:
+            return []
+        subjects = ", ".join(f"{repository.key} {sha[:12]}" for repository, sha in pending)
+        try:
+            lease = self.leases.acquire(CI_VMID, purpose=f"CI: {subjects}", minutes=LEASE_MINUTES)
+        except LeaseRefused as refused:
+            self.ledger.record("ci_waiting", subject=subjects, reason=f"ci-build VM not leased: {refused.code}")
+            return []
+        results = []
+        try:
+            reachable = self._wait_for_ssh()
+            for repository, sha in pending:
+                results.append(self._run_one(repository, sha) if reachable else
+                               self._result(repository, sha, "error", ["the ci-build VM did not answer SSH"]))
+        finally:
+            self.leases.release(lease["id"], reason=f"CI finished: {subjects}")
+        return results
+
+    def _wait_for_ssh(self) -> bool:
+        waited = 0.0
+        while waited <= SSH_WAIT_SECONDS:
+            code, _out, _err = self.remote("true", timeout=30)
+            if code == 0:
+                return True
+            self.sleep(5)
+            waited += 5
+        return False
+
+    def _run_one(self, repository: Repository, sha: str) -> dict:
+        started = time.monotonic()
+        log_lines = []
+        for step, script in (("checkout", checkout_script(repository, sha)),
+                             (f"ci-suite {repository.suite}", suite_script(repository.suite))):
+            code, out, err = self.remote(f"# {step}\nbash -s <<'JANUS_CI'\n{script}JANUS_CI", timeout=SUITE_TIMEOUT_SECONDS)
+            log_lines += [f"== {step} (exit {code})", out, err]
+            if code == 255:
+                return self._result(repository, sha, "error", ["the ci-build VM stopped answering"], log_lines,
+                                    started)
+            if code != 0:
+                failures = [line for line in (out + "\n" + err).splitlines()
+                            if line.startswith(("FAILED ", "ERROR ", "** (", "  ", "not ok")) or "failed" in line]
+                return self._result(repository, sha, "failed" if step != "checkout" else "error",
+                                    failures[-MAX_FAILURE_LINES:], log_lines, started)
+        return self._result(repository, sha, "passed", [], log_lines, started)
+
+    def _result(self, repository: Repository, sha: str, outcome: str, failures: list[str],
+                log_lines: list[str] | None = None, started: float | None = None) -> dict:
+        result = {"repository": repository.key, "sha": sha, "outcome": outcome, "failures": failures,
+                  "finished_at": _now(),
+                  "seconds": None if started is None else round(time.monotonic() - started, 1)}
+        runs = self.directory / "runs"
+        runs.mkdir(parents=True, exist_ok=True)
+        (runs / f"{repository.key}-{sha[:12]}.log").write_text("\n".join(log_lines or failures) + "\n",
+                                                               encoding="utf-8")
+        subject = f"{repository.key} {sha[:12]}"
+        if outcome == "error":
+            # Infrastructure, not the commit: not marked tested, so the next pass tries again.
+            self.ledger.record("ci_error", subject=subject, reason="; ".join(failures)[:300] or "infrastructure")
+            return result
+        state = self._state()
+        state[repository.key] = {key: result[key] for key in ("sha", "outcome", "finished_at", "seconds")}
+        self._save(state)
+        self.ledger.record(f"ci_{outcome}", subject=subject,
+                           reason=f"full suite on the ci-build VM: {outcome}"
+                                  + (f" ({len(failures)} failure lines)" if failures else ""))
+        if outcome == "failed":
+            self.report(result)
+        return result
+
+
+def github_head(name: str, *, branch: str = "main", timeout: float = 20.0) -> str:
+    """main's head commit of a public repository, from GitHub's API without a token."""
+    import httpx
+
+    response = httpx.get(f"https://api.github.com/repos/{name}/commits/{branch}",
+                         headers={"Accept": "application/vnd.github.sha"}, timeout=timeout)
+    response.raise_for_status()
+    return response.text.strip()
+
+
+def ssh_remote(*, host: str, user: str, key: Path, known_hosts: Path) -> Callable[..., tuple[int, str, str]]:
+    """Run one command on the VM over SSH with the pinned host key only."""
+    import subprocess
+
+    def run(command: str, *, timeout: float) -> tuple[int, str, str]:
+        try:
+            result = subprocess.run(["ssh", "-i", str(key), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+                                     "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}",
+                                     "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30",
+                                     f"{user}@{host}", command],
+                                    capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return 124, "", "timed out"
+        return result.returncode, result.stdout[-200_000:], result.stderr[-20_000:]
+
+    return run

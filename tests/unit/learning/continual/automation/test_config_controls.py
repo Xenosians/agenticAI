@@ -38,7 +38,10 @@ def test_ppo_requires_training():
         )
 
 
-def test_autonomous_mode_expands_learning_pipeline():
+def test_autonomous_mode_expands_learning_pipeline_but_never_promotes_the_hub():
+    """Owner, 1 and 2 Dec 2026: "hub promotion stays your call". Autonomous mode switches on everything Janus may
+    do on its own (training, evaluation, PPO, specialist promotion with canary) and leaves the hub's
+    promotion off unless the owner sets CONTINUAL_AUTO_PROMOTE explicitly."""
 
     settings = (
         ContinualAutomationSettings(
@@ -50,7 +53,18 @@ def test_autonomous_mode_expands_learning_pipeline():
     assert settings.auto_train
     assert settings.auto_evaluate
     assert settings.ppo_enabled
-    assert settings.auto_promote
+    assert settings.auto_promote_specialists
+    assert settings.specialist_training
+    assert not settings.auto_promote
+    assert ContinualAutomationSettings(autonomous_mode=True, auto_promote=True).auto_promote
+
+
+def test_autonomous_mode_from_the_environment_leaves_the_hub_promotion_off(monkeypatch):
+    monkeypatch.setenv("CONTINUAL_AUTONOMOUS_MODE", "1")
+    monkeypatch.delenv("CONTINUAL_AUTO_PROMOTE", raising=False)
+    settings = ContinualAutomationSettings.from_env()
+    assert settings.auto_train and settings.auto_promote_specialists
+    assert not settings.auto_promote
 
 
 def test_breathing_room_defaults_protect_a_shared_laptop():

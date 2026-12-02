@@ -207,12 +207,16 @@ class ContinualAutomationSettings(BaseModel):
             values
         )
 
+        # Everything Janus may do on its own. The hub's own promotion is not
+        # among them (owner, 1 and 2 Dec 2026: "hub promotion stays your
+        # call"): it stays as the owner set CONTINUAL_AUTO_PROMOTE.
         for key in (
             "enabled",
             "auto_train",
             "auto_evaluate",
-            "auto_promote",
             "ppo_enabled",
+            "specialist_training",
+            "auto_promote_specialists",
         ):
 
             expanded[

@@ -278,3 +278,70 @@ def test_the_service_builds_its_leases_beside_the_ledger(tmp_path, monkeypatch):
     service, _runtime, _specialists = build(tmp_path, monkeypatch)
     assert service.lab_leases.path == tmp_path / "automation" / "lab-leases.json"
     assert service.lab_leases.ledger is service.ledger
+
+
+# ---- CI on the ci-build VM (owner answer 4, 3 Dec 2026) ------------------------------------------------------
+
+class Ci:
+    def __init__(self):
+        self.passes = 0
+
+    def run_pending(self):
+        self.passes += 1
+        return [{"repository": "ai", "sha": "a" * 40, "outcome": "passed"}]
+
+
+def test_ci_runs_hourly_only_when_idle_and_never_while_paused(tmp_path, monkeypatch):
+    import asyncio
+
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    service, runtime, _specialists = build(tmp_path, monkeypatch)
+    monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: [])
+    ci = Ci()
+    service.ci_runner = ci
+    clock = [1000.0]
+    monkeypatch.setattr(service_module.time, "monotonic", lambda: clock[0])
+    service._last_activity = -10**6
+    asyncio.run(service.run_cycle())
+    assert ci.passes == 1
+    asyncio.run(service.run_cycle())                     # within the hour: not again
+    assert ci.passes == 1
+    clock[0] += service_module.CI_SECONDS + 1
+    runtime.active_jobs = {"job": object()}              # a chat is running: wait
+    asyncio.run(service.run_cycle())
+    assert ci.passes == 1
+    runtime.active_jobs = {}
+    service.ledger.pause(by="alice", reason="test")
+    asyncio.run(service.run_cycle())
+    assert ci.passes == 1
+    service.ledger.resume(by="alice")
+    asyncio.run(service.run_cycle())
+    assert ci.passes == 2
+
+
+def test_a_failing_ci_pass_never_stops_the_cycle(tmp_path, monkeypatch):
+    import asyncio
+
+    from tests.unit.learning.continual.automation.test_service_specialists import build, finished
+
+    service, _runtime, specialists = build(tmp_path, monkeypatch, results=[finished()])
+    monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: [])
+
+    class Broken:
+        def run_pending(self):
+            raise RuntimeError("GitHub down")
+
+    service.ci_runner = Broken()
+    asyncio.run(service.run_cycle())
+    assert specialists.cycles == 1
+
+
+def test_without_a_pinned_ci_vm_key_there_is_no_ci_runner(tmp_path, monkeypatch):
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    monkeypatch.setattr(service_module, "CI_KNOWN_HOSTS", tmp_path / "missing_known_hosts")
+    service, _runtime, _specialists = build(tmp_path, monkeypatch)
+    assert service.ci_runner is None

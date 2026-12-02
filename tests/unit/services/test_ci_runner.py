@@ -1,0 +1,183 @@
+"""The CI runner (owner answer 4, 3 Dec 2026: "Full test suites on the ci-build VM for every new commit on main;
+failures reported; no automatic deployment"; 3 Dec: "no fake nodes, actual automation now").
+
+Janus checks each repository's main branch on GitHub, and for a commit it has not tested leases the ci-build VM
+(VM 102), runs that repository's full suite there over SSH with the pinned host key, records the result, and
+stops the VM. The VM holds no credentials and nothing is deployed."""
+import json
+
+import pytest
+
+from learning.continual.automation.ledger import AutomationLedger
+from services import ci_runner
+from services.ci_runner import CiRunner, Repository
+
+AI = Repository(key="ai", name="Xenosians/agenticAI", suite="ai")
+BE = Repository(key="backend", name="Xenosians/agenticBackend", suite="backend")
+FE = Repository(key="frontend", name="Xenosians/agenticFrontend", suite="frontend")
+SHA = "a" * 40
+
+
+class Leases:
+    def __init__(self, refuse=None):
+        self.refuse = refuse
+        self.held = []
+        self.released = []
+
+    def acquire(self, vmid, *, purpose, minutes):
+        from services.lab_lease import LeaseRefused
+
+        if self.refuse:
+            raise LeaseRefused(self.refuse, "refused")
+        lease = {"id": f"lease{len(self.held)}", "vmid": vmid, "purpose": purpose, "minutes": minutes}
+        self.held.append(lease)
+        return lease
+
+    def release(self, lease_id, *, reason="task finished"):
+        self.released.append(lease_id)
+        return True
+
+
+class Vm:
+    """The VM's SSH side: records each command; answers by the command's first word."""
+
+    def __init__(self, *, exit_codes=None, reachable_after=0):
+        self.commands = []
+        self.exit_codes = exit_codes or {}
+        self.reachable_after = reachable_after
+
+    def __call__(self, command, *, timeout):
+        self.commands.append(command)
+        if "true" == command and self.reachable_after > 0:
+            self.reachable_after -= 1
+            return 255, "", "connection refused"
+        for marker, code in self.exit_codes.items():
+            if marker in command:
+                return code, f"{marker} output\nFAILED tests/x.py::test_y - boom\n5 failed, 10 passed", ""
+        return 0, "all good\n10 passed", ""
+
+
+@pytest.fixture
+def runner(tmp_path):
+    ledger = AutomationLedger(tmp_path / "automation")
+    leases, vm = Leases(), Vm()
+    heads = {AI.name: SHA, BE.name: "b" * 40, FE.name: "c" * 40}
+    reports = []
+    ci = CiRunner(tmp_path / "ci", repositories=[AI, BE, FE], leases=leases, ledger=ledger,
+                  head=lambda name: heads[name], remote=vm, report=reports.append, sleep=lambda seconds: None)
+    return ci, leases, vm, heads, ledger, reports
+
+
+def test_a_new_main_commit_is_tested_on_the_ci_vm_and_the_vm_is_stopped(runner):
+    ci, leases, vm, _heads, ledger, reports = runner
+    results = ci.run_pending()
+    assert [(result["repository"], result["sha"], result["outcome"]) for result in results] == [
+        ("ai", SHA, "passed"), ("backend", "b" * 40, "passed"), ("frontend", "c" * 40, "passed")]
+    # One lease for the whole pass, released at the end.
+    assert [lease["vmid"] for lease in leases.held] == [102]
+    assert leases.released == ["lease0"]
+    # The VM fetches exactly that commit of the public repository (never a branch name) and runs its suite.
+    ai_commands = [command for command in vm.commands if "agenticAI" in command]
+    assert any(f"git fetch -q origin {SHA} && git checkout -q --detach {SHA}" in command for command in ai_commands)
+    assert sorted(row["subject"] for row in ledger.recent() if row["action"] == "ci_passed") == [
+        f"ai {SHA[:12]}", f"backend {'b' * 12}", f"frontend {'c' * 12}"]
+    assert reports == []                                   # nothing to report when everything passed
+
+
+def test_a_commit_already_tested_is_not_tested_again(runner):
+    ci, leases, vm, heads, _ledger, _reports = runner
+    ci.run_pending()
+    vm.commands.clear()
+    assert ci.run_pending() == []
+    assert vm.commands == [] and len(leases.held) == 1      # no lease when nothing is new
+    heads[BE.name] = "d" * 40
+    assert [result["repository"] for result in ci.run_pending()] == ["backend"]
+
+
+def test_a_failing_suite_is_recorded_and_reported(runner):
+    ci, _leases, vm, _heads, ledger, reports = runner
+    vm.exit_codes = {"ci-suite ai": 1}
+    results = {result["repository"]: result for result in ci.run_pending()}
+    assert results["ai"]["outcome"] == "failed"
+    assert "FAILED tests/x.py::test_y - boom" in results["ai"]["failures"]
+    assert results["backend"]["outcome"] == "passed"
+    [report] = reports
+    assert report["repository"] == "ai" and report["sha"] == SHA and report["outcome"] == "failed"
+    assert any(row["action"] == "ci_failed" and row["subject"] == f"ai {SHA[:12]}" for row in ledger.recent())
+    # The full log is kept on this machine for the owner.
+    log = ci.directory / "runs" / f"ai-{SHA[:12]}.log"
+    assert "boom" in log.read_text(encoding="utf-8")
+
+
+def test_a_refused_lease_tests_nothing_and_tries_again_later(runner):
+    ci, leases, vm, _heads, ledger, _reports = runner
+    leases.refuse = "lab_full"
+    assert ci.run_pending() == []
+    assert vm.commands == []
+    assert any(row["action"] == "ci_waiting" and "lab_full" in row["reason"] for row in ledger.recent())
+    leases.refuse = None
+    assert len(ci.run_pending()) == 3                     # nothing was marked tested
+
+
+def test_an_unreachable_vm_is_an_infrastructure_error_not_a_failed_commit(runner):
+    ci, leases, vm, _heads, _ledger, reports = runner
+    vm.reachable_after = 10**6
+    results = ci.run_pending()
+    assert {result["outcome"] for result in results} == {"error"}
+    assert leases.released == ["lease0"]
+    assert reports == []
+    vm.reachable_after = 0
+    assert {result["outcome"] for result in ci.run_pending()} == {"passed"}   # retried, not marked tested
+
+
+def test_the_vm_waits_until_ssh_answers(runner):
+    ci, _leases, vm, _heads, _ledger, _reports = runner
+    vm.reachable_after = 3
+    assert {result["outcome"] for result in ci.run_pending()} == {"passed"}
+
+
+def test_an_unreadable_github_head_skips_that_repository(runner):
+    ci, _leases, _vm, heads, _ledger, _reports = runner
+
+    def head(name):
+        if name == BE.name:
+            raise OSError("GitHub unreachable")
+        return heads[name]
+
+    ci.head = head
+    assert [result["repository"] for result in ci.run_pending()] == ["ai", "frontend"]
+
+
+@pytest.mark.parametrize("sha", ["main", "a" * 39, "A" * 40, "$(reboot)", "a" * 40 + ";x"])
+def test_only_a_full_commit_hash_ever_reaches_the_vm(runner, sha):
+    ci, _leases, vm, heads, _ledger, _reports = runner
+    heads[AI.name] = sha
+    results = {result["repository"]: result for result in ci.run_pending()}
+    assert "ai" not in results
+    assert not any(sha in command for command in vm.commands)
+
+
+def test_the_state_survives_a_restart(runner, tmp_path):
+    ci, leases, vm, heads, ledger, reports = runner
+    ci.run_pending()
+    again = CiRunner(tmp_path / "ci", repositories=[AI, BE, FE], leases=leases, ledger=ledger,
+                     head=lambda name: heads[name], remote=vm, report=reports.append, sleep=lambda seconds: None)
+    assert again.run_pending() == []
+    state = json.loads((tmp_path / "ci" / "state.json").read_text(encoding="utf-8"))
+    assert state["ai"]["sha"] == SHA and state["ai"]["outcome"] == "passed"
+
+
+def test_paused_automation_runs_no_ci(runner):
+    ci, leases, vm, _heads, ledger, _reports = runner
+    ledger.pause(by="alice", reason="test")
+    assert ci.run_pending() == []
+    assert leases.held == [] and vm.commands == []
+
+
+def test_the_suite_scripts_never_hold_a_credential():
+    for suite in ("ai", "backend", "frontend"):
+        script = ci_runner.suite_script(suite)
+        lowered = script.lower()
+        assert "token=" not in lowered.replace("itsm_internal_job_token=ci-fixture", "")
+        assert "password=" not in lowered.replace("surrealdb_password=ci-fixture", "")
+        assert "git push" not in lowered and "deploy" not in lowered

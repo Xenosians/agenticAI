@@ -116,6 +116,14 @@ RECONCILE_SECONDS = 900.0
 # How often an idle service queues the scheduled read of the owners' permitted sites (slice E); each
 # site is read at most once a day (services/knowledge/auto_crawl.py), within its robots.txt.
 CRAWL_SECONDS = 3600.0
+
+# Full suites on the ci-build VM for every new commit on main (owner answer 4, 3 Dec 2026), checked hourly when
+# idle. The VM's SSH key and pinned host key live with the live host's other guest records.
+CI_SECONDS = 3600.0
+CI_LIVE_DIRECTORY = Path.home() / ".config" / "janus-live"
+CI_KEY = CI_LIVE_DIRECTORY / "janus-vm_ed25519"
+CI_KNOWN_HOSTS = CI_LIVE_DIRECTORY / "janus-ci-build_known_hosts"
+CI_HOST = "10.77.0.101"
 # One pass starts no new file after this long, so training and other idle work get their turn.
 MODEL_SYNC_BUDGET_SECONDS = 600.0
 
@@ -242,6 +250,8 @@ class ContinualAutomationService:
             ledger=self.ledger,
         )
         self._lab_cleanup_done = False
+        self.ci_runner = self._build_ci_runner()
+        self._next_ci = 0.0
         self._latest_specialist_cycle: dict | None = None
         self._latest_remote_dispatch: dict | None = None
         # Every local model kept on Proxmox (owner, 2 Dec 2026): the last sync and when to look again.
@@ -1164,6 +1174,40 @@ class ContinualAutomationService:
         self._record_specialist_result(result)
         return result
 
+    def _build_ci_runner(
+        self,
+    ):
+        """The CI runner, only when the ci-build VM's key and pinned host key exist on this machine."""
+        if not (CI_KEY.is_file() and CI_KNOWN_HOSTS.is_file()):
+            return None
+        from services.ci_runner import CiRunner, github_head, ssh_remote
+
+        return CiRunner(
+            self.ledger.directory.parent / "ci",
+            leases=self.lab_leases,
+            ledger=self.ledger,
+            head=github_head,
+            remote=ssh_remote(host=CI_HOST, user="ubuntu", key=CI_KEY, known_hosts=CI_KNOWN_HOSTS),
+        )
+
+    async def _scheduled_ci(
+        self,
+    ) -> list[dict] | None:
+        """Test every repository's new main commit on the ci-build VM, hourly, only when idle."""
+        now = time.monotonic()
+        if self.ci_runner is None or now < self._next_ci or self.runtime.active_jobs:
+            return None
+        self._next_ci = now + CI_SECONDS
+        try:
+            results = await asyncio.to_thread(self.ci_runner.run_pending)
+        except Exception as exc:
+            print(f"[CONTINUAL] scheduled CI failed error={type(exc).__name__}: {str(exc)[:200]}")
+            return None
+        if results:
+            print("[CONTINUAL] scheduled CI " + " ".join(f"{result['repository']}={result['outcome']}"
+                                                        for result in results))
+        return results
+
     async def _tend_lab_leases(
         self,
     ) -> None:
@@ -1272,6 +1316,7 @@ class ContinualAutomationService:
             # The owner paused every automatic action: no crawl, dispatch, training or promotion.
             return None
         self._scheduled_crawl()
+        await self._scheduled_ci()
 
         if not self.settings.auto_train:
             # Collection-only mode: evidence remains pending and no cycle
