@@ -712,55 +712,97 @@ class SpecialistIdleTrainer:
                 return None                          # nothing for Kaggle: no API call at all
         try:
             transport = self.kaggle_transport_factory(self.kaggle)
-            for target, last in pending:
-                if transport.running(last["job_id"]):
-                    return None
-                return self._collect_remote(transport, target, last)
+            if pending:
+                return self._collect_kaggle_session(transport, pending)
             target = self.store.next_target(waiting, fingerprints, worker_digest=digest)
             hours = self.kaggle_hours(transport)
             if target is None or hours is None or hours < MIN_KAGGLE_HOURS or transport.busy():
                 return None
-            return self._dispatch_remote(transport, target, fingerprints[target.name], self.kaggle, digest)
+            # Kaggle's session has two T4s and one job uses one: a second waiting specialist shares it.
+            others = [other for other in waiting if other.name != target.name]
+            partner = self.store.next_target(others, fingerprints, worker_digest=digest)
+            return self._dispatch_kaggle(transport, [target] + ([partner] if partner else []), fingerprints,
+                                         digest)
         except Exception as error:  # noqa: BLE001 - Kaggle unreachable or refusing: try again later
             self._next_kaggle_look = now + REMOTE_RETRY_SECONDS
             print(f"[CONTINUAL] kaggle unavailable reason={type(error).__name__}: {str(error)[:200]}")
             return None
 
-    def _dispatch_remote(self, transport, target: SpecialistTarget, fingerprint: str,
-                         worker: RemoteWorker, worker_digest: str) -> SpecialistCycleResult:
+    def _send_job(self, transport, target: SpecialistTarget, worker: RemoteWorker, *, threads: int) -> str:
+        """Build one specialist's job folder and send it; the folder never stays on this machine."""
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         job_id = f"{target.name}-{stamp}"
         output_root = self.work_root / target.name
         folder = build_specialist_job(target, profiles=model_profiles(), directory=output_root / "jobs" / job_id,
                                       stages=WORKER_STAGES, stamp=stamp, device=worker.device,
-                                      settings={**WORKER_RECIPE, "threads": worker.threads},
+                                      settings={**WORKER_RECIPE, "threads": threads},
                                       base_by_reference=worker.kind == "kaggle", earlier_runs=output_root / "runs")
         try:
-            self._install_worker(transport)
             transport.send(folder, job_id)
-            transport.start(job_id)
         finally:
             shutil.rmtree(folder, ignore_errors=True)   # links to the base weights and the data; sent or not
+        return job_id
+
+    def _record_dispatch(self, target: SpecialistTarget, fingerprint: str, job_id: str, worker: RemoteWorker,
+                         worker_digest: str, **details) -> None:
         previous = self.store.last(target) or {}
         losses = int(previous.get("losses") or 0) if previous.get("fingerprint") == fingerprint else 0
         self.store.record(target, fingerprint=fingerprint, outcome="dispatched", candidate=None, job_id=job_id,
-                          worker=worker.name, worker_digest=worker_digest, losses=losses)
+                          worker=worker.name, worker_digest=worker_digest, losses=losses, **details)
         print(f"[CONTINUAL] specialist job dispatched specialist={target.name} worker={worker.name} "
               f"job={job_id}")
+
+    def _dispatch_remote(self, transport, target: SpecialistTarget, fingerprint: str,
+                         worker: RemoteWorker, worker_digest: str) -> SpecialistCycleResult:
+        self._install_worker(transport)
+        job_id = self._send_job(transport, target, worker, threads=worker.threads)
+        transport.start(job_id)
+        self._record_dispatch(target, fingerprint, job_id, worker, worker_digest)
         return SpecialistCycleResult(specialist=target.name, outcome="dispatched", reason=worker.name)
 
-    def _collect_remote(self, transport, target: SpecialistTarget, last: dict) -> SpecialistCycleResult:
+    def _dispatch_kaggle(self, transport, targets: list[SpecialistTarget], fingerprints: dict[str, str],
+                         worker_digest: str) -> SpecialistCycleResult:
+        """One Kaggle GPU session for one or two specialists, each on its own T4 with its share of the CPUs.
+        Every record names the session's kernel (the first job), so the session is collected whole."""
+        worker = self.kaggle
+        threads = max(1, worker.threads // len(targets))
+        self._install_worker(transport)
+        job_ids = [self._send_job(transport, target, worker, threads=threads) for target in targets]
+        transport.start(job_ids[0], partners=job_ids[1:])
+        for target, job_id in zip(targets, job_ids):
+            self._record_dispatch(target, fingerprints[target.name], job_id, worker, worker_digest,
+                                  kernel=job_ids[0])
+        return SpecialistCycleResult(specialist=targets[0].name, outcome="dispatched", reason=worker.name)
+
+    def _collect_kaggle_session(self, transport, pending: list[tuple[SpecialistTarget, dict]]):
+        """Collect the first unfinished Kaggle session once its kernel stopped: every job in it, then the
+        kernel. A record from before shared sessions (no ``kernel``) is collected on its own, as it was sent."""
+        _target, first = pending[0]
+        kernel = first.get("kernel")
+        if transport.running(kernel or first["job_id"]):
+            return None
+        if kernel is None:
+            return self._collect_remote(transport, *pending[0])
+        session = [(target, last) for target, last in pending if last.get("kernel") == kernel]
+        results = [self._collect_remote(transport, target, last, kernel=kernel) for target, last in session]
+        transport.remove_kernel(kernel)
+        return next((result for result in results if result.outcome == "fetched"), results[0])
+
+    def _collect_remote(self, transport, target: SpecialistTarget, last: dict, *,
+                        kernel: str | None = None) -> SpecialistCycleResult:
         job_id = last["job_id"]
         details = {key: last.get(key) for key in ("job_id", "worker", "worker_digest")} | {
             "losses": int(last.get("losses") or 0)}
         destination = self.work_root / target.name / "runs" / job_id
+        session = {"kernel": kernel} if kernel else {}   # a Kaggle session shared with another job
         try:
-            run_directory = Path(transport.fetch(job_id, destination))
+            run_directory = Path(transport.fetch(job_id, destination, **session))
         except TransportError as error:
             if error.returncode not in RSYNC_PARTIAL:
                 raise                                   # unreachable or unknown, not lost: the job keeps waiting
             run_directory = destination                 # what did arrive, if anything, is checked below
-        transport.clean(job_id, keep_result=True)   # results are stored on Proxmox too (owner decision 1)
+        # results are stored on Proxmox too (owner decision 1)
+        transport.clean(job_id, keep_result=True, **session)
         result_file = run_directory / "result.json"
         if not result_file.is_file():
             return self._lost_remote(target, last, details)

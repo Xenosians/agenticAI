@@ -23,8 +23,9 @@ class FakeKaggle:
     """Kaggle's RPC endpoints (POST https://api.kaggle.com/v1/<service>/<method>) and its upload/download URLs."""
 
     def __init__(self, *, status_sequence=("RUNNING", "COMPLETE"), dataset_ready_after=1, quota=None, refuse=None,
-                 status_forbidden_first=0):
-        self.calls, self.uploads = [], {}
+                 status_forbidden_first=0, output_files=("run.zip",)):
+        self.calls, self.uploads, self.downloads = [], {}, []
+        self.output_files = list(output_files)
         self.status_forbidden_first = status_forbidden_first   # Kaggle answers 403 just after a create
         self.status_sequence, self.dataset_polls = list(status_sequence), 0
         self.dataset_ready_after, self.quota, self.refuse = dataset_ready_after, quota, refuse or {}
@@ -57,8 +58,8 @@ class FakeKaggle:
         if method == "GetKernelSessionStatus":
             return Response(200, {"status": self.status_sequence.pop(0) if self.status_sequence else "COMPLETE"})
         if method == "ListKernelSessionOutput":
-            return Response(200, {"files": [{"fileName": "run.zip", "url": "https://output.example/run.zip"}],
-                                  "log": "worker log"})
+            return Response(200, {"files": [{"fileName": name, "url": f"https://output.example/{name}"}
+                                            for name in self.output_files], "log": "worker log"})
         if method in ("DeleteDataset", "DeleteKernel"):
             return Response(200, {})
         raise AssertionError(f"unexpected Kaggle call {method}")
@@ -70,6 +71,7 @@ class FakeKaggle:
 
     def get(self, url, *, timeout=None, headers=None):
         assert "Authorization" not in (headers or {})
+        self.downloads.append(url)
         archive = io.BytesIO()
         with zipfile.ZipFile(archive, "w") as bundle:
             bundle.writestr("result.json", json.dumps({"outcome": "trained", "final_adapter": "final"}))
@@ -84,6 +86,33 @@ class Response:
 
     def json(self):
         return self._body
+
+
+def fake_kernel_processes(monkeypatch, *, gpus: int):
+    """The kernel's pip and nvidia-smi calls and its worker processes, recorded; a worker writes a result."""
+    import subprocess as real_subprocess
+
+    workers = []
+
+    def fake_run(argv, **kwargs):
+        if argv[:2] == ["nvidia-smi", "-L"]:
+            listing = "".join(f"GPU {index}: Tesla T4 (UUID: GPU-{index})\n" for index in range(gpus))
+            return real_subprocess.CompletedProcess(argv, 0, stdout=listing, stderr="")
+        return real_subprocess.CompletedProcess(argv, 0)
+
+    class Worker:
+        def __init__(self, argv, **kwargs):
+            workers.append((argv, kwargs.get("env") or {}))
+            Path(argv[-1]).mkdir(parents=True)
+            (Path(argv[-1]) / "result.json").write_text("{}")
+            kwargs["stdout"].write("step 1/1\n")
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(real_subprocess, "run", fake_run)
+    monkeypatch.setattr(real_subprocess, "Popen", Worker)
+    return workers
 
 
 def make_job(tmp_path: Path) -> Path:
@@ -131,7 +160,7 @@ def test_a_job_goes_up_as_one_private_dataset_and_runs_in_a_private_gpu_kernel(t
 
 def test_the_kernel_runs_the_shared_worker_and_zips_the_run_into_its_output():
     script = kernel_script("account-20261119T000000Z", dataset="xenosians/janus-job-account-20261119t000000z")
-    assert "learning.worker.stages" in script and "/kaggle/working/run.zip" in script
+    assert "learning.worker.stages" in script and "/kaggle/working/run-" in script
     assert "'janus-job-account-20261119t000000z'" in script and "job.zip" in script
     assert "requirements-worker.txt" in script and "!= 'torch'" in script   # Kaggle's torch fits its driver
     compile(script, "kernel.py", "exec")                  # a valid Python script
@@ -167,23 +196,14 @@ def test_the_kernel_finds_the_job_whether_kaggle_kept_the_zip_or_unpacked_it(tmp
             for name, text in files.items():
                 (source / name).parent.mkdir(parents=True, exist_ok=True)
                 (source / name).write_text(text)
-        commands = []
-
-        def fake_run(argv, **kwargs):
-            commands.append(argv)
-            if "learning.worker.stages" in argv:
-                Path(argv[-1]).mkdir(parents=True)
-                (Path(argv[-1]) / "result.json").write_text("{}")
-            return real_subprocess.CompletedProcess(argv, 0)
-
-        monkeypatch.setattr(real_subprocess, "run", fake_run)
+        commands = fake_kernel_processes(monkeypatch, gpus=1)
         text = (script.replace("/kaggle/input", str(base / "input")).replace("/kaggle/temp", str(base / "temp"))
                 .replace("/kaggle/working", str(base)))
         exec(compile(text, "kernel.py", "exec"), {"__name__": "__main__"})
         assert (base / "temp/janus/requirements-kaggle.txt").read_text() == "peft==0.20.0\n"
-        assert any("learning.worker.stages" in argv for argv in commands), layout
-        with zipfile.ZipFile(base / "run.zip") as bundle:
-            assert bundle.namelist() == ["result.json"]
+        assert any("learning.worker.stages" in argv for argv, _env in commands), layout
+        with zipfile.ZipFile(base / "run-account-20261119T000000Z.zip") as bundle:
+            assert bundle.namelist() == ["result.json", "worker.log"]
         assert os.getcwd() == before
 
 
@@ -287,3 +307,86 @@ def test_a_kernel_that_is_gone_is_not_running_and_a_refusal_is_not_read_as_finis
     fake = FakeKaggle(refuse={"GetKernelSessionStatus": 403})
     with pytest.raises(KaggleRefused):
         worker(fake, tmp_path).running("account-20261119T000000Z")             # unknown: looked at again later
+
+
+PAIR = ("account-20261119T000000Z", "operations-20261119T000000Z")
+
+
+def test_two_jobs_share_one_kaggle_session_one_gpu_each(tmp_path):
+    """Kaggle's GPU session has two T4s and one job uses one (owner decision 2): two jobs in one kernel train two
+    specialists for one session's quota (live 2 Dec 2026: 17.9 of the week's 30 hours left)."""
+    fake = FakeKaggle()
+    kaggle = worker(fake, tmp_path)
+    kaggle.start(PAIR[0], partners=[PAIR[1]])
+    kernel = fake.calls[-1][1]
+    assert kernel["slug"] == "xenosians/janus-train-account-20261119t000000z" and kernel["enableGpu"] is True
+    assert kernel["datasetDataSources"] == ["xenosians/janus-job-account-20261119t000000z",
+                                            "xenosians/janus-job-operations-20261119t000000z"]
+    assert all(job in fake.kernel_text for job in PAIR) and TOKEN not in fake.kernel_text
+    with pytest.raises(ValueError):
+        kaggle.start(PAIR[0], partners=[PAIR[0]])                      # the same job twice
+    with pytest.raises(ValueError):
+        kaggle.start(PAIR[0], partners=[PAIR[1], "networking-20261119T000000Z"])   # two T4s, two jobs
+
+
+def test_the_pair_kernel_runs_each_job_on_its_own_gpu_and_zips_each_run(tmp_path, monkeypatch):
+    import os
+
+    datasets = {job: f"xenosians/janus-job-{job.lower()}" for job in PAIR}
+    script = kernel_script(PAIR[0], dataset=datasets[PAIR[0]], partners={PAIR[1]: datasets[PAIR[1]]})
+    base = tmp_path / "session"
+    for job in PAIR:
+        source = base / "input" / f"janus-job-{job.lower()}"
+        source.mkdir(parents=True)
+        with zipfile.ZipFile(source / "job.zip", "w") as bundle:
+            bundle.writestr("job/job.json", json.dumps({"job_id": job}))
+            bundle.writestr("package/requirements-worker.txt", "torch==2.13.0\npeft==0.20.0\n")
+            bundle.writestr("package/learning/worker/stages.py", "#")
+    workers = fake_kernel_processes(monkeypatch, gpus=2)
+    text = (script.replace("/kaggle/input", str(base / "input")).replace("/kaggle/temp", str(base / "temp"))
+            .replace("/kaggle/working", str(base)))
+    exec(compile(text, "kernel.py", "exec"), {"__name__": "__main__"})
+    assert [env["CUDA_VISIBLE_DEVICES"] for _argv, env in workers] == ["0", "1"]
+    assert [argv[-2].split("/")[-3] for argv, _env in workers] == list(PAIR)      # each its own job
+    assert {env["JANUS_WORKER_CACHE"] for _argv, env in workers} == {str(base / "temp/janus/cache")}
+    assert {env["OMP_NUM_THREADS"] for _argv, env in workers} == {str(max(1, (os.cpu_count() or 2) // 2))}
+    for job in PAIR:
+        with zipfile.ZipFile(base / f"run-{job}.zip") as bundle:
+            assert bundle.namelist() == ["result.json", "worker.log"]
+            assert bundle.read("worker.log") == b"step 1/1\n"
+
+
+def test_on_one_gpu_the_pair_runs_one_after_the_other(tmp_path, monkeypatch):
+    datasets = {job: f"xenosians/janus-job-{job.lower()}" for job in PAIR}
+    script = kernel_script(PAIR[0], dataset=datasets[PAIR[0]], partners={PAIR[1]: datasets[PAIR[1]]})
+    base = tmp_path / "session"
+    for job in PAIR:
+        source = base / "input" / f"janus-job-{job.lower()}"
+        (source / "job").mkdir(parents=True)
+        (source / "job" / "job.json").write_text("{}")
+        (source / "package").mkdir()
+        (source / "package" / "requirements-worker.txt").write_text("peft==0.20.0\n")
+    workers = fake_kernel_processes(monkeypatch, gpus=1)
+    text = (script.replace("/kaggle/input", str(base / "input")).replace("/kaggle/temp", str(base / "temp"))
+            .replace("/kaggle/working", str(base)))
+    exec(compile(text, "kernel.py", "exec"), {"__name__": "__main__"})
+    assert [env["CUDA_VISIBLE_DEVICES"] for _argv, env in workers] == ["0", "0"]
+
+
+def test_a_shared_session_is_fetched_per_job_and_its_kernel_removed_once(tmp_path):
+    fake = FakeKaggle(output_files=[f"run-{job}.zip" for job in PAIR])
+    kaggle = worker(fake, tmp_path)
+    run = kaggle.fetch(PAIR[1], tmp_path / "back", kernel=PAIR[0])
+    assert json.loads((run / "result.json").read_text())["outcome"] == "trained"
+    listing = [body for method, body in fake.calls if method == "ListKernelSessionOutput"][-1]
+    assert listing["kernelSlug"] == "janus-train-account-20261119t000000z"
+    assert fake.downloads[-1].endswith(f"/run-{PAIR[1]}.zip")
+    kaggle.clean(PAIR[1], keep_result=True, kernel=PAIR[0])
+    assert fake.calls[-1] == ("DeleteDataset", {"ownerSlug": "xenosians",
+                                                "datasetSlug": "janus-job-operations-20261119t000000z"})
+    kaggle.remove_kernel(PAIR[0])
+    assert fake.calls[-1] == ("DeleteKernel", {"userName": "xenosians",
+                                               "kernelSlug": "janus-train-account-20261119t000000z"})
+    # A partner never takes the session's lone run.zip (a single job's output before per-job names).
+    with pytest.raises(TransportError):
+        worker(FakeKaggle(), tmp_path).fetch(PAIR[1], tmp_path / "other", kernel=PAIR[0])

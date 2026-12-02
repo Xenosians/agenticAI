@@ -750,6 +750,7 @@ class FakeRemote:
         self.root, self.states, self.result = Path(root), list(states), result
         self.calls, self.is_busy, self.unreachable = [], busy, unreachable
         self.lost, self.fetch_exit = lost, fetch_exit      # no result.json / the run cannot be fetched
+        self.partners, self.kernels = [], []        # Kaggle: jobs sharing a session, the kernel each fetch read
 
     def busy(self):
         from learning.worker_transport import TransportError
@@ -767,8 +768,9 @@ class FakeRemote:
         self.calls.append("send")
         self.job_id = job_id
 
-    def start(self, job_id):
+    def start(self, job_id, partners=()):
         self.calls.append("start")
+        self.partners.append(list(partners))
 
     def running(self, job_id):
         from learning.worker_transport import TransportError
@@ -778,12 +780,13 @@ class FakeRemote:
             raise TransportError("ssh failed on janus-trainer with exit code 255")
         return self.states.pop(0) if self.states else False
 
-    def fetch(self, job_id, destination):
+    def fetch(self, job_id, destination, kernel=None):
         from learning.worker.stages import fingerprint_directory
 
         from learning.worker_transport import TransportError
 
         self.calls.append("fetch")
+        self.kernels.append(kernel)
         if self.fetch_exit is not None:
             raise TransportError("fetching the result failed", returncode=self.fetch_exit)
         destination = Path(destination)
@@ -799,8 +802,11 @@ class FakeRemote:
         (destination / "result.json").write_text(json.dumps({"job_id": job_id} | result), encoding="utf-8")
         return destination
 
-    def clean(self, job_id, *, keep_result=False):
+    def clean(self, job_id, *, keep_result=False, kernel=None):
         self.calls.append(f"clean keep_result={keep_result}")
+
+    def remove_kernel(self, kernel):
+        self.calls.append(f"remove_kernel {kernel}")
 
 
 TRAINER = specialists_module.RemoteWorker(name="janus-trainer", kind="proxmox", device="cpu",
@@ -1077,6 +1083,71 @@ def test_kaggle_gets_nothing_while_its_weekly_gpu_hours_run_low(tmp_path, monkey
     asyncio.run(idle.tend_remote())                          # the trainer takes account
     assert asyncio.run(idle.tend_remote()) is None
     assert "send" not in kaggle.calls and [job["target"] for job in jobs] == ["account"]
+
+
+def with_two_for_kaggle(tmp_path, monkeypatch):
+    idle, jobs, trainer, kaggle = with_kaggle(tmp_path, monkeypatch)
+    idle.targets = [*idle.targets, dataclasses.replace(idle.targets[0], name="networking")]
+    sizes = {"account": 0.9, "operations": 7.2, "networking": 7.2}
+    idle.weights_gib = lambda target: sizes[target.name]
+    assert asyncio.run(idle.tend_remote()).reason == "janus-trainer"      # the trainer takes account
+    return idle, jobs, trainer, kaggle
+
+
+def test_two_specialists_only_kaggle_trains_share_one_kaggle_session(tmp_path, monkeypatch):
+    """Kaggle's session has two T4s; one job uses one. Two jobs per session train two specialists for the
+    quota one used (live 2 Dec 2026: 17.9 of the week's 30 GPU hours left)."""
+    idle, jobs, _trainer, kaggle = with_two_for_kaggle(tmp_path, monkeypatch)
+    result = asyncio.run(idle.tend_remote())
+    assert (result.outcome, result.reason) == ("dispatched", "kaggle")
+    assert kaggle.calls == ["busy", "install", "send", "send", "start"]
+    on_kaggle = [job for job in jobs if job["device"] == "cuda"]
+    assert [job["target"] for job in on_kaggle] == ["operations", "networking"]
+    assert all(job["settings"]["threads"] == 2 and job["base_by_reference"] for job in on_kaggle)  # 4 CPUs, shared
+    first, second = (idle.store.last(target) for target in idle.targets[1:])
+    assert first["worker"] == second["worker"] == "kaggle"
+    assert first["kernel"] == second["kernel"] == first["job_id"]           # one kernel, named after the first
+    assert kaggle.partners == [[second["job_id"]]]
+
+
+def test_a_shared_kaggle_session_is_collected_whole_and_its_kernel_removed_once(tmp_path, monkeypatch):
+    idle, _jobs, _trainer, kaggle = with_two_for_kaggle(tmp_path, monkeypatch)
+    asyncio.run(idle.tend_remote())                                         # both dispatched
+    first, second = (idle.store.last(target) for target in idle.targets[1:])
+    kaggle.states = [True]
+    assert asyncio.run(idle.tend_remote()) is None                          # the session still runs
+    kaggle.states = [False]
+    result = asyncio.run(idle.tend_remote())
+    assert result.outcome == "fetched"
+    assert kaggle.calls[-6:] == ["running", "fetch", "clean keep_result=True", "fetch", "clean keep_result=True",
+                                 f"remove_kernel {first['job_id']}"]
+    assert kaggle.kernels == [first["job_id"], first["job_id"]]
+    assert [idle.store.last(target)["outcome"] for target in idle.targets[1:]] == ["fetched", "fetched"]
+
+
+def test_a_single_kaggle_job_is_still_its_own_session(tmp_path, monkeypatch):
+    idle, _jobs, _trainer, kaggle = with_kaggle(tmp_path, monkeypatch)
+    asyncio.run(idle.tend_remote())
+    asyncio.run(idle.tend_remote())
+    record = idle.store.last(idle.targets[1])
+    assert kaggle.partners == [[]] and record["kernel"] == record["job_id"]
+    kaggle.states = [False]
+    asyncio.run(idle.tend_remote())
+    assert kaggle.calls[-4:] == ["running", "fetch", "clean keep_result=True", f"remove_kernel {record['job_id']}"]
+
+
+def test_a_kaggle_run_sent_before_shared_sessions_is_collected_as_before(tmp_path, monkeypatch):
+    """A record without a kernel (dispatched by the previous version) keeps its one-job collection."""
+    idle, _jobs, _trainer, kaggle = with_kaggle(tmp_path, monkeypatch)
+    asyncio.run(idle.tend_remote())
+    asyncio.run(idle.tend_remote())
+    target = idle.targets[1]
+    record = idle.store.last(target)
+    idle.store.record(target, **{key: value for key, value in record.items()
+                                 if key not in {"kernel", "attempted_at"}})
+    kaggle.states = [False]
+    asyncio.run(idle.tend_remote())
+    assert kaggle.calls[-3:] == ["running", "fetch", "clean keep_result=True"] and kaggle.kernels == [None]
 
 
 def test_the_kaggle_worker_file_and_its_private_token_file(tmp_path):

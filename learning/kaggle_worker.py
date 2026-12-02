@@ -49,49 +49,88 @@ def _slug(prefix: str, job_id: str) -> str:
     return slug
 
 
-def kernel_script(job_id: str, *, dataset: str) -> str:
-    """The kernel's whole text: find the job, install the worker's requirements, train, zip the run.
+MAX_SESSION_JOBS = 2          # Kaggle's GPU session has two T4s; a job uses one (owner decision 2)
 
-    Kaggle keeps an uploaded ``job.zip`` or unpacks it, so the script takes whichever the input holds. Kaggle's
-    own torch stays: it is built for the GPU driver there (a pinned PyPI torch may need a newer driver).
+
+def _session_jobs(job_id: str, partners) -> list[str]:
+    jobs = [job_id, *partners]
+    for job in jobs:
+        _slug("janus-job", job)
+    if len(set(jobs)) != len(jobs) or len(jobs) > MAX_SESSION_JOBS:
+        raise ValueError(f"a Kaggle session runs one to {MAX_SESSION_JOBS} different jobs")
+    return jobs
+
+
+def kernel_script(job_id: str, *, dataset: str, partners: dict[str, str] | None = None) -> str:
+    """The kernel's whole text: find each job, install the worker's requirements once, train, zip each run.
+
+    One session can run two jobs (``partners``: job id -> its dataset), each on its own T4 with half the CPU
+    threads; on a one-GPU session they run one after the other. Each run is zipped as ``run-<job id>.zip``
+    with the worker's own log. Kaggle keeps an uploaded ``job.zip`` or unpacks it, so the script takes
+    whichever the input holds. Kaggle's own torch stays: it is built for the GPU driver there (a pinned PyPI
+    torch may need a newer driver).
     """
-    _slug("janus-job", job_id)
-    slug = dataset.split("/", 1)[1]
+    jobs = _session_jobs(job_id, list(partners or {}))
+    datasets = {job_id: dataset, **(partners or {})}
+    slugs = {job: datasets[job].split("/", 1)[1] for job in jobs}
     lines = [
         "import os, re, shutil, subprocess, sys, zipfile",
-        "work = '/kaggle/temp/janus'",
-        "shutil.rmtree(work, ignore_errors=True)",
-        "os.makedirs(work)",
-        "for root, dirs, files in os.walk('/kaggle/input'):",
-        f"    if {slug!r} not in root:",
-        "        continue",
-        "    if 'job.zip' in files:",
-        "        zipfile.ZipFile(os.path.join(root, 'job.zip')).extractall(work)",
-        "    name = os.path.basename(root)",
-        "    wanted = (name == 'job' and 'job.json' in files) or (name == 'package' and 'requirements-worker.txt' in files)",
-        "    if wanted and not os.path.exists(os.path.join(work, name)):",
-        "        shutil.copytree(root, os.path.join(work, name))",
-        "assert os.path.isfile(work + '/job/job.json'), 'the job is not in the input'",
-        "lines = open(work + '/package/requirements-worker.txt').read().splitlines()",
+        "root = '/kaggle/temp/janus'",
+        "shutil.rmtree(root, ignore_errors=True)",
+        "os.makedirs(root)",
+        f"jobs = {[(job, slugs[job]) for job in jobs]!r}",
+        "for job, slug in jobs:",
+        "    work = os.path.join(root, job)",
+        "    os.makedirs(work)",
+        "    for folder, dirs, files in os.walk('/kaggle/input'):",
+        "        if slug not in folder:",
+        "            continue",
+        "        if 'job.zip' in files:",
+        "            zipfile.ZipFile(os.path.join(folder, 'job.zip')).extractall(work)",
+        "        name = os.path.basename(folder)",
+        "        wanted = (name == 'job' and 'job.json' in files) or (name == 'package' and 'requirements-worker.txt' in files)",
+        "        if wanted and not os.path.exists(os.path.join(work, name)):",
+        "            shutil.copytree(folder, os.path.join(work, name))",
+        "    assert os.path.isfile(work + '/job/job.json'), 'the job is not in the input: ' + job",
+        "first = os.path.join(root, jobs[0][0])",
+        "lines = open(first + '/package/requirements-worker.txt').read().splitlines()",
         "keep = [line for line in lines if line.strip() and not line.startswith('#')",
         "        and re.split(r'[=<>!~; ]', line.strip(), maxsplit=1)[0] != 'torch']",
-        "open(work + '/requirements-kaggle.txt', 'w').write('\\n'.join(keep) + '\\n')",
+        "open(root + '/requirements-kaggle.txt', 'w').write('\\n'.join(keep) + '\\n')",
         "subprocess.run([sys.executable, '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check',",
-        "                '-r', work + '/requirements-kaggle.txt'], check=True)",
-        "# Online only for what the job itself names: a base pinned to a public commit (the host admitted it).",
-        "environment = dict(os.environ, HF_HUB_OFFLINE='0', TRANSFORMERS_OFFLINE='0', HF_HUB_DISABLE_TELEMETRY='1',",
-        "                   PYTHONDONTWRITEBYTECODE='1', TOKENIZERS_PARALLELISM='false', PYTHONPATH=work + '/package',",
-        "                   PYTORCH_CUDA_ALLOC_CONF='expandable_segments:True')",
-        "code = subprocess.run([sys.executable, '-m', 'learning.worker.stages', work + '/job/job.json',",
-        "                       work + '/run'], cwd=work + '/package', env=environment).returncode",
-        "with zipfile.ZipFile('/kaggle/working/run.zip', 'w', zipfile.ZIP_DEFLATED) as bundle:",
-        "    for root, _dirs, files in os.walk(work + '/run'):",
-        "        for name in files:",
-        "            path = os.path.join(root, name)",
-        "            relative = os.path.relpath(path, work + '/run')",
-        "            if not relative.startswith(('cache', 'checkpoint-')):",
-        "                bundle.write(path, relative)",
-        "print('janus worker exit', code)",
+        "                '-r', root + '/requirements-kaggle.txt'], check=True)",
+        "listing = subprocess.run(['nvidia-smi', '-L'], capture_output=True, text=True).stdout",
+        "gpus = max(1, sum(1 for line in listing.splitlines() if line.startswith('GPU ')))",
+        "together = min(gpus, len(jobs))",
+        "threads = str(max(1, (os.cpu_count() or 2) // together))",
+        "# Online only for what each job itself names: a base pinned to a public commit (the host admitted it).",
+        "base = dict(os.environ, HF_HUB_OFFLINE='0', TRANSFORMERS_OFFLINE='0', HF_HUB_DISABLE_TELEMETRY='1',",
+        "            PYTHONDONTWRITEBYTECODE='1', TOKENIZERS_PARALLELISM='false', JANUS_WORKER_CACHE=root + '/cache',",
+        "            PYTORCH_CUDA_ALLOC_CONF='expandable_segments:True', OMP_NUM_THREADS=threads)",
+        "def launch(index, job):",
+        "    work = os.path.join(root, job)",
+        "    environment = dict(base, PYTHONPATH=work + '/package', CUDA_VISIBLE_DEVICES=str(index % gpus))",
+        "    log = open(work + '/worker.log', 'w')",
+        "    return subprocess.Popen([sys.executable, '-m', 'learning.worker.stages', work + '/job/job.json',",
+        "                             work + '/run'], cwd=work + '/package', env=environment, stdout=log,",
+        "                            stderr=subprocess.STDOUT), log",
+        "codes = {}",
+        "for start in range(0, len(jobs), together):",
+        "    batch = [(job, launch(index, job)) for index, (job, _slug) in enumerate(jobs[start:start + together])]",
+        "    for job, (process, log) in batch:",
+        "        codes[job] = process.wait()",
+        "        log.close()",
+        "for job, _slug in jobs:",
+        "    work = os.path.join(root, job)",
+        "    with zipfile.ZipFile('/kaggle/working/run-' + job + '.zip', 'w', zipfile.ZIP_DEFLATED) as bundle:",
+        "        for folder, _dirs, files in os.walk(work + '/run'):",
+        "            for name in files:",
+        "                path = os.path.join(folder, name)",
+        "                relative = os.path.relpath(path, work + '/run')",
+        "                if not relative.startswith(('cache', 'checkpoint-')):",
+        "                    bundle.write(path, relative)",
+        "        bundle.write(work + '/worker.log', 'worker.log')",
+        "    print('janus worker exit', job, codes[job])",
     ]
     return "\n".join(lines) + "\n"
 
@@ -219,13 +258,17 @@ class KaggleWorker:
         except (KaggleRefused, TransportError):
             pass                    # already gone, or removed on the next clean
 
-    def start(self, job_id: str) -> None:
-        dataset = f"{self.username}/{_slug('janus-job', job_id)}"
+    def start(self, job_id: str, partners=()) -> None:
+        """One GPU session (kernel) named after ``job_id``; ``partners`` are jobs sent before that share it."""
+        jobs = _session_jobs(job_id, list(partners))
+        datasets = {job: f"{self.username}/{_slug('janus-job', job)}" for job in jobs}
         kernel = _slug("janus-train", job_id)
+        text = kernel_script(job_id, dataset=datasets[job_id],
+                             partners={job: datasets[job] for job in jobs[1:]})
         saved = self._call("kernels.KernelsApiService", "SaveKernel", {
-            "slug": f"{self.username}/{kernel}", "newTitle": kernel, "text": kernel_script(job_id, dataset=dataset),
+            "slug": f"{self.username}/{kernel}", "newTitle": kernel, "text": text,
             "language": "python", "kernelType": "script", "isPrivate": True, "enableGpu": True,
-            "enableTpu": False, "enableInternet": True, "datasetDataSources": [dataset]})
+            "enableTpu": False, "enableInternet": True, "datasetDataSources": [datasets[job] for job in jobs]})
         if saved.get("error") or saved.get("invalidDatasetSources"):
             raise KaggleRefused("Kaggle refused the training kernel or its job dataset")
         self.started.add(job_id)
@@ -250,10 +293,13 @@ class KaggleWorker:
                    {"userName": self.username, "kernelSlug": _slug("janus-train", job_id)})
         self.started.discard(job_id)
 
-    def fetch(self, job_id: str, destination: Path) -> Path:
+    def fetch(self, job_id: str, destination: Path, kernel: str | None = None) -> Path:
+        """``job_id``'s run from the session (kernel) it ran in: its own, or the one it shared (``kernel``)."""
+        session = kernel or job_id
+        _slug("janus-job", job_id)
         try:
             listing = self._call("kernels.KernelsApiService", "ListKernelSessionOutput",
-                                 {"userName": self.username, "kernelSlug": _slug("janus-train", job_id)})
+                                 {"userName": self.username, "kernelSlug": _slug("janus-train", session)})
         except KaggleRefused:
             raise TransportError("the run is not on Kaggle", returncode=RSYNC_MISSING) from None
         files = {item.get("fileName"): item.get("url") for item in listing.get("files") or []
@@ -263,7 +309,8 @@ class KaggleWorker:
         destination.mkdir(parents=True)
         if listing.get("log"):
             (destination / "kaggle.log").write_text(str(listing["log"]), encoding="utf-8")
-        url = files.get("run.zip")
+        # A session's lone run.zip (a kernel from before per-job names) belongs to the job the kernel is named after.
+        url = files.get(f"run-{job_id}.zip") or (files.get("run.zip") if session == job_id else None)
         if not url:
             raise TransportError("the Kaggle run left no output", returncode=RSYNC_MISSING)
         try:
@@ -282,13 +329,19 @@ class KaggleWorker:
                 bundle.extract(member, destination)
         return destination
 
-    def clean(self, job_id: str, *, keep_result: bool = False) -> None:
-        """Remove the kernel and the job dataset; the fetched run is kept on this machine, not on Kaggle."""
-        self._remove("kernels.KernelsApiService", "DeleteKernel",
-                     {"userName": self.username, "kernelSlug": _slug("janus-train", job_id)})
+    def clean(self, job_id: str, *, keep_result: bool = False, kernel: str | None = None) -> None:
+        """Remove the job's dataset, and its kernel when the job had a session of its own; a shared session's
+        kernel is removed once, after its last job (``remove_kernel``). The fetched run stays on this machine."""
+        if kernel is None:
+            self.remove_kernel(job_id)
         self._remove("datasets.DatasetApiService", "DeleteDataset",
                      {"ownerSlug": self.username, "datasetSlug": _slug("janus-job", job_id)})
         self.started.discard(job_id)
+
+    def remove_kernel(self, kernel: str) -> None:
+        self._remove("kernels.KernelsApiService", "DeleteKernel",
+                     {"userName": self.username, "kernelSlug": _slug("janus-train", kernel)})
+        self.started.discard(kernel)
 
 
 def connect(*, token: str, package: Path | None = None, http=None,
