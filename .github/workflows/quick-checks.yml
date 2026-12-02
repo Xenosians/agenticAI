@@ -1,0 +1,47 @@
+name: quick-checks
+
+# Owner decision 2 Dec 2026 (answer 3): GitHub Actions runs the quick checks on every push and pull request;
+# the ci-build VM (Proxmox VM 102) runs the full suite with the real models. This lane needs no secrets,
+# no GPU and no model weights: CPU-only torch, the unit tests, a byte-compile of every module.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quick-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      CUDA_VISIBLE_DEVICES: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+            requirements-worker.txt
+      - name: Install (CPU-only torch, then the project's pins)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install -r requirements-dev.txt trl==1.12.0
+      - name: Byte-compile every module
+        run: python -m compileall -q -x '(^|/)\.' agent api config learning services subagents tools scripts
+      - name: Unit tests
+        run: python -m pytest -p no:cacheprovider -q tests/unit
