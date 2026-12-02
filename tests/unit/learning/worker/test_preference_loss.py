@@ -85,8 +85,12 @@ def test_the_answer_only_loss_gives_trls_gradients(tiny, tmp_path):
                           if parameter.requires_grad and parameter.grad is not None})
     trl_gradients, lean_gradients = gradients
     assert trl_gradients and trl_gradients.keys() == lean_gradients.keys()
+    # The two paths sum the same fp32 terms in a different order, so they agree to fp32 rounding of the
+    # largest gradient, not of each element: on GitHub's AVX2 runner one near-zero element differed by
+    # 6.6e-7 against gradients up to 0.93 (cosine 1.0), past an absolute 1e-7 that AVX-512 happened to meet.
+    scale = max(float(value.abs().max()) for value in trl_gradients.values())
     for name, value in trl_gradients.items():
-        assert torch.allclose(value, lean_gradients[name], rtol=1e-4, atol=1e-7), name
+        assert torch.allclose(value, lean_gradients[name], rtol=1e-4, atol=1e-5 * scale), name
 
 
 def test_no_forward_materialises_logits_for_prompt_positions(tiny, tmp_path):
