@@ -15,6 +15,12 @@ Boundaries, each enforced here and again by the Lua change guard (``principal = 
   config, network, snapshot or delete;
 - the owner's pause (the automation ledger) stops new starts; stopping always works;
 - every start, stop and failure goes into the automation ledger with its reason.
+
+Making room (owner answer 5, 3 Dec 2026: "VM 101 starts at boot and stays a lab VM. When CI or a scan needs room,
+Janus stops it and serves models from Blackhawk's verified cache meanwhile, then restarts it after"): only the VMs
+named in ``yields`` may be stopped for a lease, only when the node would then have room (never a VM Janus holds a
+lease on), and each is started again when the last lease that needed its room ends. Yielded VMs are saved with
+the leases, so a crashed process's successor restores them; a VM the owner stopped is never started by Janus.
 """
 from __future__ import annotations
 
@@ -49,28 +55,48 @@ def _now_text() -> str:
 
 
 class LabLeases:
-    def __init__(self, path: Path, *, service: Callable[[], Any], ledger, clock=time.time):
+    def __init__(self, path: Path, *, service: Callable[[], Any], ledger, clock=time.time,
+                 yields: tuple[int, ...] = (), sleep: Callable[[float], None] = time.sleep):
         self.path = Path(path)
         self.service = service
         self.ledger = ledger
         self.clock = clock
+        self.sleep = sleep
+        self.yields = tuple(int(vmid) for vmid in yields)
         self._lock = threading.RLock()
 
     # ---- saved leases --------------------------------------------------------------------------------------
 
-    def _load(self) -> dict[str, dict]:
+    def _read(self) -> dict:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
-        return {key: value for key, value in data.items() if isinstance(value, dict)} if isinstance(data, dict) \
-            else {}
+        return data if isinstance(data, dict) else {}
 
-    def _save(self, data: dict[str, dict]) -> None:
+    def _write(self, data: dict) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_name(f"{self.path.name}.{uuid.uuid4().hex}.tmp")
         temporary.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(temporary, self.path)
+
+    def _load(self) -> dict[str, dict]:
+        """The leases (one entry per lease id); the yielded VMs live under the reserved key ``_yielded``."""
+        return {key: value for key, value in self._read().items() if key != "_yielded" and isinstance(value, dict)}
+
+    def _save(self, data: dict[str, dict]) -> None:
+        self._write({**data, "_yielded": self.yielded()} if self.yielded() else dict(data))
+
+    def yielded(self) -> dict[str, dict]:
+        """The VMs Janus stopped to make room, by VMID (as text), each with the leases that needed the room."""
+        value = self._read().get("_yielded")
+        return {key: item for key, item in value.items() if isinstance(item, dict)} if isinstance(value, dict) else {}
+
+    def _save_yielded(self, yielded: dict[str, dict]) -> None:
+        data = self._load()
+        if yielded:
+            data["_yielded"] = yielded
+        self._write(data)
 
     def active(self) -> dict[int, dict]:
         """The leases Janus holds now, by VMID."""
@@ -133,17 +159,20 @@ class LabLeases:
                 raise LeaseRefused("already_running", f"{guest['name']} is {states.get(vmid)}; Janus leases "
                                    "only a stopped lab VM.")
             running = sum(1 for state in states.values() if state != "stopped")
-            if running >= MAX_LAB_RUNNING:
-                raise LeaseRefused("lab_full", f"{running} lab VMs run already; at most {MAX_LAB_RUNNING}.")
             memory = service.guest_config(guest["node"], vmid)["data"].get("memory_mib") or 0
-            if self._free_mib(service, guest["node"]) < memory + HEADROOM_MIB:
-                raise LeaseRefused("node_memory_low", f"{guest['node']} lacks the memory for {guest['name']}.")
+            made_room: list[int] = []
+            if running >= MAX_LAB_RUNNING or self._free_mib(service, guest["node"]) < memory + HEADROOM_MIB:
+                made_room = self._make_room(service, guests, states, guest, memory, purpose,
+                                            full=running >= MAX_LAB_RUNNING)
+                running = sum(1 for key, state in self._live_lab(service, guests).items()
+                              if state != "stopped" and key != vmid)
             arguments = {"node": guest["node"], "vmid": vmid, "expected_type": guest["type"],
                          "expected_name": guest["name"]}
             verdict = admit_change("proxmox_guest_start", arguments, owner=AUTOMATION_OWNER, phase="propose",
                                    changes_last_hour=0, principal="automation", lab_running=running,
                                    target=lambda: service.guest_placement(guest["node"], vmid))
             if verdict.get("allowed") is not True:
+                self._restore(made_room, reason="the lease that needed the room was refused")
                 raise LeaseRefused(str(verdict.get("code") or "guard_unavailable"),
                                    str(verdict.get("message") or "The change guard refused the start."))
             receipt = service.guest_power(guest["node"], vmid, "start", expected_type=guest["type"],
@@ -151,6 +180,7 @@ class LabLeases:
             if not receipt.get("ok"):
                 self.ledger.record("lab_vm_start_failed", subject=f"{vmid} {guest['name']}", reason=purpose,
                                    details={"status": receipt.get("status"), "vmid": vmid})
+                self._restore(made_room, reason=f"{guest['name']} did not start")
                 raise LeaseRefused("start_failed", f"{guest['name']} did not start: {receipt.get('error')}")
             lease = {"id": uuid.uuid4().hex[:12], "vmid": vmid, "node": guest["node"], "type": guest["type"],
                      "name": guest["name"], "purpose": str(purpose)[:200], "started_at": _now_text(),
@@ -158,6 +188,13 @@ class LabLeases:
             data = self._load()
             data[lease["id"]] = lease
             self._save(data)
+            # Every VM stopped for room (now or for an earlier lease still running) waits for this lease too.
+            yielded = self.yielded()
+            for entry in yielded.values():
+                entry["needed_by"] = sorted(set(entry.get("needed_by") or []) | {lease["id"]})
+                entry.pop("pending_until", None)
+            if yielded:
+                self._save_yielded(yielded)
             self.ledger.record("lab_vm_started", subject=f"{vmid} {guest['name']}", reason=purpose,
                                details={"vmid": vmid, "minutes": minutes, "lease": lease["id"]})
             return lease
@@ -194,7 +231,119 @@ class LabLeases:
         self._save(data)
         self.ledger.record("lab_vm_stopped", subject=f"{lease['vmid']} {lease['name']}", reason=reason,
                            details={"vmid": lease["vmid"], "lease": lease["id"], "how": how})
+        self._lease_ended(lease["id"])
         return True
+
+    # ---- making room ---------------------------------------------------------------------------------------
+
+    def _make_room(self, service, guests: list[dict], states: dict[int, str], guest: dict, memory: int,
+                   purpose: str, *, full: bool) -> list[int]:
+        """Stop the owner-named yielding VMs (running, not leased) when that gives the lease its slot and its
+        memory; otherwise refuse as before (``lab_full`` / ``node_memory_low``) and stop nothing."""
+        held = set(self.active())
+        candidates = [row for row in guests if row.get("vmid") in self.yields and row.get("vmid") != guest["vmid"]
+                      and states.get(row.get("vmid")) == "running" and row.get("vmid") not in held]
+        refusal = (LeaseRefused("lab_full", f"{MAX_LAB_RUNNING} lab VMs run already; at most {MAX_LAB_RUNNING}.")
+                   if full else
+                   LeaseRefused("node_memory_low", f"{guest['node']} lacks the memory for {guest['name']}."))
+        # The configured maximum bounds what a VM costs the host; the real figure is checked after the stop.
+        reclaim = sum(float(service.guest_config(row["node"], row["vmid"])["data"].get("memory_mib") or 0)
+                      for row in candidates)
+        if not candidates or self._free_mib(service, guest["node"]) + reclaim < memory + HEADROOM_MIB:
+            raise refusal
+        stopped = []
+        for row in candidates:
+            verdict = admit_change("proxmox_guest_shutdown", {"node": row["node"], "vmid": row["vmid"],
+                                                              "expected_type": row["type"],
+                                                              "expected_name": row["name"]},
+                                   owner=AUTOMATION_OWNER, phase="propose", changes_last_hour=0,
+                                   principal="automation",
+                                   lab_running=sum(1 for state in states.values() if state != "stopped"),
+                                   target=lambda row=row: service.guest_placement(row["node"], row["vmid"]))
+            receipt = ({"ok": False, "status": str(verdict.get("code"))} if verdict.get("allowed") is not True else
+                       service.guest_power(row["node"], row["vmid"], "shutdown", expected_type=row["type"],
+                                           expected_name=row["name"]))
+            if not receipt.get("ok"):
+                self.ledger.record("lab_vm_yield_failed", subject=f"{row['vmid']} {row['name']}",
+                                   reason=f"room for {guest['name']}: {purpose}"[:300],
+                                   details={"status": receipt.get("status"), "vmid": row["vmid"]})
+                self._restore(stopped, reason="the room could not be made")
+                raise LeaseRefused("yield_failed", f"{row['name']} could not be stopped to make room.")
+            stopped.append(row["vmid"])
+            yielded = self.yielded()
+            # "pending_until": another process's watchdog must not restart it before this lease is saved.
+            yielded[str(row["vmid"])] = {"vmid": row["vmid"], "node": row["node"], "type": row["type"],
+                                         "name": row["name"], "needed_by": [], "stopped_at": _now_text(),
+                                         "pending_until": self.clock() + 900}
+            self._save_yielded(yielded)
+            self.ledger.record("lab_vm_yielded", subject=f"{row['vmid']} {row['name']}",
+                               reason=f"room for {guest['name']}: {purpose}"[:300],
+                               details={"vmid": row["vmid"], "for": guest["vmid"]})
+        # Proxmox's node reading follows a stop by a few seconds (its status daemon); wait up to 30 s for it.
+        for attempt in range(7):
+            if self._free_mib(service, guest["node"]) >= memory + HEADROOM_MIB:
+                return stopped
+            if attempt < 6:
+                self.sleep(5)
+        self._restore(stopped, reason="stopping it did not free enough memory")
+        raise LeaseRefused("node_memory_low", f"{guest['node']} lacks the memory for {guest['name']}.")
+
+    def _lease_ended(self, lease_id: str) -> None:
+        yielded = self.yielded()
+        done = []
+        for key, entry in yielded.items():
+            entry["needed_by"] = [item for item in entry.get("needed_by") or [] if item != lease_id]
+            if not entry["needed_by"] and float(entry.get("pending_until") or 0) <= self.clock():
+                done.append(int(entry["vmid"]))
+        self._save_yielded(yielded)
+        self._restore(done, reason="the lab work that needed its room finished")
+
+    def _restore(self, vmids: list[int], *, reason: str) -> None:
+        """Start again the yielded VMs named; never blocked by the owner's pause (it undoes Janus's own stop)."""
+        if not vmids:
+            return
+        yielded = self.yielded()
+        for vmid in vmids:
+            entry = yielded.get(str(vmid))
+            if entry is None:
+                continue
+            try:
+                with self._proxmox() as service:
+                    running = sum(1 for state in self._live_lab(service, self._guests(service)).values()
+                                  if state != "stopped")
+                    verdict = admit_change("proxmox_guest_start", {"node": entry["node"], "vmid": vmid,
+                                                                   "expected_type": entry["type"],
+                                                                   "expected_name": entry["name"]},
+                                           owner=AUTOMATION_OWNER, phase="propose", changes_last_hour=0,
+                                           principal="automation", lab_running=running,
+                                           target=lambda: service.guest_placement(entry["node"], vmid))
+                    receipt = ({"ok": False, "status": str(verdict.get("code"))}
+                               if verdict.get("allowed") is not True else
+                               service.guest_power(entry["node"], vmid, "start", expected_type=entry["type"],
+                                                   expected_name=entry["name"]))
+            except LeaseRefused:
+                receipt = {"ok": False, "status": "proxmox_unavailable"}
+            if receipt.get("ok") or receipt.get("status") == "conflict":
+                yielded.pop(str(vmid), None)
+                self._save_yielded(yielded)
+                self.ledger.record("lab_vm_restored", subject=f"{vmid} {entry['name']}", reason=reason,
+                                   details={"vmid": vmid, "how": "started" if receipt.get("ok") else "already_running"})
+            else:
+                self.ledger.record("lab_vm_restore_failed", subject=f"{vmid} {entry['name']}", reason=reason,
+                                   details={"vmid": vmid, "status": receipt.get("status")})
+
+    def restore_yielded(self) -> list[int]:
+        """Start every yielded VM no held lease still needs (the watchdog and a restarted process call this)."""
+        with self._lock:
+            held = {lease["id"] for lease in self._load().values()}
+            yielded = self.yielded()
+            for entry in yielded.values():
+                entry["needed_by"] = [item for item in entry.get("needed_by") or [] if item in held]
+            self._save_yielded(yielded)
+            free = [int(entry["vmid"]) for entry in yielded.values()
+                    if not entry["needed_by"] and float(entry.get("pending_until") or 0) <= self.clock()]
+            self._restore(free, reason="no lab work needs its room any more")
+            return free
 
     @contextmanager
     def lease(self, vmid: int, *, purpose: str, minutes: int) -> Iterator[dict]:
@@ -215,6 +364,7 @@ class LabLeases:
                 if self.clock() >= float(lease.get("deadline") or 0) and \
                         self._stop(lease, f"lease expired ({lease.get('purpose')})"):
                     stopped.append(int(lease["vmid"]))
+            self.restore_yielded()
         return stopped
 
     def stop_left_running(self) -> list[int]:
@@ -224,4 +374,5 @@ class LabLeases:
             for lease in list(self._load().values()):
                 if self._stop(lease, "left running by a previous run of Janus"):
                     stopped.append(int(lease["vmid"]))
+            self.restore_yielded()
         return stopped

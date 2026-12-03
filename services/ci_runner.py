@@ -219,23 +219,31 @@ class CiRunner:
             return []
         results = []
         try:
-            reachable = self._wait_for_ssh()
+            unreachable = self._wait_for_ssh()
             for repository, sha in pending:
-                results.append(self._run_one(repository, sha) if reachable else
-                               self._result(repository, sha, "error", ["the ci-build VM did not answer SSH"]))
+                results.append(self._run_one(repository, sha) if unreachable is None else
+                               self._result(repository, sha, "error", [unreachable]))
         finally:
             self.leases.release(lease["id"], reason=f"CI finished: {subjects}")
         return results
 
-    def _wait_for_ssh(self) -> bool:
+    def _wait_for_ssh(self) -> str | None:
+        """None once the VM answers; otherwise why not, in words the owner can act on.
+
+        A changed host key or a refused key will not fix itself while the VM boots, so the wait ends at once
+        (live 3 Dec 2026: a regenerated host key was retried for 5 minutes each hour and reported as "did not
+        answer SSH" for four hours)."""
         waited = 0.0
         while waited <= SSH_WAIT_SECONDS:
-            code, _out, _err = self.remote("true", timeout=30)
+            code, _out, err = self.remote("true", timeout=30)
             if code == 0:
-                return True
+                return None
+            refusal = ssh_refusal(err)
+            if refusal is not None:
+                return refusal
             self.sleep(5)
             waited += 5
-        return False
+        return "the ci-build VM did not answer SSH"
 
     def _run_one(self, repository: Repository, sha: str) -> dict:
         started = time.monotonic()
@@ -277,6 +285,15 @@ class CiRunner:
         if outcome == "failed":
             self.report(result)
         return result
+
+
+def ssh_refusal(stderr: str) -> str | None:
+    """The reason an SSH attempt can never succeed as things stand, or None when retrying may help."""
+    if "REMOTE HOST IDENTIFICATION HAS CHANGED" in stderr or "Host key verification failed" in stderr:
+        return "the ci-build VM's SSH host key changed; it is not trusted until it is pinned again"
+    if "Permission denied" in stderr:
+        return "the ci-build VM refused Janus's key"
+    return None
 
 
 def github_head(name: str, *, branch: str = "main", timeout: float = 30.0) -> str:

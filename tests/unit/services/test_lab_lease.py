@@ -287,3 +287,152 @@ def test_an_unreadable_lab_vm_state_counts_as_running(lab, monkeypatch):
     with pytest.raises(LeaseRefused) as refused:
         leases.acquire(104, purpose="b", minutes=30)
     assert refused.value.code == "lab_full"
+
+
+# ---- making room (owner answer 5, 3 Dec 2026: "VM 101 starts at boot and stays a lab VM. When CI or a scan needs
+# room, Janus stops it and serves models from Blackhawk's verified cache meanwhile, then restarts it after") -------
+
+def room_lab(tmp_path, *, free_gib, running=(101,)):
+    proxmox, clock = Proxmox(free_gib=free_gib, running=running), Clock()
+    proxmox.guests[101]["memory_mib"] = 1024              # live: VM 101 runs with 1 GiB
+    # Live hummingbird: stopping VM 101 frees its memory; the fake models that.
+    real_power = proxmox.guest_power
+
+    def power(node, vmid, action, *, expected_type, expected_name):
+        before = proxmox.guests[vmid]["status"]
+        receipt = real_power(node, vmid, action, expected_type=expected_type, expected_name=expected_name)
+        after = proxmox.guests[vmid]["status"]
+        if receipt.get("ok") and before != after:
+            proxmox.free_gib += (1 if after == "stopped" else -1) * proxmox.guests[vmid]["memory_mib"] / 1024
+        return receipt
+
+    proxmox.guest_power = power
+    ledger = AutomationLedger(tmp_path / "automation")
+    leases = LabLeases(tmp_path / "leases.json", service=lambda: proxmox, ledger=ledger, clock=clock,
+                       yields=(101,))
+    return leases, proxmox, ledger, clock
+
+
+def test_a_lease_that_does_not_fit_stops_the_yielding_vm_and_restarts_it_after(tmp_path):
+    leases, proxmox, ledger, _clock = room_lab(tmp_path, free_gib=2.45)     # live: 2,510 MiB free
+    lease = leases.acquire(102, purpose="CI: ai abc", minutes=30)
+    assert proxmox.guests[101]["status"] == "stopped" and proxmox.guests[102]["status"] == "running"
+    assert proxmox.calls == [("shutdown", 101), ("start", 102)]
+    actions = [row["action"] for row in reversed(ledger.recent())]
+    assert actions == ["lab_vm_yielded", "lab_vm_started"]
+    assert "CI: ai abc" in ledger.recent()[1]["reason"]
+    leases.release(lease["id"])
+    assert proxmox.guests[102]["status"] == "stopped" and proxmox.guests[101]["status"] == "running"
+    assert proxmox.calls[-2:] == [("shutdown", 102), ("start", 101)]
+    assert [row["action"] for row in ledger.recent()[:2]] == ["lab_vm_restored", "lab_vm_stopped"]
+    assert leases.active() == {} and leases.yielded() == {}
+
+
+def test_a_lease_that_fits_leaves_the_yielding_vm_running(tmp_path):
+    leases, proxmox, _ledger, _clock = room_lab(tmp_path, free_gib=4.0)
+    lease = leases.acquire(102, purpose="x", minutes=30)
+    assert proxmox.guests[101]["status"] == "running" and proxmox.calls == [("start", 102)]
+    leases.release(lease["id"])
+    assert proxmox.calls == [("start", 102), ("shutdown", 102)]
+
+
+def test_the_yielding_vm_comes_back_only_when_the_last_lease_that_needed_room_ends(tmp_path):
+    leases, proxmox, _ledger, _clock = room_lab(tmp_path, free_gib=2.45)
+    first = leases.acquire(102, purpose="scan target", minutes=30)
+    # A running VM costs the real node far less than its maximum (ballooning: VM 102 measured 780 MiB of 2 GiB),
+    # so Kali fits beside it once VM 101 is stopped; the fake charges the maximum, so it is given that memory back.
+    proxmox.free_gib += 1.3
+    second = leases.acquire(104, purpose="scan from Kali", minutes=30)
+    leases.release(first["id"])
+    assert proxmox.guests[101]["status"] == "stopped"                         # Kali was admitted on that room
+    leases.release(second["id"])
+    assert proxmox.guests[101]["status"] == "running"
+
+
+def test_a_full_lab_gives_its_slot_too(tmp_path):
+    """Two lab VMs run (VM 101 and one the owner started): the third slot comes from the yielding VM."""
+    leases, proxmox, ledger, _clock = room_lab(tmp_path, free_gib=8.0, running=(101, 103))
+    lease = leases.acquire(102, purpose="CI", minutes=30)
+    assert [proxmox.guests[vmid]["status"] for vmid in (101, 102, 103)] == ["stopped", "running", "running"]
+    leases.release(lease["id"])
+    assert [proxmox.guests[vmid]["status"] for vmid in (101, 102, 103)] == ["running", "stopped", "running"]
+    assert ledger.recent()[0]["action"] == "lab_vm_restored"
+
+
+def test_a_room_another_process_is_still_using_is_not_restored_early(tmp_path):
+    """A yield whose lease is not saved yet (another process is mid-acquire) waits for that lease."""
+    leases, proxmox, ledger, clock = room_lab(tmp_path, free_gib=2.45)
+    leases._save_yielded({"101": {"vmid": 101, "node": NODE, "type": "qemu", "name": "janus-ai-server",
+                                  "needed_by": [], "pending_until": clock.now + 900}})
+    proxmox.guests[101]["status"] = "stopped"
+    assert leases.restore_yielded() == [] and proxmox.guests[101]["status"] == "stopped"
+    clock.now += 901                                                          # that acquire never finished
+    assert leases.restore_yielded() == [101] and proxmox.guests[101]["status"] == "running"
+
+
+def test_room_is_made_only_from_the_owner_named_vm_and_never_when_it_would_not_be_enough(tmp_path):
+    leases, proxmox, _ledger, _clock = room_lab(tmp_path, free_gib=0.9)     # 0.9 + 1 GiB < 2 GiB + headroom
+    with pytest.raises(LeaseRefused) as refused:
+        leases.acquire(102, purpose="x", minutes=30)
+    assert refused.value.code == "node_memory_low"
+    assert proxmox.calls == [] and proxmox.guests[101]["status"] == "running"
+
+
+def test_a_vm_janus_holds_a_lease_on_is_never_stopped_to_make_room(tmp_path):
+    leases, proxmox, _ledger, _clock = room_lab(tmp_path, free_gib=4.0, running=())
+    leases.acquire(101, purpose="owner-queued work on the ai-server", minutes=30)
+    proxmox.free_gib = 1.0
+    with pytest.raises(LeaseRefused) as refused:
+        leases.acquire(102, purpose="x", minutes=30)
+    assert refused.value.code == "node_memory_low"
+    assert proxmox.guests[101]["status"] == "running"
+
+
+def test_paused_automation_neither_yields_nor_starts_but_still_restores(tmp_path):
+    leases, proxmox, ledger, _clock = room_lab(tmp_path, free_gib=2.45)
+    lease = leases.acquire(102, purpose="x", minutes=30)
+    ledger.pause(by="owner", reason="test")
+    leases.release(lease["id"])
+    assert proxmox.guests[101]["status"] == "running"                         # restoring is never blocked
+
+
+def test_a_failed_yield_starts_nothing(tmp_path):
+    leases, proxmox, ledger, _clock = room_lab(tmp_path, free_gib=2.45)
+    proxmox.fail = {"shutdown", "force_stop"}
+    with pytest.raises(LeaseRefused) as refused:
+        leases.acquire(102, purpose="x", minutes=30)
+    assert refused.value.code == "yield_failed"
+    assert proxmox.guests[102]["status"] == "stopped" and leases.yielded() == {}
+    assert ledger.recent()[0]["action"] == "lab_vm_yield_failed"
+
+
+def test_a_start_that_fails_after_a_yield_restores_the_yielding_vm(tmp_path):
+    leases, proxmox, _ledger, _clock = room_lab(tmp_path, free_gib=2.45)
+    real_power = proxmox.guest_power
+
+    def power(node, vmid, action, *, expected_type, expected_name):
+        if (vmid, action) == (102, "start"):
+            return {"ok": False, "status": "failed", "error": "refused", "vmid": vmid, "action": action}
+        return real_power(node, vmid, action, expected_type=expected_type, expected_name=expected_name)
+
+    proxmox.guest_power = power
+    with pytest.raises(LeaseRefused) as refused:
+        leases.acquire(102, purpose="x", minutes=30)
+    assert refused.value.code == "start_failed"
+    assert proxmox.guests[101]["status"] == "running" and leases.yielded() == {}
+
+
+def test_after_a_crash_the_yielded_vm_is_restored_at_startup(tmp_path):
+    leases, proxmox, ledger, clock = room_lab(tmp_path, free_gib=2.45)
+    leases.acquire(102, purpose="x", minutes=30)
+    again = LabLeases(tmp_path / "leases.json", service=lambda: proxmox, ledger=ledger, clock=clock, yields=(101,))
+    assert again.stop_left_running() == [102]
+    assert proxmox.guests[101]["status"] == "running" and again.yielded() == {}
+
+
+def test_a_yielding_vm_the_owner_stopped_is_not_started_by_janus(tmp_path):
+    leases, proxmox, _ledger, _clock = room_lab(tmp_path, free_gib=4.0, running=())
+    lease = leases.acquire(102, purpose="x", minutes=30)
+    leases.release(lease["id"])
+    assert proxmox.guests[101]["status"] == "stopped"
+    assert ("start", 101) not in proxmox.calls

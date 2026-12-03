@@ -212,3 +212,53 @@ def test_an_unreadable_head_raises_so_the_repository_is_skipped(monkeypatch):
     monkeypatch.setattr(ci_runner.subprocess, "run", lambda argv, **kwargs: Failed())
     with pytest.raises(OSError):
         ci_runner.github_head("Xenosians/agenticAI")
+
+
+# ---- why SSH failed (live 3 Dec 2026: a changed host key was reported as "did not answer SSH" for 4 hours) ---
+
+class Refusing:
+    """The VM answers, but SSH refuses with the given error text on every probe."""
+
+    def __init__(self, stderr):
+        self.stderr, self.commands = stderr, []
+
+    def __call__(self, command, *, timeout):
+        self.commands.append(command)
+        return 255, "", self.stderr
+
+
+CHANGED_KEY = ("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n"
+               "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n"
+               "Host key verification failed.")
+
+
+def test_a_changed_host_key_is_reported_as_such_and_stops_waiting_at_once(tmp_path):
+    ledger = AutomationLedger(tmp_path / "automation")
+    leases, vm = Leases(), Refusing(CHANGED_KEY)
+    ci = CiRunner(tmp_path / "ci", repositories=[AI], leases=leases, ledger=ledger,
+                  head=lambda name: SHA, remote=vm, sleep=lambda seconds: None)
+    [result] = ci.run_pending()
+    assert result["outcome"] == "error"
+    assert result["failures"] == ["the ci-build VM's SSH host key changed; it is not trusted until it is pinned again"]
+    assert len(vm.commands) <= 2                       # not 60 probes against a key that will never match
+    assert leases.released == ["lease0"]
+    row = ledger.recent()[0]
+    assert row["action"] == "ci_error" and "host key changed" in row["reason"]
+
+
+def test_an_unanswering_vm_is_still_reported_as_not_answering(tmp_path):
+    ledger = AutomationLedger(tmp_path / "automation")
+    vm = Refusing("ssh: connect to host 10.77.0.101 port 22: Connection timed out")
+    ci = CiRunner(tmp_path / "ci", repositories=[AI], leases=Leases(), ledger=ledger,
+                  head=lambda name: SHA, remote=vm, sleep=lambda seconds: None)
+    [result] = ci.run_pending()
+    assert result["failures"] == ["the ci-build VM did not answer SSH"]
+
+
+def test_a_refused_login_is_reported_as_refused(tmp_path):
+    ledger = AutomationLedger(tmp_path / "automation")
+    vm = Refusing("ubuntu@10.77.0.101: Permission denied (publickey).")
+    ci = CiRunner(tmp_path / "ci", repositories=[AI], leases=Leases(), ledger=ledger,
+                  head=lambda name: SHA, remote=vm, sleep=lambda seconds: None)
+    [result] = ci.run_pending()
+    assert result["failures"] == ["the ci-build VM refused Janus's key"]

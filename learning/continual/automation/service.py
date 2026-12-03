@@ -124,6 +124,15 @@ CI_LIVE_DIRECTORY = Path.home() / ".config" / "janus-live"
 CI_KEY = CI_LIVE_DIRECTORY / "janus-vm_ed25519"
 CI_KNOWN_HOSTS = CI_LIVE_DIRECTORY / "janus-ci-build_known_hosts"
 CI_HOST = "10.77.0.101"
+# Lab VMs Janus may stop to make room for a lease and restarts after (owner answer 5, 3 Dec 2026): VM 101, the
+# Fedora model store. Serving keeps working from Blackhawk's verified cache (local manifest receipts).
+LAB_YIELDING_VMS = (101,)
+
+# Scheduled non-destructive lab scans from the Kali VM (owner, 1 Dec 2026; answer 2, 3 Dec): one target lab VM per
+# pass, in turn, every SCAN_SECONDS, only when idle. Findings go to Janus's own list (services/lab_scan.py).
+SCAN_SECONDS = 8 * 3600.0
+SCAN_TARGETS = (101, 102, 103)
+KALI_KNOWN_HOSTS = CI_LIVE_DIRECTORY / "janus-pentest_known_hosts"
 # One pass starts no new file after this long, so training and other idle work get their turn.
 MODEL_SYNC_BUDGET_SECONDS = 600.0
 
@@ -248,10 +257,16 @@ class ContinualAutomationService:
             self.ledger.directory / "lab-leases.json",
             service=lab_proxmox_service,
             ledger=self.ledger,
+            # Owner answer 5, 3 Dec 2026: the Fedora model store (VM 101) runs at boot and yields its room to CI
+            # and scans; models are served from Blackhawk's verified cache meanwhile.
+            yields=LAB_YIELDING_VMS,
         )
         self._lab_cleanup_done = False
         self.ci_runner = self._build_ci_runner()
         self._next_ci = 0.0
+        self.lab_scanner = self._build_lab_scanner()
+        self._next_scan = 0.0
+        self._scan_turn = 0
         self._latest_specialist_cycle: dict | None = None
         self._latest_remote_dispatch: dict | None = None
         # Every local model kept on Proxmox (owner, 2 Dec 2026): the last sync and when to look again.
@@ -406,6 +421,8 @@ class ContinualAutomationService:
                 "hub_training": self.settings.hub_training,
             },
             "latest_specialist_cycle": self._latest_specialist_cycle,
+            # Janus's own lab findings (owner answer 2, 3 Dec 2026): counts by status.
+            "lab_findings": self._finding_counts(),
             # What Janus did on its own, newest first, and whether the owner paused it.
             "automation": {
                 "paused": self.ledger.paused(),
@@ -1190,6 +1207,39 @@ class ContinualAutomationService:
             remote=ssh_remote(host=CI_HOST, user="ubuntu", key=CI_KEY, known_hosts=CI_KNOWN_HOSTS),
         )
 
+    def _build_lab_scanner(
+        self,
+    ):
+        """The lab scanner, only when the Kali VM's key and pinned host key exist on this machine."""
+        if not (CI_KEY.is_file() and KALI_KNOWN_HOSTS.is_file()):
+            return None
+        from services.lab_scan import LabScanner, kali_remote
+
+        return LabScanner(
+            self.ledger.directory.parent / "scans",
+            leases=self.lab_leases,
+            ledger=self.ledger,
+            kali=kali_remote(key=CI_KEY, known_hosts=KALI_KNOWN_HOSTS),
+        )
+
+    async def _scheduled_scan(
+        self,
+    ) -> dict | None:
+        """Scan the next lab VM in turn from the Kali VM, every SCAN_SECONDS, only when idle."""
+        now = time.monotonic()
+        if self.lab_scanner is None or now < self._next_scan or self.runtime.active_jobs:
+            return None
+        self._next_scan = now + SCAN_SECONDS
+        target = SCAN_TARGETS[self._scan_turn % len(SCAN_TARGETS)]
+        self._scan_turn += 1
+        try:
+            result = await asyncio.to_thread(self.lab_scanner.scan, target)
+        except Exception as exc:
+            print(f"[CONTINUAL] scheduled lab scan failed error={type(exc).__name__}: {str(exc)[:200]}")
+            return None
+        print(f"[CONTINUAL] scheduled lab scan target={target} outcome={result.get('outcome')}")
+        return result
+
     async def _scheduled_ci(
         self,
     ) -> list[dict] | None:
@@ -1221,6 +1271,15 @@ class ContinualAutomationService:
             await asyncio.to_thread(self.lab_leases.enforce)
         except Exception as exc:
             print(f"[CONTINUAL] lab lease watchdog failed error={type(exc).__name__}: {str(exc)[:200]}")
+
+    def _finding_counts(
+        self,
+    ) -> dict:
+        if self.lab_scanner is None:
+            return {"open": 0, "resolved": 0}
+        findings = self.lab_scanner.findings()
+        return {"open": sum(1 for finding in findings if finding.get("status") == "open"),
+                "resolved": sum(1 for finding in findings if finding.get("status") == "resolved")}
 
     def _record_specialist_result(
         self,
@@ -1317,6 +1376,7 @@ class ContinualAutomationService:
             return None
         self._scheduled_crawl()
         await self._scheduled_ci()
+        await self._scheduled_scan()
 
         if not self.settings.auto_train:
             # Collection-only mode: evidence remains pending and no cycle

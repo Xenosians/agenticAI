@@ -345,3 +345,68 @@ def test_without_a_pinned_ci_vm_key_there_is_no_ci_runner(tmp_path, monkeypatch)
     monkeypatch.setattr(service_module, "CI_KNOWN_HOSTS", tmp_path / "missing_known_hosts")
     service, _runtime, _specialists = build(tmp_path, monkeypatch)
     assert service.ci_runner is None
+
+
+# ---- scheduled lab scans (owner decision 1 Dec 2026; answer 2, 3 Dec) -------------------------------------
+
+class Scans:
+    def __init__(self):
+        self.targets = []
+
+    def scan(self, vmid):
+        self.targets.append(vmid)
+        return {"outcome": "done", "target_vmid": vmid, "new_findings": 0}
+
+    def findings(self):
+        return [{"fingerprint": "f1", "status": "open", "title": "ssh open on port 22"}]
+
+
+def test_lab_scans_run_one_target_per_pass_in_turn_only_when_idle(tmp_path, monkeypatch):
+    import asyncio
+
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    service, runtime, _specialists = build(tmp_path, monkeypatch)
+    monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: [])
+    service.ci_runner = None
+    scans = Scans()
+    service.lab_scanner = scans
+    clock = [1000.0]
+    monkeypatch.setattr(service_module.time, "monotonic", lambda: clock[0])
+    service._last_activity = -10**6
+    asyncio.run(service.run_cycle())
+    assert scans.targets == [101]
+    asyncio.run(service.run_cycle())                      # not again before the interval
+    assert scans.targets == [101]
+    clock[0] += service_module.SCAN_SECONDS + 1
+    runtime.active_jobs = {"job": object()}
+    asyncio.run(service.run_cycle())
+    assert scans.targets == [101]
+    runtime.active_jobs = {}
+    asyncio.run(service.run_cycle())
+    assert scans.targets == [101, 102]
+    clock[0] += service_module.SCAN_SECONDS + 1
+    service.ledger.pause(by="alice", reason="test")
+    asyncio.run(service.run_cycle())
+    assert scans.targets == [101, 102]
+    status = service.status()
+    assert status["lab_findings"]["open"] == 1
+
+
+def test_without_a_pinned_kali_key_there_is_no_scanner(tmp_path, monkeypatch):
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    monkeypatch.setattr(service_module, "KALI_KNOWN_HOSTS", tmp_path / "missing")
+    service, _runtime, _specialists = build(tmp_path, monkeypatch)
+    assert service.lab_scanner is None
+
+
+
+def test_the_controllers_lab_leases_may_make_room_only_from_the_fedora_store_vm(tmp_path, monkeypatch):
+    """Owner answer 5, 3 Dec 2026: VM 101 yields its room to CI and scans; no other VM is ever stopped for room."""
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    service, _runtime, _specialists = build(tmp_path, monkeypatch)
+    assert service.lab_leases.yields == (101,)
