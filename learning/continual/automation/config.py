@@ -149,9 +149,9 @@ class ContinualAutomationSettings(BaseModel):
     # trainer (the 3B ones) train there. None keeps them untrained.
     kaggle_worker_file: Path | None = None
 
-    # The model store on Proxmox (janus-data, owner 2 Dec 2026: every local model kept on Proxmox): a 0600
-    # file naming the store's tailnet HTTPS endpoint, bucket and key pair (learning/model_store.py). With it,
-    # every local model folder, current and future, is copied there in idle time. None syncs nothing.
+    # The shared tailnet model store. JANUS_MODEL_STORE_FILE is the primary path
+    # used by both runtime fetches and idle automation uploads; the former
+    # CONTINUAL_MODEL_STORE_FILE remains a compatibility fallback.
     model_store_file: Path | None = None
 
     # Keep the previous physical runtime location for backward-compatible
@@ -322,6 +322,21 @@ class ContinualAutomationSettings(BaseModel):
             "CONTINUAL_AUTONOMOUS_MODE",
             base.autonomous_mode,
         )
+
+        model_store_file = (
+            os.getenv("JANUS_MODEL_STORE_FILE")
+            or os.getenv("CONTINUAL_MODEL_STORE_FILE")
+        )
+        if not model_store_file:
+            from dotenv import dotenv_values
+
+            from learning.paths import REPOSITORY_ROOT
+
+            dot_env = dotenv_values(REPOSITORY_ROOT / ".env")
+            model_store_file = (
+                dot_env.get("JANUS_MODEL_STORE_FILE")
+                or dot_env.get("CONTINUAL_MODEL_STORE_FILE")
+            )
 
         recipe = AdaptiveRecipe(
             learning_rate=float(
@@ -571,8 +586,8 @@ class ContinualAutomationSettings(BaseModel):
             ),
 
             model_store_file=(
-                Path(os.environ["CONTINUAL_MODEL_STORE_FILE"])
-                if os.getenv("CONTINUAL_MODEL_STORE_FILE")
+                Path(model_store_file)
+                if model_store_file
                 else None
             ),
 

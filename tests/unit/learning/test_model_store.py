@@ -221,7 +221,7 @@ def test_verify_reads_every_blob_back_and_compares_the_hashes(tmp_path):
     folder = model_folder(tmp_path, "Qwen3-0.6B", {"model.safetensors": b"w" * 50})
     s3 = store(fake)
     s3.put_model(folder)
-    assert s3.verify("Qwen3-0.6B") == {"model": "Qwen3-0.6B", "files": 1, "mismatched": []}
+    assert s3.verify("Qwen3-0.6B") == {"model": "Qwen3-0.6B", "version": 1, "files": 1, "mismatched": []}
     fake.objects[blob(b"w" * 50)] = b"corrupt"
     assert s3.verify("Qwen3-0.6B")["mismatched"] == ["model.safetensors"]
 
@@ -233,9 +233,13 @@ def test_a_model_is_fetched_into_a_new_folder_and_checked(tmp_path):
     s3 = store(fake)
     s3.put_model(folder)
     restored = tmp_path / "restored" / "Qwen3-0.6B"
-    assert s3.fetch_model("Qwen3-0.6B", restored) == {"model": "Qwen3-0.6B", "files": 2, "bytes": 73}
+    assert s3.fetch_model("Qwen3-0.6B", restored) == {"model": "Qwen3-0.6B", "version": 1, "files": 2, "bytes": 73}
+    # The model's files exactly, plus Janus's private receipt of the manifest it verified (never part of a model).
+    receipt = restored / model_store.CACHE_RECEIPT
     assert {path.relative_to(restored).as_posix(): path.read_bytes()
-            for path in restored.rglob("*") if path.is_file()} == files
+            for path in restored.rglob("*") if path.is_file() and path != receipt} == files
+    assert receipt.is_file() and receipt.stat().st_mode & 0o077 == 0
+    assert model_store.ModelStore.verify_local_receipt("Qwen3-0.6B", restored, version=1)["matches"] is True
     # Never over an existing folder.
     with pytest.raises(ModelStoreRefused, match="already exists"):
         s3.fetch_model("Qwen3-0.6B", folder)
@@ -316,10 +320,17 @@ def test_local_model_folders_are_the_bases_and_adapters_of_local_profiles_plus_n
         "outbound": {"backend": "http", "model": "gpt-x"},
     }
     folders = local_model_folders(profiles=profiles, model_roots=[models], run_roots=[tmp_path / "runs"])
+    # Every local profile also gets its own manifest alias (profiles/<key>, -adapter for its adapter), even inside
+    # a folder a root already covers: serving pins name these, and the content-addressed blobs are shared, so an
+    # alias stores no second copy. Outbound profiles get none.
     assert set(folders) == {"Qwen3-0.6B", "Unused-Base", "Account-SFT", "runs/access/access-20261201T000000Z",
-                            "profiles/jira", "profiles/net-adapter"}
+                            "profiles/qwen3-0.6b", "profiles/account", "profiles/account-adapter",
+                            "profiles/jira", "profiles/net", "profiles/net-adapter"}
     assert folders["runs/access/access-20261201T000000Z"].name == "final"
     assert folders["profiles/jira"].name == "merged" and folders["profiles/net-adapter"].name == "adapter"
+    assert folders["profiles/account"] == folders["Qwen3-0.6B"] == folders["profiles/net"]
+    assert folders["profiles/account-adapter"] == (
+        models / "Account-SFT" / "runs" / "20261005T035347444968Z" / "adapter").resolve()
 
 
 def test_two_model_roots_with_the_same_folder_name_both_get_stored(tmp_path):
@@ -445,12 +456,14 @@ def test_archived_best_adapters_and_candidate_adapters_are_models_too(tmp_path):
     final = runtime / "continuous" / "specialists" / "access" / "runs" / "access-1" / "final"
     model_folder(final.parent, "final", {"adapter_model.safetensors": b"f"})
     model_folder(final.parent / "stages" / "sft", "adapter", {"adapter_model.safetensors": b"s"})
-    # A profile serving a finished run's adapter keeps the run's name; it is not stored twice.
+    # A profile serving a finished run's adapter keeps the run's name and gains its profile alias; both name the
+    # same folder, so its blobs are stored once.
     profiles = {"access": {"backend": "qwen3", "adapter_path": str(final)}}
     folders = local_model_folders(profiles=profiles, model_roots=[], run_roots=[runtime / "continuous" / "specialists"],
                                   archive_roots=[archive], candidate_roots=[candidates])
     assert set(folders) == {"archive/training-run-05e5", "candidates/6fd1/20261029T040341530428Z",
-                            "runs/access/access-1"}
+                            "runs/access/access-1", "profiles/access-adapter"}
+    assert folders["profiles/access-adapter"] == folders["runs/access/access-1"]
 
 
 def test_the_hash_cache_survives_another_process_writing_at_the_same_time(tmp_path):

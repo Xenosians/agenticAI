@@ -406,8 +406,8 @@ Configuration:
 
 - `EXTENSION_STORAGE_ROOT`: defaults to `~/.local/share/agentic-extensions` on the
   AI host. Preserve `credentials.key` with the database when backing up.
-- `USER_MODEL_ROOT`: defaults to `agenticaiPersonal/models/user-imports`, outside
-  `itsm-agent`. Uploads are grouped by hashed owner and upload ID; maximum bundle
+- `USER_MODEL_ROOT`: defaults to `~/.cache/janus/models/user-imports`, outside
+  the project tree. Uploads are grouped by hashed owner and upload ID; maximum bundle
   size is 20 GB. Removing a connection does not delete its stored model files.
   Operators should monitor disk usage and remove abandoned uploads when safe.
 - `OPENCODE_BINARY`, `PI_BINARY`: explicit installed CLI locations if different

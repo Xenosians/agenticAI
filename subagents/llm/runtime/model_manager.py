@@ -106,6 +106,8 @@ class ModelManager:
             int,
             tuple[object, ControlTokenGuard],
         ] = {}
+        self._verified_store_artifacts: set[tuple[str, str, int]] = set()
+        self._store_artifacts_lock = RLock()
 
         self.artifact_cache = (
             ModelArtifactCache(
@@ -218,10 +220,94 @@ class ModelManager:
     # BACKEND CONSTRUCTION
     # ========================================================
 
+    def _prepare_profile_artifacts(self, model_key: str) -> None:
+        with self._store_artifacts_lock:
+            self._prepare_profile_artifacts_locked(model_key)
+
+    def _prepare_profile_artifacts_locked(self, model_key: str) -> None:
+        """Fetch missing pinned artifacts into the local cache and verify existing copies."""
+        profile = self.settings.model_profile(model_key)
+        if profile is None:
+            return
+
+        artifacts = (
+            ("model", profile.model_store_name, profile.model_store_version, profile.model_path),
+            ("adapter", profile.adapter_store_name, profile.adapter_store_version, profile.adapter_path),
+        )
+        pending = []
+        for kind, name, version, configured_path in artifacts:
+            if name is None or version is None:
+                continue
+            target = (
+                self.settings.resolve_project_path(configured_path)
+                if configured_path is not None
+                else self.settings.model_store_cache_path(name)
+            )
+            cache_key = (str(target.resolve()), name, version)
+            if cache_key not in self._verified_store_artifacts:
+                pending.append((kind, name, version, target, cache_key))
+        if not pending:
+            return
+
+        from learning.model_store import (
+            ModelStore,
+            ModelStoreUnavailable,
+            load_store_config,
+        )
+
+        store_config = load_store_config(self.settings.model_store_file)
+        store = ModelStore(store_config) if store_config is not None else None
+
+        for kind, name, version, target, cache_key in pending:
+            if target.exists() or target.is_symlink():
+                if store is None:
+                    receipt = ModelStore.verify_local_receipt(
+                        name,
+                        target,
+                        version=version,
+                    )
+                else:
+                    try:
+                        receipt = store.verify_local_model(
+                            name,
+                            target,
+                            version=version,
+                        )
+                    except ModelStoreUnavailable:
+                        receipt = ModelStore.verify_local_receipt(
+                            name,
+                            target,
+                            version=version,
+                        )
+                if not receipt["matches"]:
+                    reason = receipt.get("reason", "content_mismatch")
+                    raise RuntimeError(
+                        f"The local {kind} cache for model profile '{model_key}' does not match "
+                        f"pinned server artifact '{name}' version {version} ({reason}); refusing to serve it."
+                    )
+                source = "local receipt" if receipt.get("source") == "local_receipt" else "store"
+                print(
+                    f"[MODEL] Verified local {kind} cache key='{model_key}' "
+                    f"artifact='{name}' version={version} files={receipt['files']} source={source}"
+                )
+            else:
+                if store is None:
+                    raise RuntimeError(
+                        f"Model profile '{model_key}' needs server artifact '{name}' version {version}, "
+                        "but JANUS_MODEL_STORE_FILE is absent, insecure, or invalid."
+                    )
+                receipt = store.fetch_model(name, target, version=version)
+                print(
+                    f"[MODEL] Fetched {kind} from model store key='{model_key}' "
+                    f"artifact='{name}' version={version} files={receipt['files']} bytes={receipt['bytes']}"
+                )
+            self._verified_store_artifacts.add(cache_key)
+
     def _build_backend(
         self,
         model_key: str,
     ) -> LLMBackend:
+        self._prepare_profile_artifacts(model_key)
         profile = (
             self.settings
             .require_model_profile(
@@ -463,6 +549,14 @@ class ModelManager:
             .model_shared_base_enabled
         ):
             return None
+
+        # Profile sharing inspects the physical model signature before the lazy
+        # backend loader runs. Materialize pinned store artifacts first so a
+        # cold cache can be fetched from the configured model store before
+        # require_model_profile validates its local paths.
+        self._prepare_profile_artifacts(
+            target_model_key
+        )
 
         target_profile = (
             self.settings

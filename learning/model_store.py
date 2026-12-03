@@ -1,9 +1,8 @@
-"""Every local model kept on Proxmox (owner, 2 Dec 2026): "besides outbound model, move all current and or future
-model on proxmox if they're not there yet"; the laptop keeps the copies it serves as a checked cache.
+"""Versioned storage for Janus model artifacts; the runtime keeps the copies it serves as a checked GPU cache.
 
-The store is an S3 bucket on janus-data (Garage, owner decision 23 Nov 2026), reached by its HTTPS tailnet name
-only. Files are stored by content under ``blobs/sha256/<hash>``, so an object is never overwritten with other
-content and identical files of two models are stored once. Each model has a manifest
+The store is an S3-compatible bucket reached by its HTTPS tailnet name only. Files are stored by content under
+``blobs/sha256/<hash>``, so an object is never overwritten with other content and identical files of two models
+are stored once. Each model has a manifest
 (``models/<name>/manifest.json``) naming every file's size and SHA-256; every manifest version is also kept
 (``models/<name>/history/<version>.json``) before the current one is replaced, and the current one goes last: a
 model counts as stored only when its current manifest matches the folder on disk.
@@ -31,7 +30,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Callable, Iterable, Mapping
 from urllib.parse import quote, urlsplit
 
@@ -45,6 +44,7 @@ CHUNK = 8 * 1024 * 1024
 WEIGHTS = (".safetensors", ".bin", ".pt", ".pth", ".gguf", ".ckpt", ".h5", ".msgpack", ".onnx")
 # Hugging Face download leftovers (locks, partial files, per-folder metadata): not part of a model.
 SKIPPED_DIRS = frozenset({".cache", "__pycache__"})
+CACHE_RECEIPT = ".janus-model-store.json"
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}(/[A-Za-z0-9][A-Za-z0-9._-]{0,127}){0,3}$")
 BUCKET = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 REGION = re.compile(r"^[a-z0-9-]{1,32}$")
@@ -53,6 +53,10 @@ ACCESS_KEY = re.compile(r"^[A-Za-z0-9]{16,128}$")
 
 class ModelStoreRefused(RuntimeError):
     """The store refused a request or the folder cannot be stored; never carries a key or a URL with one."""
+
+
+class ModelStoreUnavailable(ModelStoreRefused):
+    """The configured store could not be reached over the network."""
 
 
 @dataclass(frozen=True)
@@ -68,7 +72,7 @@ class StoreConfig:
 
 
 def load_store_config(path: Path | None) -> StoreConfig | None:
-    """The store file janus-data's first boot writes, or None when absent, readable by others, or not the shape.
+    """Load a private model-store file, or None when absent, insecure, or malformed.
 
     The endpoint must be HTTPS on a tailnet name (``*.ts.net``): the store is reached over the tailnet only.
     """
@@ -188,7 +192,7 @@ def _folder_files(folder: Path) -> dict[str, Path]:
     """Every file under the folder by its relative POSIX path; a symlink must stay inside the folder.
 
     Hugging Face snapshots link to blobs inside the cache folder, so links are followed when they stay in it.
-    Download leftovers (``.cache``) are not part of a model.
+    Download leftovers (``.cache``) and Janus's local verification receipt are not part of a model.
     """
     root = folder.resolve()
     files: dict[str, Path] = {}
@@ -200,7 +204,9 @@ def _folder_files(folder: Path) -> dict[str, Path]:
             if not target.is_relative_to(root):
                 raise ModelStoreRefused(f"{path.relative_to(folder).as_posix()} leaves the model folder")
             if target.is_file():
-                files[path.relative_to(folder).as_posix()] = path
+                relative = path.relative_to(folder).as_posix()
+                if relative != CACHE_RECEIPT:
+                    files[relative] = path
     return dict(sorted(files.items()))
 
 
@@ -220,7 +226,7 @@ def _chunks(handle, between: Callable[[], None] | None):
 
 
 class ModelStore:
-    """One bucket on janus-data: put a model folder, tell whether it is stored, verify it, fetch it back."""
+    """One tailnet S3-compatible bucket: put, verify and fetch versioned model folders."""
 
     def __init__(self, config: StoreConfig, *, http=None, hashes: HashCache | None = None):
         self.config = config
@@ -256,7 +262,9 @@ class ModelStore:
         try:
             return self.http.request(method, url, headers=headers, content=stream if stream is not None else body)
         except httpx.TransportError as error:
-            raise ModelStoreRefused(f"the model store could not be reached ({type(error).__name__})") from None
+            raise ModelStoreUnavailable(
+                f"the model store could not be reached ({type(error).__name__})"
+            ) from None
 
     def _expect(self, response: httpx.Response, action: str, *allowed: int) -> httpx.Response:
         if response.status_code not in (allowed or (200,)):
@@ -270,16 +278,81 @@ class ModelStore:
         self._expect(response, "a presence check")
         return size is None or response.headers.get("content-length") == str(size)
 
-    def manifest(self, name: str) -> dict | None:
-        response = self._send("GET", f"{PREFIX}/{self._checked(name)}/{MANIFEST}")
+    @staticmethod
+    def _validate_manifest(data: object, name: str, version: int | None = None) -> dict:
+        if (
+            not isinstance(data, dict)
+            or data.get("schema") != "janus-model-store.v2"
+            or data.get("model") != name
+        ):
+            raise ModelStoreRefused(f"{name} has an invalid model manifest")
+        manifest_version = data.get("version")
+        if (
+            type(manifest_version) is not int
+            or manifest_version < 1
+            or (version is not None and manifest_version != version)
+        ):
+            raise ModelStoreRefused(f"{name} has an invalid or unexpected manifest version")
+        files = data.get("files")
+        if not isinstance(files, dict) or not files:
+            raise ModelStoreRefused(f"{name} has an empty or invalid model manifest")
+        for relative, entry in files.items():
+            if (
+                not isinstance(relative, str)
+                or not relative
+                or len(relative) > 1024
+                or "\\" in relative
+                or ":" in relative
+                or "\x00" in relative
+                or relative == CACHE_RECEIPT
+            ):
+                raise ModelStoreRefused(f"{name} has an unsafe model file path")
+            parts = PurePosixPath(relative)
+            if (
+                parts.is_absolute()
+                or relative != parts.as_posix()
+                or any(part in ("", ".", "..") for part in parts.parts)
+            ):
+                raise ModelStoreRefused(f"{name} has an unsafe model file path")
+            if (
+                not isinstance(entry, dict)
+                or type(entry.get("size")) is not int
+                or entry["size"] < 0
+                or not isinstance(entry.get("sha256"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])
+            ):
+                raise ModelStoreRefused(f"{name}/{relative} has invalid size or hash metadata")
+        paths = set(files)
+        for relative in paths:
+            parts = PurePosixPath(relative).parts
+            if any(
+                "/".join(parts[:index]) in paths
+                for index in range(1, len(parts))
+            ):
+                raise ModelStoreRefused(f"{name} has conflicting model file paths")
+        return data
+
+    def manifest(self, name: str, *, version: int | None = None) -> dict | None:
+        name = self._checked(name)
+        if version is not None and (
+            type(version) is not int
+            or version < 1
+        ):
+            raise ValueError("a model-store version must be a positive integer")
+        key = (
+            f"{PREFIX}/{name}/{MANIFEST}"
+            if version is None
+            else f"{PREFIX}/{name}/history/{version:06d}.json"
+        )
+        response = self._send("GET", key)
         if response.status_code == 404:
             return None
         self._expect(response, f"reading the manifest of {name}")
         try:
             data = json.loads(response.content)
         except ValueError:
-            return None
-        return data if isinstance(data, dict) and isinstance(data.get("files"), dict) else None
+            raise ModelStoreRefused(f"{name} has an unreadable model manifest") from None
+        return self._validate_manifest(data, name, version)
 
     def _local_files(self, files: Mapping[str, Path], between: Callable[[], None] | None = None) -> dict:
         return {relative: {"size": path.stat().st_size, "sha256": self.hashes.sha256(path, between)}
@@ -354,10 +427,10 @@ class ModelStore:
         return {"model": name, "uploaded": uploaded, "bytes": sent, "changed": changed, "missing": missing,
                 "complete": True}
 
-    def verify(self, name: str) -> dict:
-        """Read every blob of the current manifest back and compare its SHA-256."""
+    def verify(self, name: str, *, version: int | None = None) -> dict:
+        """Read every blob of a manifest and compare its SHA-256."""
         name = self._checked(name)
-        manifest = self.manifest(name)
+        manifest = self.manifest(name, version=version)
         if manifest is None:
             raise ModelStoreRefused(f"{name} has no manifest in the store")
         mismatched = []
@@ -366,7 +439,12 @@ class ModelStore:
             ok = self._stream_blob(entry, digest.update)
             if not ok or digest.hexdigest() != entry.get("sha256"):
                 mismatched.append(relative)
-        return {"model": name, "files": len(manifest["files"]), "mismatched": mismatched}
+        return {
+            "model": name,
+            "version": manifest["version"],
+            "files": len(manifest["files"]),
+            "mismatched": mismatched,
+        }
 
     def _stream_blob(self, entry: Mapping, sink: Callable[[bytes], object]) -> bool:
         sha = str(entry.get("sha256", ""))
@@ -383,30 +461,137 @@ class ModelStore:
                 for chunk in response.iter_bytes(CHUNK):
                     sink(chunk)
         except httpx.TransportError as error:
-            raise ModelStoreRefused(f"the model store could not be reached ({type(error).__name__})") from None
+            raise ModelStoreUnavailable(
+                f"the model store could not be reached ({type(error).__name__})"
+            ) from None
         return True
 
-    def fetch_model(self, name: str, target: Path) -> dict:
-        """Download a stored model into a new folder, checking every file's SHA-256; never over an existing one.
+    @staticmethod
+    def _write_cache_receipt(folder: Path, manifest: Mapping) -> bool:
+        """Best-effort atomic local record of the exact manifest that was verified."""
+        descriptor = None
+        temporary = None
+        try:
+            descriptor, temporary_name = tempfile.mkstemp(
+                prefix=".janus-model-store.",
+                dir=folder,
+            )
+            temporary = Path(temporary_name)
+            os.fchmod(descriptor, 0o600)
+            handle = os.fdopen(descriptor, "wb")
+            descriptor = None
+            with handle:
+                handle.write(json.dumps(manifest, sort_keys=True).encode("utf-8"))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, Path(folder) / CACHE_RECEIPT)
+            return True
+        except OSError:
+            if descriptor is not None:
+                os.close(descriptor)
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return False
+
+    @staticmethod
+    def verify_local_receipt(name: str, folder: Path, *, version: int) -> dict:
+        """Verify a cache against a prior successful manifest receipt without network access."""
+        name = ModelStore._checked(name)
+        folder = Path(folder)
+        if not folder.is_dir():
+            return {"model": name, "version": version, "matches": False, "reason": "folder_missing"}
+        try:
+            descriptor = os.open(folder / CACHE_RECEIPT, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(descriptor, "rb") as handle:
+                info = os.fstat(handle.fileno())
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_mode & 0o077
+                    or info.st_size > 8 * 1024 * 1024
+                ):
+                    return {"model": name, "version": version, "matches": False, "reason": "receipt_insecure"}
+                data = json.loads(handle.read())
+        except (OSError, ValueError):
+            return {"model": name, "version": version, "matches": False, "reason": "receipt_missing_or_invalid"}
+        try:
+            manifest = ModelStore._validate_manifest(data, name, version)
+        except ModelStoreRefused:
+            return {"model": name, "version": version, "matches": False, "reason": "receipt_pin_mismatch"}
+        local = _folder_files(folder)
+        expected = manifest["files"]
+        mismatched = sorted(set(local) ^ set(expected))
+        for relative in sorted(set(local) & set(expected)):
+            entry = expected[relative]
+            path = local[relative]
+            if path.stat().st_size != entry["size"] or _file_sha256(path) != entry["sha256"]:
+                mismatched.append(relative)
+        return {
+            "model": name,
+            "version": version,
+            "files": len(expected),
+            "matches": not mismatched,
+            "mismatched": sorted(set(mismatched)),
+            "source": "local_receipt",
+        }
+
+    def verify_local_model(self, name: str, folder: Path, *, version: int) -> dict:
+        """Freshly hash a local cache and compare it with one pinned store manifest."""
+        name = self._checked(name)
+        manifest = self.manifest(name, version=version)
+        if manifest is None:
+            return {"model": name, "version": version, "matches": False, "reason": "manifest_missing"}
+        folder = Path(folder)
+        if not folder.is_dir():
+            return {"model": name, "version": version, "matches": False, "reason": "folder_missing"}
+        local = _folder_files(folder)
+        expected = manifest["files"]
+        mismatched = sorted(set(local) ^ set(expected))
+        for relative in sorted(set(local) & set(expected)):
+            entry = expected[relative]
+            path = local[relative]
+            if path.stat().st_size != entry["size"] or _file_sha256(path) != entry["sha256"]:
+                mismatched.append(relative)
+        receipt = {
+            "model": name,
+            "version": version,
+            "files": len(expected),
+            "matches": not mismatched,
+            "mismatched": sorted(set(mismatched)),
+        }
+        if receipt["matches"]:
+            self._write_cache_receipt(folder, manifest)
+        return receipt
+
+    def fetch_model(self, name: str, target: Path, *, version: int | None = None) -> dict:
+        """Download a manifest into a new folder, checking every file's SHA-256; never over an existing one.
 
         Files are written to a staging folder beside the target and moved into place only when all match.
         """
         name = self._checked(name)
         target = Path(target)
-        if target.exists():
+        if target.exists() or target.is_symlink():
             raise ModelStoreRefused(f"{target.name} already exists; a fetch never writes over a folder")
-        manifest = self.manifest(name)
+        manifest = self.manifest(name, version=version)
         if manifest is None:
-            raise ModelStoreRefused(f"{name} has no manifest in the store")
+            suffix = "" if version is None else f" version {version}"
+            raise ModelStoreRefused(f"{name}{suffix} has no manifest in the store")
         target.parent.mkdir(parents=True, exist_ok=True)
+        required = sum(entry["size"] for entry in manifest["files"].values())
+        free = shutil.disk_usage(target.parent).free
+        reserve = 1024**3
+        if free < required + reserve:
+            raise ModelStoreRefused(
+                f"the local model cache needs {required + reserve} free bytes; {free} are available"
+            )
         staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.", dir=target.parent))
         try:
             total = 0
             for relative, entry in sorted(manifest["files"].items()):
-                parts = Path(relative)
-                if parts.is_absolute() or ".." in parts.parts:
-                    raise ModelStoreRefused(f"{relative} leaves the model folder")
-                path = staging / parts
+                parts = PurePosixPath(relative)
+                path = staging.joinpath(*parts.parts)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 digest = hashlib.sha256()
                 with path.open("wb") as handle:
@@ -417,8 +602,16 @@ class ModelStore:
                 if not ok or digest.hexdigest() != entry.get("sha256") or path.stat().st_size != entry.get("size"):
                     raise ModelStoreRefused(f"{name}/{relative} does not match its manifest")
                 total += entry["size"]
+            self._write_cache_receipt(staging, manifest)
+            if target.exists() or target.is_symlink():
+                raise ModelStoreRefused(f"{target.name} appeared during fetch; refusing to replace it")
             os.replace(staging, target)
-            return {"model": name, "files": len(manifest["files"]), "bytes": total}
+            return {
+                "model": name,
+                "version": manifest["version"],
+                "files": len(manifest["files"]),
+                "bytes": total,
+            }
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)
             raise
@@ -435,8 +628,10 @@ def local_model_folders(*, profiles: Mapping[str, Mapping], model_roots: Iterabl
     - each finished specialist run's ``final`` adapter under a run root, named ``runs/<specialist>/<job>``;
     - each archived training run's ``best-adapter``, named ``archive/<run>``;
     - each candidate adapter (``<id>/candidate/<time>/adapter``), named ``candidates/<id>/<time>``;
-    - each local profile's base and adapter folder that none of those holds, named ``profiles/<profile key>``
-      (``-adapter`` for its adapter): one name per profile, never a bare ``merged`` or ``adapter``.
+    - each local profile's exact base and adapter folder, named ``profiles/<profile key>``
+      (``-adapter`` for its adapter): one manifest alias per profile, never a bare ``merged`` or ``adapter``.
+      Aliases may point inside an already-covered folder; the content-addressed blobs are shared, so the alias
+      adds no second copy of the model bytes.
     Training checkpoints and intermediate stage adapters are not models and are not stored.
     """
     from services.extensions.context import OUTBOUND_BACKENDS
@@ -465,7 +660,6 @@ def local_model_folders(*, profiles: Mapping[str, Mapping], model_roots: Iterabl
         if root.is_dir():
             for adapter in sorted(root.glob("*/candidate/*/adapter")):
                 add(f"candidates/{adapter.parent.parent.parent.name}/{adapter.parent.name}", adapter)
-    covered = [path.resolve() for path in folders.values()]
     for key, profile in sorted(profiles.items()):
         if str(profile.get("backend")) in OUTBOUND_BACKENDS:
             continue
@@ -474,12 +668,9 @@ def local_model_folders(*, profiles: Mapping[str, Mapping], model_roots: Iterabl
             if not value or not Path(value).is_dir():
                 continue
             path = Path(value).resolve()
-            if any(path == held or path.is_relative_to(held) for held in covered):
-                continue
             name = f"profiles/{key}{suffix}"
             if NAME.match(name):
                 folders.setdefault(name, path)
-                covered.append(path)
     return folders
 
 

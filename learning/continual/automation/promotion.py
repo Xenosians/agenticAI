@@ -53,7 +53,10 @@ def _now() -> str:
 
 OVERRIDES_FILE = "serving-overrides.json"
 DEFAULT_OVERRIDES = Path(".runtime/learning/continuous") / OVERRIDES_FILE
-_PROFILE_FIELDS = ("base_key", "adapter", "worker_prompt_profile", "model_path")
+_PROFILE_FIELDS = (
+    "base_key", "adapter", "worker_prompt_profile", "model_path",
+    "model_store_name", "model_store_version", "adapter_store_name", "adapter_store_version",
+)
 
 
 def serving_promotions(where: Any) -> "SpecialistPromotions":
@@ -113,7 +116,9 @@ class SpecialistPromotions:
 
     def promote(self, *, agent: str, model_key: str, previous_key: str, adapter: str, evidence: str,
                 base_key: str | None = None, worker_prompt_profile: str | None = None,
-                model_path: str | None = None) -> dict:
+                model_path: str | None = None, model_store_name: str | None = None,
+                model_store_version: int | None = None, adapter_store_name: str | None = None,
+                adapter_store_version: int | None = None) -> dict:
         """Serve ``model_key`` for the agent: its base profile with the evaluated base weights (``model_path``),
         prompt profile and adapter, exactly as Janus's held-out gate evaluated it.
 
@@ -140,8 +145,16 @@ class SpecialistPromotions:
                     if key == previous_key and isinstance(spec, dict)}
             if not kept and earlier.get("model_key") == previous_key and earlier.get("adapter"):
                 kept[previous_key] = {key: earlier.get(key) for key in _PROFILE_FIELDS}
-            spec = {"base_key": base_key, "adapter": adapter, "worker_prompt_profile": worker_prompt_profile,
-                    "model_path": model_path}
+            spec = {
+                "base_key": base_key,
+                "adapter": adapter,
+                "worker_prompt_profile": worker_prompt_profile,
+                "model_path": model_path,
+                "model_store_name": model_store_name,
+                "model_store_version": model_store_version,
+                "adapter_store_name": adapter_store_name,
+                "adapter_store_version": adapter_store_version,
+            }
             record = {"model_key": model_key, "previous_key": previous_key, "evidence": evidence,
                       "promoted_at": _now(), **spec, "profiles": {**kept, model_key: spec},
                       "canary": {"observed": 0, "failed": 0, "state": "watching"}}
@@ -181,6 +194,14 @@ class SpecialistPromotions:
                     update["model_path"] = Path(spec["model_path"])
                 if spec.get("worker_prompt_profile"):
                     update["worker_prompt_profile"] = spec["worker_prompt_profile"]
+                for field_name in (
+                    "model_store_name",
+                    "model_store_version",
+                    "adapter_store_name",
+                    "adapter_store_version",
+                ):
+                    if spec.get(field_name) is not None:
+                        update[field_name] = spec[field_name]
                 profiles[key] = profiles[base_key].model_copy(update=update)
                 added.append(key)
         return added

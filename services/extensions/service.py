@@ -209,7 +209,7 @@ def _model_connection_requires_credential(
 def upload_root(owner: str, identity: str):
     if not re.fullmatch(r"[a-f0-9]{32}", identity):
         raise ValueError("Invalid upload identity")
-    root = Path(os.environ.get("USER_MODEL_ROOT", Path(__file__).resolve().parents[3]/"models/user-imports"))
+    root = Path(os.environ.get("USER_MODEL_ROOT", Path.home()/".cache/janus/models/user-imports"))
     return root / hashlib.sha256(owner.encode()).hexdigest() / identity
 
 

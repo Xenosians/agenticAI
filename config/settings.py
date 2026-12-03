@@ -9,6 +9,7 @@ from config.path_portability import (
 )
 
 from pydantic import (
+    AliasChoices,
     BaseModel,
     Field,
     ValidationInfo,
@@ -36,6 +37,13 @@ CERTIFICATE_NAME = re.compile(
     r"(?=.{1,253}\Z)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
 )
+LOCAL_MODEL_BACKENDS = frozenset({
+    "ministral",
+    "qwen-funccall",
+    "qwen3",
+    "qwen-coder",
+    "hf-causal",
+})
 
 
 class ModelProfileSettings(
@@ -65,6 +73,16 @@ class ModelProfileSettings(
     adapter_path: (
         Path | None
     ) = None
+
+    # Optional immutable source for a model fetched into model_path on first use.
+    # The version pin prevents a store's current manifest from silently changing
+    # the model selected for a serving role.
+    model_store_name: str | None = None
+    model_store_version: int | None = Field(default=None, ge=1, strict=True)
+
+    # Optional immutable source for an adapter fetched into adapter_path.
+    adapter_store_name: str | None = None
+    adapter_store_version: int | None = Field(default=None, ge=1, strict=True)
 
     enabled: bool = True
 
@@ -174,6 +192,46 @@ class ModelProfileSettings(
             )
 
         return normalized
+
+    @field_validator(
+        "model_store_name",
+        "adapter_store_name",
+    )
+    @classmethod
+    def validate_model_store_name(
+        cls,
+        value: str | None,
+    ) -> str | None:
+        if value is None:
+            return None
+
+        normalized = value.strip()
+        if not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
+            r"(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,127}){0,3}",
+            normalized,
+        ) or ".." in normalized.split("/"):
+            raise ValueError(
+                "model store names must be safe names with at most four path parts"
+            )
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_model_store_pins(self) -> "ModelProfileSettings":
+        pairs = (
+            ("model_store_name", self.model_store_name, self.model_store_version),
+            ("adapter_store_name", self.adapter_store_name, self.adapter_store_version),
+        )
+        for label, name, version in pairs:
+            if (name is None) != (version is None):
+                raise ValueError(
+                    f"{label} and its version must be configured together"
+                )
+            if name is not None and self.backend not in LOCAL_MODEL_BACKENDS:
+                raise ValueError(
+                    "model-store artifacts can only be configured for local model backends"
+                )
+        return self
 
     @field_validator(
         "worker_prompt_profile", "router_prompt_profile"
@@ -826,6 +884,23 @@ class Settings(
         ModelProfileSettings,
     ] = Field(
         default_factory=dict
+    )
+
+    # One private HTTPS tailnet store file is shared by model-serving fetches
+    # and continual automation uploads. JANUS_MODEL_STORE_FILE takes priority;
+    # the old continual name remains an environment compatibility alias.
+    model_store_file: Path | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "JANUS_MODEL_STORE_FILE",
+            "CONTINUAL_MODEL_STORE_FILE",
+        ),
+    )
+    model_store_cache_root: Path = Field(
+        default_factory=lambda: Path.home() / ".cache" / "janus" / "models",
+        validation_alias=(
+            "JANUS_MODEL_CACHE_ROOT"
+        ),
     )
 
     # ============================================================
@@ -1805,6 +1880,8 @@ class Settings(
                     ),
                 )
             )
+        elif profile.model_store_name is not None:
+            resolved_model_path = self.model_store_cache_path(profile.model_store_name)
 
         adapter_path = (
             profile.adapter_path
@@ -1823,6 +1900,8 @@ class Settings(
                     ),
                 )
             )
+        elif profile.adapter_store_name is not None:
+            resolved_adapter_path = self.model_store_cache_path(profile.adapter_store_name)
 
         offload_folder = (
             profile.offload_folder
@@ -1916,6 +1995,12 @@ class Settings(
                 value,
                 base=PROJECT_ROOT,
             )
+        )
+
+    def model_store_cache_path(self, artifact_name: str) -> Path:
+        return resolve_portable_path(
+            self.model_store_cache_root / artifact_name,
+            base=PROJECT_ROOT,
         )
 
     def require_path(

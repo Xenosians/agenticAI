@@ -19,8 +19,9 @@ pytest.importorskip("mistral_common")
 
 from learning.worker.job import TrainingJob  # noqa: E402
 from learning.worker.stages import run  # noqa: E402
+from config.settings import Settings  # noqa: E402
 
-REAL = Path("/mnt/c/project/agenticaiPersonal/models/Ministral-3-3B-Instruct-2512-BF16")
+REAL = Settings(_env_file=None).model_store_cache_path("Ministral-3-3B-Instruct-2512-BF16")
 SYSTEM = "Answer with one tool call."
 ANSWER = '[{"arguments":{},"name":"ping"}]'
 

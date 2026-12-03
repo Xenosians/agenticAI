@@ -61,6 +61,9 @@ def build(tmp_path: Path, monkeypatch, *, specialist_training=True, results=(), 
     )
     specialists = Specialists(results, remote_results)
     monkeypatch.setattr(service_module, "room_to_train", lambda **_: None)
+    # The machine running the tests may be on battery (a laptop): idle work waits for mains power, so these
+    # tests fix it instead of reading the host's power supply (test_service_limiter.py covers that rule).
+    monkeypatch.setattr(service_module, "on_mains_power", lambda: True)
     service = ContinualAutomationService(runtime=runtime, settings=settings, specialist_trainer=specialists)
     return service, runtime, specialists
 
@@ -393,8 +396,9 @@ def test_the_folders_synced_are_the_configured_local_profiles_and_finished_runs(
     monkeypatch.setattr(service_module, "RUNTIME_LEARNING_ROOT", tmp_path / "runtime")
     service, _runtime, _specialists = build(tmp_path, monkeypatch, specialist_training=False)
     folders = service._model_folders()
-    assert set(folders) == {"Qwen3-0.6B", "Unused-Base", "runs/access/access-1"}
+    assert set(folders) == {"Qwen3-0.6B", "Unused-Base", "runs/access/access-1", "profiles/qwen3-0.6b"}
     assert folders["runs/access/access-1"] == final
+    assert folders["profiles/qwen3-0.6b"] == folders["Qwen3-0.6B"]           # the serving pin's alias
 
 
 def test_after_training_every_model_that_was_resident_is_warmed_again_not_only_the_hub(tmp_path, monkeypatch):
