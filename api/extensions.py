@@ -4,7 +4,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field, ConfigDict
 
 from config import get_settings
-from services.extensions.service import command
+from services.extensions.service import ModelConnectionError, command
 from services.extensions.probe import ProviderProbeError
 from services.extensions.diagnostics import HarnessFailure
 from services.extensions.document_ingestion import DocumentIngestionError
@@ -64,6 +64,10 @@ async def extensions(body: ExtensionCommand, request: Request):
 
     except LinkError as exc:
         # A refused Proxmox or Tailscale link: a stable link_* code; never the secret.
+        raise HTTPException(422, exc.public_detail()) from None
+
+    except ModelConnectionError as exc:
+        # A refused model connection: a stable model_* code and the field to fix; never the key.
         raise HTTPException(422, exc.public_detail()) from None
 
     except DocumentIngestionError as exc:

@@ -145,6 +145,31 @@ class ExtensionStore:
                 self._index_dataset(db, owner, self.passage_table(owner), stored)
         return {**stored, "credential_configured": bool(secret)}
 
+    def save_model(self, owner: str, profile: dict, secret: str = "") -> dict:
+        """Store a model connection, or update the owner's identical one (same name, backend, model and endpoint).
+
+        Saving the same connection again replaces its settings instead of adding a copy (owner report 4 Dec 2026:
+        three saves of one connection left three). An empty secret keeps the stored key.
+        """
+        identity = (profile.get("name"), profile.get("backend"), profile.get("model"), profile.get("url", ""))
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = None
+            for row in db.execute("SELECT id, data, secret FROM resource WHERE owner=? AND kind='model' "
+                                  "ORDER BY rowid", (owner,)):
+                data = json.loads(row["data"])
+                if (data.get("name"), data.get("backend"), data.get("model"), data.get("url", "")) == identity:
+                    existing = row
+                    break
+            if existing is None:
+                db.execute("ROLLBACK")
+                return self.put(owner, "model", profile, secret)
+            stored = {**profile, "id": existing["id"], "kind": "model"}
+            encrypted = self.cipher.encrypt(secret.encode()) if secret else existing["secret"]
+            db.execute("UPDATE resource SET data=?, secret=? WHERE owner=? AND id=?",
+                       (json.dumps(stored), encrypted, owner, existing["id"]))
+        return {**stored, "credential_configured": encrypted is not None}
+
     def get(self, owner: str, identity: str, *, secret=False) -> dict:
         with self.connect() as db:
             row = db.execute("SELECT * FROM resource WHERE owner=? AND id=?", (owner, identity)).fetchone()

@@ -151,10 +151,11 @@ def test_saved_gateway_connection_is_flagged_insecure(tmp_path, monkeypatch):
     listed = asyncio.run(service.command("alice", "list", {}, settings))
     row = next(r for r in listed["resources"] if r["id"] == saved["id"])
     assert row["insecure_transport"] is True and "api_key" not in row
-    with pytest.raises(ValueError, match="provider_id"):
+    with pytest.raises(service.ModelConnectionError) as refused:
         asyncio.run(service.command("alice", "model", {
             "name": "x", "backend": "http", "model": "m", "url": GATEWAY + "/v1",
             "provider_id": "../etc", "api_key": "k"}, settings))
+    assert refused.value.public_detail()["field"] == "provider_id"
 
 
 def test_anthropic_format_gateways_use_the_anthropic_envelope():

@@ -117,6 +117,72 @@ def dataset_version(row: dict) -> dict:
     return identity
 
 
+class ModelConnectionError(ValueError):
+    """A refused model connection: a stable model_* code, the form field to fix and a fixed message.
+
+    The message never repeats a key, an endpoint credential or provider text (owner report 4 Dec 2026: a save refused
+    as "Extension request rejected. Check fields, resource ownership, admission and endpoint access." told the owner
+    nothing about which field was wrong)."""
+
+    def __init__(self, code: str, field: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.field = field
+        self.message = message
+
+    def public_detail(self) -> dict:
+        return {"code": self.code, "field": self.field, "message": self.message}
+
+
+HARNESS_EXAMPLE = "openrouter/openrouter/free"
+
+# Each fixed validation message of a model save, mapped to its code, field and the message the owner reads.
+# Messages are matched by their fixed start; anything unmatched keeps the generic refusal.
+_MODEL_REFUSALS = (
+    ("Choose a supported model", "model_backend", "backend",
+     "Choose a supported connection type: HTTP API, local model, OpenCode or Pi."),
+    ("Model name and identifier", "model_name_required", "name",
+     "Give the connection a name and a model identifier."),
+    ("Harness models require", "model_harness_identifier", "model",
+     f"OpenCode and Pi need the model as provider/model, for example {HARNESS_EXAMPLE}."),
+    ("Use an explicit provider/model", "model_harness_identifier", "model",
+     f"OpenCode and Pi need the model as provider/model, for example {HARNESS_EXAMPLE}."),
+    ("For a Pi API key", "model_harness_provider", "model",
+     "Pi takes a key only for a provider it knows: write provider/model with openrouter, anthropic or groq."),
+    ("Provider endpoint must be text", "model_endpoint", "url", "Enter the API base URL as text."),
+    ("Use an endpoint URL without", "model_endpoint", "url",
+     "Enter the API base URL without a user name, password, query or fragment, for example "
+     "https://openrouter.ai/api/v1."),
+    ("Endpoint origin is not", "model_endpoint_origin", "url",
+     "This server does not allow that API address. Use a listed provider, or ask the operator to add it to "
+     "EXTENSION_ALLOWED_ORIGINS."),
+    ("Remote endpoints require HTTPS", "model_endpoint", "url", "A remote API address must start with https://."),
+    ("api_format must be", "model_api_format", "api_format", "The API format must be anthropic or openai."),
+    ("provider_id must be", "model_provider_id", "provider_id",
+     "The provider id may hold 1-40 letters, digits, '-' or '_'."),
+    ("Choose an installed local", "model_local_profile", "model",
+     "Choose an installed local model, or upload one first."),
+    ("The selected hosted provider", "model_api_key_required", "api_key",
+     "This provider needs an API key. Paste the key to save the connection."),
+    ("opencode stable harness", "model_harness_missing", "backend",
+     "OpenCode is not installed on the AI server. Ask the operator to install it, or use an HTTP API connection."),
+    ("pi stable harness", "model_harness_missing", "backend",
+     "Pi is not installed on the AI server. Ask the operator to install it, or use an HTTP API connection."),
+)
+
+
+def _model_refusal(error: ValueError) -> ModelConnectionError | None:
+    text = str(error)
+    for prefix, code, field, message in _MODEL_REFUSALS:
+        if text.startswith(prefix):
+            return ModelConnectionError(code, field, message)
+    # Option validation names its own field first ("temperature must be ..."): it holds no secret.
+    for field in sorted(MODEL_OPTION_FIELDS, key=len, reverse=True):
+        if text.startswith(field):
+            return ModelConnectionError("model_option", field, text[:300])
+    return None
+
+
 def public_resource(row):
     # No dataset bodies, split history, credentials or server filesystem paths in list responses.
     public = {key: value for key, value in row.items()
@@ -363,178 +429,184 @@ async def _command(owner: str, action: str, payload: dict, settings) -> dict:
                 "connections": [{"id": "rag", "state": "ready", "contract": "owner-retrieval.v1"},
                                 {"id": "n8n", "state": "prepared", "contract": "governed-workflow.v1"}]}
     if action == "model":
-        backend = payload.get(
-            "backend"
-        )
-
-        if backend not in {
-            "http",
-            "local",
-            "opencode",
-            "pi",
-        }:
-            raise ValueError(
-                "Choose a supported model "
-                "or harness backend"
+        try:
+            backend = payload.get(
+                "backend"
             )
 
-        name = (
-            payload.get(
-                "name",
-                "",
-            )
-            .strip()
-        )
+            if backend not in {
+                "http",
+                "local",
+                "opencode",
+                "pi",
+            }:
+                raise ValueError(
+                    "Choose a supported model "
+                    "or harness backend"
+                )
 
-        model = (
-            payload.get(
-                "model",
-                "",
-            )
-            .strip()
-        )
-
-        api_key = (
-            payload.get(
-                "api_key",
-                "",
-            )
-            or ""
-        )
-
-        if (
-            not name
-            or not model
-            or len(
-                model
-            ) > 300
-            or model.startswith(
-                "-"
-            )
-        ):
-            raise ValueError(
-                "Model name and identifier "
-                "are required"
-            )
-
-        profile = {
-            "name":
-                name[:120],
-
-            "backend":
-                backend,
-
-            "model":
-                model,
-
-            "state":
-                "ready",
-        }
-
-        profile.update({key: payload[key] for key in MODEL_OPTION_FIELDS
-                        if key in payload and (payload[key] is not None or key == "networking_inference")
-                        and not (key in CLEARED_BY_EMPTY_TEXT and isinstance(payload[key], str)
-                                 and not payload[key].strip())})
-
-        if backend == "http":
-            profile[
-                "url"
-            ] = validate_url(
+            name = (
                 payload.get(
-                    "url",
+                    "name",
                     "",
                 )
+                .strip()
             )
 
-            api_format = payload.get("api_format")
-            if api_format is not None:
-                if api_format not in {"anthropic", "openai"}:
-                    raise ValueError("api_format must be anthropic or openai")
-                profile["api_format"] = api_format
-
-            provider_id = str(payload.get("provider_id") or "").strip().lower()
-            if provider_id:
-                if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}", provider_id):
-                    raise ValueError("provider_id must be 1-40 letters, digits, '-' or '_'")
-                profile["provider_id"] = provider_id
-
-        profile.update(validate_model_options(profile))
-
-        if backend == "local":
-            if (
-                model
-                not in settings.model_profiles
-                or model.startswith(
-                    "user-upload-"
+            model = (
+                payload.get(
+                    "model",
+                    "",
                 )
-                or not settings
-                .model_profiles[
+                .strip()
+            )
+
+            api_key = (
+                payload.get(
+                    "api_key",
+                    "",
+                )
+                or ""
+            )
+
+            if (
+                not name
+                or not model
+                or len(
                     model
-                ]
-                .enabled
+                ) > 300
+                or model.startswith(
+                    "-"
+                )
             ):
                 raise ValueError(
-                    "Choose an installed local "
-                    "profile or upload a model first"
+                    "Model name and identifier "
+                    "are required"
                 )
 
-        if backend == "pi":
-            # Validate the stored provider/model shape
-            # even before the first inference request.
-            from services.extensions.harness import (
-                pi_credential_env,
-            )
+            profile = {
+                "name":
+                    name[:120],
 
-            pi_credential_env(
-                model
-            )
+                "backend":
+                    backend,
 
-        elif backend == "opencode":
-            from services.extensions.harness import (
-                harness_provider,
-            )
+                "model":
+                    model,
 
-            harness_provider(
-                model
-            )
+                "state":
+                    "ready",
+            }
 
-        if (
-            backend
-            != "local"
-            and _model_connection_requires_credential(
-                backend,
-                model,
-                profile.get(
-                    "url",
-                    "",
-                ),
-            )
-            and not api_key.strip()
-        ):
-            raise ValueError(
-                "The selected hosted provider "
-                "requires an API key"
-            )
+            profile.update({key: payload[key] for key in MODEL_OPTION_FIELDS
+                            if key in payload and (payload[key] is not None or key == "networking_inference")
+                            and not (key in CLEARED_BY_EMPTY_TEXT and isinstance(payload[key], str)
+                                     and not payload[key].strip())})
 
-        if backend in {
-            "opencode",
-            "pi",
-        }:
-            # Installation is checked only after the
-            # connection itself has passed admission.
-            harness_binary(
+            if backend == "http":
+                profile[
+                    "url"
+                ] = validate_url(
+                    payload.get(
+                        "url",
+                        "",
+                    )
+                )
+
+                api_format = payload.get("api_format")
+                if api_format is not None:
+                    if api_format not in {"anthropic", "openai"}:
+                        raise ValueError("api_format must be anthropic or openai")
+                    profile["api_format"] = api_format
+
+                provider_id = str(payload.get("provider_id") or "").strip().lower()
+                if provider_id:
+                    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}", provider_id):
+                        raise ValueError("provider_id must be 1-40 letters, digits, '-' or '_'")
+                    profile["provider_id"] = provider_id
+
+            profile.update(validate_model_options(profile))
+
+            if backend == "local":
+                if (
+                    model
+                    not in settings.model_profiles
+                    or model.startswith(
+                        "user-upload-"
+                    )
+                    or not settings
+                    .model_profiles[
+                        model
+                    ]
+                    .enabled
+                ):
+                    raise ValueError(
+                        "Choose an installed local "
+                        "profile or upload a model first"
+                    )
+
+            if backend == "pi":
+                # Validate the stored provider/model shape
+                # even before the first inference request.
+                from services.extensions.harness import (
+                    pi_credential_env,
+                )
+
+                pi_credential_env(
+                    model
+                )
+
+            elif backend == "opencode":
+                from services.extensions.harness import (
+                    harness_provider,
+                )
+
+                harness_provider(
+                    model
+                )
+
+            if (
                 backend
-            )
+                != "local"
+                and _model_connection_requires_credential(
+                    backend,
+                    model,
+                    profile.get(
+                        "url",
+                        "",
+                    ),
+                )
+                and not api_key.strip()
+            ):
+                raise ValueError(
+                    "The selected hosted provider "
+                    "requires an API key"
+                )
 
-        return public_resource(
-            store.put(
-                owner,
-                "model",
-                profile,
-                api_key,
-            )
-        )
+            if backend in {
+                "opencode",
+                "pi",
+            }:
+                # Installation is checked only after the
+                # connection itself has passed admission.
+                harness_binary(
+                    backend
+                )
 
+            return public_resource(
+                store.save_model(
+                    owner,
+                    profile,
+                    api_key,
+                )
+            )
+        except ModelConnectionError:
+            raise
+        except ValueError as exc:
+            refusal = _model_refusal(exc)
+            if refusal is None:
+                raise
+            raise refusal from None
 
     if action == "model_options":
         if set(payload) - (MODEL_OPTION_FIELDS | {"id"}):

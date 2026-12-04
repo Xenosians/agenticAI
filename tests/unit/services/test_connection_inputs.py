@@ -180,7 +180,7 @@ def test_remote_model_is_rejected_before_storage_without_key(
     try:
         with pytest.raises(
             ValueError,
-            match="requires an API key",
+            match="needs an API key",
         ):
             asyncio.run(
                 command(
