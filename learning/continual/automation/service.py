@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 import uuid
 
@@ -131,6 +132,10 @@ LAB_YIELDING_VMS = (101,)
 # Scheduled non-destructive lab scans from the Kali VM (owner, 1 Dec 2026; answer 2, 3 Dec): one target lab VM per
 # pass, in turn, every SCAN_SECONDS, only when idle. Findings go to Janus's own list (services/lab_scan.py).
 SCAN_SECONDS = 8 * 3600.0
+# Idle self-learning from the internet (owner, 3 Dec 2026; answer 1: Janus's private SearXNG on this machine): one
+# pass every SELF_LEARNING_SECONDS when idle. Personal-machine automation (owner, 3 Dec: "the auto stuff is for me
+# only"): off unless CONTINUAL_SELF_LEARNING=1 on the owner's own deployment.
+SELF_LEARNING_SECONDS = 1800.0
 SCAN_TARGETS = (101, 102, 103)
 KALI_KNOWN_HOSTS = CI_LIVE_DIRECTORY / "janus-pentest_known_hosts"
 # One pass starts no new file after this long, so training and other idle work get their turn.
@@ -267,6 +272,9 @@ class ContinualAutomationService:
         self.lab_scanner = self._build_lab_scanner()
         self._next_scan = 0.0
         self._scan_turn = 0
+        self.self_learner = self._build_self_learner()
+        self._next_self_learning = 0.0
+        self._latest_self_learning: dict | None = None
         self._latest_specialist_cycle: dict | None = None
         self._latest_remote_dispatch: dict | None = None
         # Every local model kept on Proxmox (owner, 2 Dec 2026): the last sync and when to look again.
@@ -423,6 +431,12 @@ class ContinualAutomationService:
             "latest_specialist_cycle": self._latest_specialist_cycle,
             # Janus's own lab findings (owner answer 2, 3 Dec 2026): counts by status.
             "lab_findings": self._finding_counts(),
+            # Idle self-learning (owner, 3 Dec 2026): the latest pass and the size of Janus's own word corpus.
+            "self_learning": {
+                "enabled": self.self_learner is not None,
+                "latest": self._latest_self_learning,
+                "vocabulary_terms": len(getattr(getattr(self.self_learner, "vocabulary", None), "counts", ()) or ()),
+            },
             # What Janus did on its own, newest first, and whether the owner paused it.
             "automation": {
                 "paused": self.ledger.paused(),
@@ -1222,6 +1236,46 @@ class ContinualAutomationService:
             kali=kali_remote(key=CI_KEY, known_hosts=KALI_KNOWN_HOSTS),
         )
 
+    def _build_self_learner(
+        self,
+    ):
+        """The idle self-learner, only on the owner's machine (CONTINUAL_SELF_LEARNING=1) and only with the
+        owner's account id (CONTINUAL_SELF_LEARNING_OWNER): reference datasets belong to one account, and only that
+        account's knowledge search reads them."""
+        if os.getenv("CONTINUAL_SELF_LEARNING", "").strip().lower() not in {"1", "true", "yes", "on"}:
+            return None
+        owner = os.getenv("CONTINUAL_SELF_LEARNING_OWNER", "").strip()
+        if not owner:
+            print("[CONTINUAL] self-learning is on but CONTINUAL_SELF_LEARNING_OWNER is unset; it stays off")
+            return None
+        from services.extensions.service import extension_store
+        from services.knowledge.self_learning import SelfLearner
+
+        return SelfLearner(
+            self.ledger.directory.parent / "self-learning",
+            store=extension_store(),
+            ledger=self.ledger,
+            owner=owner,
+        )
+
+    async def _scheduled_self_learning(
+        self,
+    ) -> dict | None:
+        """One self-learning pass every SELF_LEARNING_SECONDS, only when no request runs."""
+        now = time.monotonic()
+        if self.self_learner is None or now < self._next_self_learning or self.runtime.active_jobs:
+            return None
+        self._next_self_learning = now + SELF_LEARNING_SECONDS
+        try:
+            result = await self.self_learner.learn_once()
+        except Exception as exc:
+            print(f"[CONTINUAL] self-learning failed error={type(exc).__name__}: {str(exc)[:200]}")
+            return None
+        self._latest_self_learning = {**result, "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        print(f"[CONTINUAL] self-learning outcome={result.get('outcome')} domain={result.get('domain')} "
+              f"pages={result.get('pages', 0)}")
+        return result
+
     async def _scheduled_scan(
         self,
     ) -> dict | None:
@@ -1377,6 +1431,7 @@ class ContinualAutomationService:
         self._scheduled_crawl()
         await self._scheduled_ci()
         await self._scheduled_scan()
+        await self._scheduled_self_learning()
 
         if not self.settings.auto_train:
             # Collection-only mode: evidence remains pending and no cycle

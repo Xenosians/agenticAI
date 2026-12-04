@@ -410,3 +410,68 @@ def test_the_controllers_lab_leases_may_make_room_only_from_the_fedora_store_vm(
 
     service, _runtime, _specialists = build(tmp_path, monkeypatch)
     assert service.lab_leases.yields == (101,)
+
+
+
+# ---- idle self-learning (owner, 3 Dec 2026: "constantly search the internet (if idle) ... learn it themselves") ---
+
+class Learner:
+    def __init__(self):
+        self.passes = 0
+
+    async def learn_once(self):
+        self.passes += 1
+        return {"outcome": "learned", "domain": "itsm", "term": "major incident", "pages": 2}
+
+
+def test_self_learning_runs_one_pass_per_interval_only_when_idle_and_never_while_paused(tmp_path, monkeypatch):
+    import asyncio
+
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    service, runtime, _specialists = build(tmp_path, monkeypatch)
+    monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: [])
+    service.ci_runner = None
+    service.lab_scanner = None
+    learner = Learner()
+    service.self_learner = learner
+    clock = [1000.0]
+    monkeypatch.setattr(service_module.time, "monotonic", lambda: clock[0])
+    asyncio.run(service.run_cycle())
+    assert learner.passes == 1
+    asyncio.run(service.run_cycle())
+    assert learner.passes == 1                                   # not again before the interval
+    clock[0] += service_module.SELF_LEARNING_SECONDS + 1
+    runtime.active_jobs = {"job": object()}
+    asyncio.run(service.run_cycle())
+    assert learner.passes == 1                                   # a request is running: wait
+    runtime.active_jobs = {}
+    asyncio.run(service.run_cycle())
+    assert learner.passes == 2
+    clock[0] += service_module.SELF_LEARNING_SECONDS + 1
+    service.ledger.pause(by="owner", reason="test")
+    asyncio.run(service.run_cycle())
+    assert learner.passes == 2
+    assert service.status()["self_learning"]["latest"]["term"] == "major incident"
+
+
+def test_self_learning_is_off_unless_the_owner_machine_turns_it_on(tmp_path, monkeypatch):
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    monkeypatch.delenv("CONTINUAL_SELF_LEARNING", raising=False)
+    service, _runtime, _specialists = build(tmp_path, monkeypatch)
+    assert service.self_learner is None
+
+
+def test_self_learning_needs_the_owners_account_to_file_its_knowledge_under(tmp_path, monkeypatch):
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    monkeypatch.setenv("CONTINUAL_SELF_LEARNING", "1")
+    monkeypatch.delenv("CONTINUAL_SELF_LEARNING_OWNER", raising=False)
+    service, _runtime, _specialists = build(tmp_path, monkeypatch)
+    assert service.self_learner is None
+    monkeypatch.setenv("CONTINUAL_SELF_LEARNING_OWNER", "owner-account-id")
+    monkeypatch.setattr("services.extensions.service.extension_store", lambda: object())
+    service, _runtime, _specialists = build(tmp_path, monkeypatch)
+    assert service.self_learner is not None and service.self_learner.owner == "owner-account-id"

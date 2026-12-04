@@ -11,6 +11,7 @@ import hashlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -226,7 +227,10 @@ def test_verify_reads_every_blob_back_and_compares_the_hashes(tmp_path):
     assert s3.verify("Qwen3-0.6B")["mismatched"] == ["model.safetensors"]
 
 
-def test_a_model_is_fetched_into_a_new_folder_and_checked(tmp_path):
+def test_a_model_is_fetched_into_a_new_folder_and_checked(tmp_path, monkeypatch):
+    # Free space is a fact of the machine running the tests (the ci-build VM's /tmp has 635 MiB, live 3 Dec 2026):
+    # the fetch's own free-space rule is tested below with a fixed figure, so this one fixes it too.
+    monkeypatch.setattr(model_store.shutil, "disk_usage", lambda path: SimpleNamespace(free=10 * 1024**3))
     fake = FakeS3()
     files = {"model.safetensors": b"w" * 70, "tokenizer/vocab.json": b"[1]"}
     folder = model_folder(tmp_path, "Qwen3-0.6B", files)
@@ -492,3 +496,16 @@ def test_the_store_file_is_private_and_names_a_tailnet_https_endpoint(tmp_path):
                     encoding="utf-8")
     assert load_store_config(path) is None                    # not HTTPS on the tailnet: refused
     assert load_store_config(None) is None
+
+
+
+def test_a_fetch_needs_the_model_plus_one_gib_free_and_writes_nothing_otherwise(tmp_path, monkeypatch):
+    fake = FakeS3()
+    folder = model_folder(tmp_path, "Qwen3-0.6B", {"model.safetensors": b"w" * 70})
+    s3 = store(fake)
+    s3.put_model(folder)
+    monkeypatch.setattr(model_store.shutil, "disk_usage", lambda path: SimpleNamespace(free=1024**3 + 69))
+    target = tmp_path / "cache" / "Qwen3-0.6B"
+    with pytest.raises(ModelStoreRefused, match="needs 1073741894 free bytes"):
+        s3.fetch_model("Qwen3-0.6B", target)
+    assert not target.exists() and list(target.parent.iterdir()) == []
