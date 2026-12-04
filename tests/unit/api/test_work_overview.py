@@ -22,6 +22,21 @@ class FakeTickets:
         self.tickets = list(tickets)
         self.ok = ok
         self.closed = False
+        self.reads = []
+
+    def get_ticket(self, key):
+        from services.ticketing.types import TicketLookupResult
+
+        self.reads.append(key)
+        found = next((row for row in self.tickets if row.key == key), None)
+        if found is None:
+            return TicketLookupResult(ok=False, status="not_found", error=f"Ticket '{key}' was not found.")
+        return TicketLookupResult(ok=True, status="success", ticket=found)
+
+    def get_ticket_comments(self, key, *, limit=20):
+        from services.ticketing.types import TicketCommentsResult
+
+        return TicketCommentsResult(ok=True, status="success", provider="jira", ticket_key=key)
 
     def _search_jql(self, jql, *, limit):
         self.jql.append((jql, limit))
@@ -115,3 +130,37 @@ def test_the_asset_inventory_is_searched_with_bounded_filters(client):
 def test_the_routes_need_the_internal_token(client):
     for path in ("/internal/v1/tickets/overview", "/internal/v1/assets/overview"):
         assert client.get(path).status_code in (401, 403)
+
+
+def test_work_plan_reads_the_ticket_directly_and_drafts_on_the_owner_model(client, monkeypatch):
+    drafts = []
+
+    async def fake_draft(runtime, owner, messages):
+        drafts.append(owner)
+        return ('{"plan": "Answer the requester on SUP-26.", "request": "Work on SUP-26: answer the requester, '
+                'then comment the result on SUP-26. Ask me before moving it to Done."}')
+
+    monkeypatch.setattr(work_overview, "draft_with_owner_model", fake_draft)
+    response = get(client, "/internal/v1/tickets/sup-26/work-plan", owner="owner-1")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["schema"] == "ticket-work-plan.v1" and body["ticket"]["key"] == "SUP-26"
+    assert body["drafted_by"] == "model" and body["plan"] == "Answer the requester on SUP-26."
+    assert drafts == ["owner-1"] and client.state.tickets.reads == ["SUP-26"] and client.state.tickets.closed
+
+
+def test_work_plan_refuses_a_bad_key_and_names_a_missing_ticket(client, monkeypatch):
+    async def never(runtime, owner, messages):
+        raise AssertionError("the model must not be asked")
+
+    monkeypatch.setattr(work_overview, "draft_with_owner_model", never)
+    bad = get(client, "/internal/v1/tickets/SUP-0/work-plan", owner="owner-1")
+    assert bad.status_code == 422 and bad.json() == {"error": "ticket_key_invalid"}
+    missing = get(client, "/internal/v1/tickets/SUP-404/work-plan", owner="owner-1")
+    assert missing.status_code == 404 and missing.json() == {"error": "ticket_not_found"}
+    assert client.state.tickets.reads == ["SUP-404"]
+
+
+def test_work_plan_needs_the_internal_token_and_an_owner(client):
+    assert client.get("/internal/v1/tickets/SUP-26/work-plan", params={"owner": "o"}).status_code in (401, 403)
+    assert get(client, "/internal/v1/tickets/SUP-26/work-plan").status_code == 422

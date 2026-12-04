@@ -9,6 +9,11 @@ Owner decisions of 4 Dec 2026 (verbatim choices):
 Phoenix authenticates the owner and calls these routes with the internal token. They return the same normalized
 records the ticket and asset tools return (no credentials, no provider bodies) and change nothing. The ticket query
 is built here from fixed clauses; a status or project filter enters only as a quoted literal or a checked key.
+
+Work on a ticket ("Janus shows the plan and the exact request it will run; a 'Do it' button sends that request
+(editable first), then the usual approvals"): /internal/v1/tickets/{key}/work-plan reads the ticket and its comments
+here, without a routing step, and returns a one-line plan and a request the owner may edit and send
+(services/work_plan.py). It changes nothing.
 """
 from __future__ import annotations
 
@@ -120,3 +125,48 @@ def assets_overview(request: Request, text: str | None = Query(default=None, max
     return {"ok": True, "schema": "assets-overview.v1",
             "assets": [asset.model_dump() for asset in result.assets],
             "count": result.count, "truncated": result.truncated}
+
+
+async def draft_with_owner_model(runtime, owner: str, messages: list[dict[str, str]]) -> str:
+    """The plan draft on the owner's chosen chat model, or the local hub, at chat-answer priority."""
+    from services.extensions.context import owner_execution
+    from subagents.llm.runtime.scheduler import InferencePriority, job_turn
+    from subagents.llm.runtime.stages import InferenceStage
+    from services.work_plan import MAX_NEW_TOKENS
+
+    with owner_execution(owner, messages[-1]["content"]):
+        # Plans on the local model take turns with chat jobs, like any job step.
+        with job_turn():
+            return await runtime.inference.generate(
+                stage=InferenceStage.PRIMARY_RESPONSE, model_key=runtime.settings.hub_model_key,
+                messages=messages, max_new_tokens=MAX_NEW_TOKENS, priority=InferencePriority.PRIMARY_RESPONSE,
+            )
+
+
+@router.get("/internal/v1/tickets/{ticket_key}/work-plan")
+async def ticket_work_plan(request: Request, ticket_key: str, owner: str = Query(min_length=1, max_length=200)):
+    """Read one ticket and its comments, then draft a one-line plan and the request "Do it" would send."""
+    from services.work_plan import WorkPlanRefused, build_work_plan, checked_key
+
+    require_internal(request)
+    runtime = require_ready_runtime(request)
+    try:
+        key = checked_key(ticket_key)
+    except WorkPlanRefused as refused:
+        return JSONResponse(status_code=refused.status, content={"error": refused.code})
+    service = ticket_service_for(runtime.settings)
+    if service is None:
+        return JSONResponse(status_code=503, content={"error": "tickets_not_configured"})
+
+    async def draft(messages):
+        return await draft_with_owner_model(runtime, owner, messages)
+
+    try:
+        return await build_work_plan(service, key, draft)
+    except WorkPlanRefused as refused:
+        content = {"error": refused.code}
+        if refused.code == "tickets_read_failed":
+            content["message"] = str(refused)
+        return JSONResponse(status_code=refused.status, content=content)
+    finally:
+        service.close()

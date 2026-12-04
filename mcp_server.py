@@ -718,6 +718,12 @@ def create_mcp_server(
         ticket_mutation_service,
     )
 
+    # Read-only resources (a ticket, an IT asset, a built-in skill) and the
+    # two ticket prompts (owner decision, 4 December 2026).
+    from tools.mcp_resources import register_resources_and_prompts
+
+    register_resources_and_prompts(server, ticket_service, asset_service)
+
     # ============================================================
     # NETWORKING (OpenWrt, read only)
     # ============================================================
