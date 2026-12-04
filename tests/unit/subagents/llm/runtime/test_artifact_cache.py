@@ -133,3 +133,33 @@ def test_physical_signature_changes_for_different_base(
     ) != physical_model_signature(
         _profile(second_model)
     )
+
+
+def test_the_model_store_receipt_never_changes_the_artifact_key(
+    tmp_path,
+):
+    """Janus rewrites its local verification receipt (``.janus-model-store.json``) every time it verifies a
+    cached model against the store, i.e. at every start. The receipt is not model content: if it counted, every
+    restart missed the deployment cache and materialized the whole model again (live 4 Dec 2026: 137 s warm
+    instead of about 40 s, and one more 2.5 GB copy per restart)."""
+    import os
+
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text('{"model_type":"mistral3"}', encoding="utf-8")
+    (model / "model-00001-of-00001.safetensors").write_bytes(b"weights")
+    cache = ModelArtifactCache(tmp_path / "cache")
+    first = cache.key_for(_profile(model))
+
+    receipt = model / ".janus-model-store.json"
+    receipt.write_text('{"model":"m","version":1}', encoding="utf-8")
+    assert cache.key_for(_profile(model)) == first
+    receipt.write_text('{"model":"m","version":1,"files":{}}', encoding="utf-8")
+    os.utime(receipt, ns=(1, 1))
+    assert cache.key_for(_profile(model)) == first
+    # A receipt being written at that moment (its temporary file) does not count either.
+    (model / ".janus-model-store.tmp1234").write_text("{}", encoding="utf-8")
+    assert cache.key_for(_profile(model)) == first
+    # Real content still does.
+    (model / "config.json").write_text('{"model_type":"mistral3","x":1}', encoding="utf-8")
+    assert cache.key_for(_profile(model)) != first

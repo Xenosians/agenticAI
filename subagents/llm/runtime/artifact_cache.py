@@ -25,6 +25,15 @@ _SKIP_NAMES = {
     "training_args.bin",
 }
 
+# Janus's own local record that a cached model matched the model store (``learning/model_store.py``
+# CACHE_RECEIPT) and its temporary files while it is written. It is rewritten at every verification, i.e. every
+# start, and is not model content, so it never takes part in the deployment cache key.
+_STORE_RECEIPT_PREFIX = ".janus-model-store."
+
+
+def _is_store_receipt(name: str) -> bool:
+    return name == ".janus-model-store.json" or name.startswith(_STORE_RECEIPT_PREFIX)
+
 _READY_MANIFEST = "cache-manifest.json"
 
 
@@ -74,7 +83,7 @@ def _source_signature(directory: Path) -> str:
     entries: list[dict[str, Any]] = []
 
     for path in sorted(
-        (p for p in directory.rglob("*") if p.is_file()),
+        (p for p in directory.rglob("*") if p.is_file() and not _is_store_receipt(p.name)),
         key=lambda p: str(p.relative_to(directory)),
     ):
         stat = path.stat()
@@ -547,7 +556,7 @@ class ModelArtifactCache:
             if not path.is_file():
                 continue
 
-            if path.name in _SKIP_NAMES:
+            if path.name in _SKIP_NAMES or _is_store_receipt(path.name):
                 continue
 
             if (
