@@ -48,6 +48,11 @@ from subagents.core.tooling.gateway import (
     ToolGateway,
 )
 
+from subagents.core.tooling.argument_defaults import (
+    apply_schema_defaults,
+    fill_omitted_defaults,
+)
+
 from subagents.core.tooling.parser import (
     parse_tool_calls,
 )
@@ -69,9 +74,14 @@ from subagents.llm.runtime.scheduler import (
     InferencePriority,
 )
 
+from tools.capability_contract import (
+    build_capability_contract,
+)
+
 from tools.registry import (
     format_approval_required,
     format_tool_result,
+    get_tool,
 )
 
 from tools.presentation.registry import (
@@ -1064,6 +1074,38 @@ class AgentRuntime:
                     f"worker_value={event.worker_value!r} "
                     f"bound_value={event.bound_value!r} "
                     f"source='{event.source}'"
+                )
+
+        # ========================================================
+        # EMPTY VALUES (owner decision, 4 Dec 2026)
+        #
+        # An optional value the worker wrote as null, "", [] or {}
+        # takes the schema's declared default or is left out; a
+        # declared default the worker left out is written out, so the
+        # approved action and the executed call are identical. A
+        # required value and a target (grounded) value are never
+        # filled here: a missing one still becomes a clarification.
+        # ========================================================
+
+        defaults_tool = get_tool(tool_name)
+        if defaults_tool is not None and isinstance(arguments, dict):
+            try:
+                contract = build_capability_contract(tool_name, defaults_tool)
+                required_names = set(contract.required_arguments)
+                grounded_names = set(contract.grounded_arguments)
+            except ValueError:
+                # Invalid metadata: change nothing here; SemanticGuard refuses the call below.
+                required_names = set(defaults_tool.get("parameters") or {})
+                grounded_names = set(defaults_tool.get("parameters") or {})
+            arguments, emptied = apply_schema_defaults(
+                defaults_tool, arguments, required=required_names, grounded=grounded_names)
+            arguments, written = fill_omitted_defaults(defaults_tool, arguments, grounded=grounded_names)
+            for event in emptied + written:
+                print(
+                    "[ARGUMENT_DEFAULTS] "
+                    f"agent='{agent.name}' tool='{tool_name}' "
+                    f"argument='{event['argument']}' action='{event['action']}'"
+                    + (f" value={event['value']!r}" if "value" in event else "")
                 )
 
         # ========================================================

@@ -342,9 +342,16 @@ def test_without_a_pinned_ci_vm_key_there_is_no_ci_runner(tmp_path, monkeypatch)
     from learning.continual.automation import service as service_module
     from tests.unit.learning.continual.automation.test_service_specialists import build
 
+    key, pinned = tmp_path / "janus-vm_ed25519", tmp_path / "janus-ci-build_known_hosts"
+    key.write_text("test key", encoding="utf-8")
+    monkeypatch.setattr(service_module, "CI_KEY", key)
     monkeypatch.setattr(service_module, "CI_KNOWN_HOSTS", tmp_path / "missing_known_hosts")
     service, _runtime, _specialists = build(tmp_path, monkeypatch)
-    assert service.ci_runner is None
+    assert service.ci_runner is None                     # the key alone is not enough: the host key must be pinned
+    pinned.write_text("ci-build host key", encoding="utf-8")
+    monkeypatch.setattr(service_module, "CI_KNOWN_HOSTS", pinned)
+    service, _runtime, _specialists = build(tmp_path, monkeypatch)
+    assert service.ci_runner is not None
 
 
 # ---- scheduled lab scans (owner decision 1 Dec 2026; answer 2, 3 Dec) -------------------------------------
@@ -398,9 +405,16 @@ def test_without_a_pinned_kali_key_there_is_no_scanner(tmp_path, monkeypatch):
     from learning.continual.automation import service as service_module
     from tests.unit.learning.continual.automation.test_service_specialists import build
 
+    key, pinned = tmp_path / "janus-vm_ed25519", tmp_path / "janus-pentest_known_hosts"
+    key.write_text("test key", encoding="utf-8")
+    monkeypatch.setattr(service_module, "CI_KEY", key)
     monkeypatch.setattr(service_module, "KALI_KNOWN_HOSTS", tmp_path / "missing")
     service, _runtime, _specialists = build(tmp_path, monkeypatch)
     assert service.lab_scanner is None
+    pinned.write_text("kali host key", encoding="utf-8")
+    monkeypatch.setattr(service_module, "KALI_KNOWN_HOSTS", pinned)
+    service, _runtime, _specialists = build(tmp_path, monkeypatch)
+    assert service.lab_scanner is not None
 
 
 
@@ -475,3 +489,10 @@ def test_self_learning_needs_the_owners_account_to_file_its_knowledge_under(tmp_
     monkeypatch.setattr("services.extensions.service.extension_store", lambda: object())
     service, _runtime, _specialists = build(tmp_path, monkeypatch)
     assert service.self_learner is not None and service.self_learner.owner == "owner-account-id"
+
+
+def test_a_service_built_in_a_test_never_reaches_the_real_lab_or_github(tmp_path, monkeypatch):
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    service, _runtime, _specialists = build(tmp_path, monkeypatch)
+    assert service.ci_runner is None and service.lab_scanner is None and service.self_learner is None
