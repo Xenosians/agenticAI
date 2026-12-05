@@ -117,6 +117,39 @@ class ContractAwareMCPServer(MCPServer):
 
         return decorator
 
+    async def list_tools(self):
+        """The registered tools, with descriptions an MCP client can read (owner list 4 Dec 2026: "enrich mcp").
+
+        A tool without its own description, and every argument without one, takes the trusted catalog's text. The
+        listing works on copies: the registered schemas, required arguments, types and defaults never change.
+        """
+        import copy
+
+        from tools.registry import get_tool
+
+        listed = []
+        for tool in await super().list_tools():
+            catalog = get_tool(tool.name) or {}
+            description = tool.description
+            if not (description or "").strip() and isinstance(catalog.get("description"), str):
+                description = " ".join(catalog["description"].split()) or description
+            schema = copy.deepcopy(tool.input_schema or {})
+            parameters = catalog.get("parameters") if isinstance(catalog.get("parameters"), dict) else {}
+            trusted = set(catalog.get("trusted_policy_arguments") or [])
+            for argument, prop in (schema.get("properties") or {}).items():
+                if not isinstance(prop, dict) or (prop.get("description") or "").strip():
+                    continue
+                text = (parameters.get(argument) or {}).get("description") if isinstance(
+                    parameters.get(argument), dict) else None
+                if argument in trusted:
+                    # Filled by Janus's policy from a live read before approval; a caller leaves it out.
+                    prop["description"] = ("Set by Janus's policy from a live read before approval; leave it out."
+                                           + (f" {' '.join(text.split())}" if isinstance(text, str) else ""))
+                elif isinstance(text, str):
+                    prop["description"] = " ".join(text.split())
+            listed.append(tool.model_copy(update={"description": description, "input_schema": schema}))
+        return listed
+
     async def call_tool(self, name, arguments, context=None):
         """Run one tool as the account the trusted host named in the request metadata.
 
