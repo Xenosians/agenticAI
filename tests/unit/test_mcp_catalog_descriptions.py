@@ -74,3 +74,27 @@ def test_arguments_janus_policy_sets_are_described_as_such():
                for argument, schema in (tool.input_schema.get("properties") or {}).items()
                if not (schema.get("description") or "").strip()]
     assert len(missing) < 20, missing[:20]
+
+
+def test_every_tool_carries_the_standard_read_only_and_destructive_hints_from_the_trusted_catalog():
+    """Owner, 5 Dec 2026: "all mcp is standarized right?" A standard MCP client over stdio
+    (tmp/hermes/mcp_conformance_probe.py) found 0 of 136 tools with MCP tool annotations, so a client could not
+    tell a read from a delete before calling. The hints come only from the trusted catalog: risk "read" is
+    read-only; a change is destructive unless the catalog calls it a create (additive). Nothing is guessed: the
+    idempotent and open-world hints, which the catalog does not state, stay unset."""
+    _server, tools = listed()
+    for name, tool in tools.items():
+        catalog = get_tool(name) or {}
+        hints = tool.annotations
+        assert hints is not None, name
+        read = catalog.get("risk") == "read"
+        assert hints.read_only_hint is read, name
+        assert hints.destructive_hint is (None if read else catalog.get("operation_kind") != "create"), name
+        assert hints.idempotent_hint is None and hints.open_world_hint is None, name
+    assert tools["ticket_get"].annotations.read_only_hint is True
+    assert tools["ticket_create"].annotations.destructive_hint is False
+    assert tools["proxmox_guest_delete"].annotations.destructive_hint is True
+    # What a client receives on the wire: the protocol's own camelCase names.
+    assert tools["ticket_get"].model_dump(by_alias=True, exclude_none=True)["annotations"] == {"readOnlyHint": True}
+    assert tools["proxmox_guest_delete"].model_dump(by_alias=True, exclude_none=True)["annotations"] == {
+        "readOnlyHint": False, "destructiveHint": True}

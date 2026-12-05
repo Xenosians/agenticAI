@@ -122,8 +122,14 @@ class ContractAwareMCPServer(MCPServer):
 
         A tool without its own description, and every argument without one, takes the trusted catalog's text. The
         listing works on copies: the registered schemas, required arguments, types and defaults never change.
+
+        Every tool also carries the standard MCP annotations (owner, 5 Dec 2026: "all mcp is standarized right?"),
+        from the trusted catalog only: risk "read" is read-only; a change is destructive unless the catalog calls it
+        a create. The idempotent and open-world hints, which the catalog does not state, stay unset.
         """
         import copy
+
+        from mcp.types import ToolAnnotations
 
         from tools.registry import get_tool
 
@@ -147,7 +153,12 @@ class ContractAwareMCPServer(MCPServer):
                                            + (f" {' '.join(text.split())}" if isinstance(text, str) else ""))
                 elif isinstance(text, str):
                     prop["description"] = " ".join(text.split())
-            listed.append(tool.model_copy(update={"description": description, "input_schema": schema}))
+            update = {"description": description, "input_schema": schema}
+            if tool.annotations is None and isinstance(catalog.get("risk"), str):
+                read = catalog["risk"].strip().lower() == "read"
+                update["annotations"] = ToolAnnotations(
+                    read_only_hint=read, destructive_hint=None if read else catalog.get("operation_kind") != "create")
+            listed.append(tool.model_copy(update=update))
         return listed
 
     async def call_tool(self, name, arguments, context=None):
