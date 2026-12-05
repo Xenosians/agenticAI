@@ -576,7 +576,18 @@ def test_proposals_only_turns_every_approval_into_a_rejection_and_keeps_reads():
              ("auto", "process_exec", "Run pwd", "auto"), ("already", "vm_tool", "Make a VM", "reject")]
     assert matrix.proposals_only(cases) == [
         ("read", "read_tool", "Read", None), ("change", "change_tool", "Change", "reject"),
-        ("auto", "process_exec", "Run pwd", "reject"), ("already", "vm_tool", "Make a VM", "reject")]
+        ("auto", "process_exec", "Run pwd", "auto-reject"), ("already", "vm_tool", "Make a VM", "reject")]
+
+
+def test_auto_reject_runs_what_policy_allows_and_rejects_what_it_would_ask(tmp_path, monkeypatch):
+    """Live, 5 Dec 2026: "Run pwd" is allowed without approval, so a proposals-only run that demanded an approval
+    card for it failed a working tool. "auto" stays policy's call; only an approval it asks for is rejected."""
+    assert matrix.decision_after_first("auto-reject", "completed") is None
+    assert matrix.decision_after_first("auto-reject", "waiting_approval") == "reject"
+    assert matrix.decision_after_first("auto", "waiting_approval") is True
+    assert matrix.decision_after_first("auto", "completed") is None
+    assert matrix.decision_after_first("reject", "completed") == "reject"
+    assert matrix.decision_after_first(None, "completed") is None
 
 
 def test_proposals_only_is_a_cli_flag(tmp_path, monkeypatch):
@@ -592,6 +603,7 @@ def test_proposals_only_is_a_cli_flag(tmp_path, monkeypatch):
     with pytest.raises(SystemExit):
         matrix.main()
     assert seen["approvals"] and True not in seen["approvals"] and "auto" not in seen["approvals"]
+    assert "auto-reject" in seen["approvals"]
 
 
 def test_proposals_only_mints_no_tailnet_key(monkeypatch):
@@ -603,3 +615,28 @@ def test_proposals_only_mints_no_tailnet_key(monkeypatch):
     context = {"other_ticket": "SUP-1", "ticket_priority": "Low", "service_desk": "SUP", "request_type": "Help"}
     matrix.discover_fixtures(context, False)
     assert minted == [] and context["tailnet_matrix_key"] == "kMATRIXPROPOSAL1"
+
+
+def test_a_proposal_refused_for_a_fixture_an_earlier_rejection_never_made_is_not_a_tool_failure():
+    """Live, 5 Dec 2026: in a proposals-only run the "create project MX0602" and "create branch" cases are rejected,
+    so the later rename/delete/switch of that fixture is refused before an approval card ("not found", "does not
+    exist"). The tool did its job: it checked the target first. Such a case is "fixture_absent", not a failure."""
+    first = {"status": "denied", "error": "The requested Jira resource was not found or is not accessible."}
+    assert matrix.fixture_absent_in_proposals_only("reject", first) is True
+    branch = {"status": "denied", "error": "Local Git branch 'matrix-1' does not exist."}
+    assert matrix.fixture_absent_in_proposals_only("reject", branch) is True
+    # Only in proposals-only runs (the approve value is "reject"), only for a refusal before the card, and only for
+    # a missing target: any other refusal or failure is still a failure.
+    assert matrix.fixture_absent_in_proposals_only(True, first) is False
+    assert matrix.fixture_absent_in_proposals_only("reject", {"status": "failed", "error": first["error"]}) is False
+    assert matrix.fixture_absent_in_proposals_only(
+        "reject", {"status": "denied", "error": "Policy refused the request."}) is False
+
+
+def test_an_existing_ticket_fixture_comes_from_the_environment(monkeypatch):
+    """A proposals-only run rejects ticket_create, so its ticket cases name an existing test ticket instead
+    (ACCEPTANCE_TICKET, live: SUP-27, the owner-approved test ticket); a created ticket still wins."""
+    monkeypatch.setenv("ACCEPTANCE_TICKET", "SUP-27")
+    assert matrix.environment_fixtures()["ticket"] == "SUP-27"
+    monkeypatch.delenv("ACCEPTANCE_TICKET")
+    assert matrix.environment_fixtures().get("ticket") is None

@@ -574,7 +574,37 @@ def profile_request(args) -> dict | None:
 # provider account's plan (for example free Atlassian) does not include the API.
 # not_configured: routed and executed, but this host has not set the provider up
 # (for example no Proxmox VE host yet); the tool said so instead of guessing.
-VERDICTS = ("pass", "fail", "plan_limited", "not_configured", "blocked", "skipped")
+# fixture_absent: a proposals-only run rejected the case that would have made this
+# case's target (a project, a branch), so the tool refused before the approval card
+# because the target does not exist: the tool checked its target, as it should.
+VERDICTS = ("pass", "fail", "plan_limited", "not_configured", "fixture_absent", "blocked", "skipped")
+
+# A refusal before the approval card because the named target does not exist.
+_ABSENT_TARGET = re.compile(r"\b(?:was not found|not found or is not accessible|does not exist)\b", re.IGNORECASE)
+
+
+def environment_fixtures() -> dict:
+    """Fixture values the operator names in the environment; a value a case creates during the run wins."""
+    return {key: os.environ.get(name) for key, name in (
+        ("org_id", "ATLASSIAN_ORG_ID"),
+        ("account_id", "ATLASSIAN_ACCOUNT_ID"),
+        ("assignee", "ACCEPTANCE_JIRA_ASSIGNEE"),
+        ("status", "ACCEPTANCE_JIRA_STATUS"),
+        # An existing test ticket for the ticket cases when ticket_create is not approved (proposals-only).
+        ("ticket", "ACCEPTANCE_TICKET"),
+        ("proxmox_node", "ACCEPTANCE_PROXMOX_NODE"),
+        ("proxmox_vmid", "ACCEPTANCE_PROXMOX_VMID"),
+        # Guest-change cases: an existing container template, the
+        # storage for a new root disk, and a backup storage.
+        ("proxmox_template", "ACCEPTANCE_PROXMOX_TEMPLATE"),
+        ("proxmox_disk_storage", "ACCEPTANCE_PROXMOX_DISK_STORAGE"),
+        ("proxmox_backup_storage", "ACCEPTANCE_PROXMOX_BACKUP_STORAGE"))}
+
+
+def fixture_absent_in_proposals_only(approve, first: dict) -> bool:
+    """True only in a proposals-only case ("reject") refused before its card for a missing target."""
+    return (approve in ("reject", "auto-reject") and first.get("status") == "denied"
+            and bool(_ABSENT_TARGET.search(first.get("error") or "")))
 REPORT_SCHEMA = "live-tool-matrix.v2"
 
 
@@ -583,9 +613,24 @@ def proposals_only(cases):
 
     Owner, 5 Dec 2026: "make sure all tools actually work as intended". Within the standing limits a run proves
     each change tool reaches its approval card with the right tool, and rejects it, so nothing changes; reads run.
+    An "auto" case stays policy's call: what policy runs without approval runs, an approval it asks for is rejected.
     """
-    return [(identity, tool, prompt, None if approve is None else "reject")
-            for identity, tool, prompt, approve in cases]
+    def shape(approve):
+        if approve is None:
+            return None
+        return "auto-reject" if approve == "auto" else "reject"
+
+    return [(identity, tool, prompt, shape(approve)) for identity, tool, prompt, approve in cases]
+
+
+def decision_after_first(approve, status: str | None):
+    """The decision a case needs once its first answer is known: "auto" approves only what policy asked to approve;
+    "auto-reject" rejects it instead; None means nothing to decide."""
+    if approve == "auto":
+        return True if status == "waiting_approval" else None
+    if approve == "auto-reject":
+        return "reject" if status == "waiting_approval" else None
+    return approve
 
 
 def select_matrix_cases(cases, requested):
@@ -782,17 +827,7 @@ def main() -> int:
     client.preflight()
     client.login(login["ACCEPTANCE_EMAIL"], login["ACCEPTANCE_PASSWORD"])
     context: dict = dict(report.get("context", {}))
-    for key, value in (("org_id", os.environ.get("ATLASSIAN_ORG_ID")),
-                       ("account_id", os.environ.get("ATLASSIAN_ACCOUNT_ID")),
-                       ("assignee", os.environ.get("ACCEPTANCE_JIRA_ASSIGNEE")),
-                       ("status", os.environ.get("ACCEPTANCE_JIRA_STATUS")),
-                       ("proxmox_node", os.environ.get("ACCEPTANCE_PROXMOX_NODE")),
-                       ("proxmox_vmid", os.environ.get("ACCEPTANCE_PROXMOX_VMID")),
-                       # Guest-change cases: an existing container template, the
-                       # storage for a new root disk, and a backup storage.
-                       ("proxmox_template", os.environ.get("ACCEPTANCE_PROXMOX_TEMPLATE")),
-                       ("proxmox_disk_storage", os.environ.get("ACCEPTANCE_PROXMOX_DISK_STORAGE")),
-                       ("proxmox_backup_storage", os.environ.get("ACCEPTANCE_PROXMOX_BACKUP_STORAGE"))):
+    for key, value in environment_fixtures().items():
         if value and key not in context:
             context[key] = value
     # Notifications go to the signed-in lab user, a registered application user.
@@ -876,10 +911,13 @@ def main() -> int:
                 terminal = client.wait_for_terminal(job["job_id"], poll_seconds=2)
                 row["job_id"] = job["job_id"]
                 row["first"] = summarize(terminal)
-                if approve == "auto":
-                    # Policy decides whether this request needs approval.
-                    approve = True if terminal.get("status") == "waiting_approval" else None
-                if approve is not None:
+                # Policy decides whether an "auto" request needs approval.
+                approve = decision_after_first(approve, terminal.get("status"))
+                if approve is not None and fixture_absent_in_proposals_only(approve, row["first"]):
+                    # Recorded and printed below like any other verdict; nothing was proposed or run.
+                    row["verdict"] = "fixture_absent"
+                    row["reason"] = row["first"]["error"]
+                elif approve is not None:
                     if terminal.get("status") != "waiting_approval":
                         raise AcceptanceFailure(f"expected an approval proposal, got {terminal.get('status')}")
                     if _tool_name(terminal) != tool:
@@ -891,39 +929,40 @@ def main() -> int:
                         client.approve_job(job["job_id"], confirm_name=confirmation_for(terminal))
                     terminal = client.wait_for_terminal(job["job_id"], poll_seconds=2)
                     row["after_decision"] = summarize(terminal)
-                _assert_history_roundtrip(client.get_history(chat), terminal, chat_id=chat)
-                worker = worker_evidence(terminal)
-                actual_tool = (worker or {}).get("proposed_tool") or _tool_name(terminal)
-                ok, detail = provider_ok(worker)
-                row["provider"] = detail
-                if actual_tool != tool:
-                    raise AcceptanceFailure(f"used {actual_tool} instead of {tool}")
-                if profile is not None:
-                    row["inference"] = inference_evidence(
-                        job_inference_metrics(client, job["job_id"], terminal.get("attempts")), profile)
-                limited = plan_limited(worker)
-                unset = provider_not_configured(tool, terminal, unset_families)
-                if limited:
-                    row["verdict"] = "plan_limited"
-                    row["reason"] = limited
-                elif unset:
-                    row["verdict"] = "not_configured"
-                    row["reason"] = unset
-                elif approve == "reject":
-                    # A rejected proposal never runs, so it has no tool result (live, 1 Dec 2026): its
-                    # evidence is the job ending denied with this proposal's rejection on record and
-                    # nothing executed.
-                    _assert_rejection_execution(proposed, terminal, {"expected_post_rejection_status": ["denied"]})
-                    row["provider"] = "not run: the proposal was rejected"
-                    row["verdict"] = "pass"
-                    row.pop("reason", None)
-                elif terminal.get("status") not in TERMINAL_OK or not ok:
-                    raise AcceptanceFailure(f"status={terminal.get('status')} {detail}")
-                else:
-                    row["verdict"] = "pass"
-                    row.pop("reason", None)
-                if row["verdict"] == "pass" and approve != "reject":
-                    record_created(tool, worker["tool_result"], context)
+                if row["verdict"] != "fixture_absent":
+                    _assert_history_roundtrip(client.get_history(chat), terminal, chat_id=chat)
+                    worker = worker_evidence(terminal)
+                    actual_tool = (worker or {}).get("proposed_tool") or _tool_name(terminal)
+                    ok, detail = provider_ok(worker)
+                    row["provider"] = detail
+                    if actual_tool != tool:
+                        raise AcceptanceFailure(f"used {actual_tool} instead of {tool}")
+                    if profile is not None:
+                        row["inference"] = inference_evidence(
+                            job_inference_metrics(client, job["job_id"], terminal.get("attempts")), profile)
+                    limited = plan_limited(worker)
+                    unset = provider_not_configured(tool, terminal, unset_families)
+                    if limited:
+                        row["verdict"] = "plan_limited"
+                        row["reason"] = limited
+                    elif unset:
+                        row["verdict"] = "not_configured"
+                        row["reason"] = unset
+                    elif approve == "reject":
+                        # A rejected proposal never runs, so it has no tool result (live, 1 Dec 2026): its
+                        # evidence is the job ending denied with this proposal's rejection on record and
+                        # nothing executed.
+                        _assert_rejection_execution(proposed, terminal, {"expected_post_rejection_status": ["denied"]})
+                        row["provider"] = "not run: the proposal was rejected"
+                        row["verdict"] = "pass"
+                        row.pop("reason", None)
+                    elif terminal.get("status") not in TERMINAL_OK or not ok:
+                        raise AcceptanceFailure(f"status={terminal.get('status')} {detail}")
+                    else:
+                        row["verdict"] = "pass"
+                        row.pop("reason", None)
+                    if row["verdict"] == "pass" and approve != "reject":
+                        record_created(tool, worker["tool_result"], context)
             except Exception as exc:  # record and continue with the next tool
                 row["verdict"] = "fail"
                 row["reason"] = f"{type(exc).__name__}: {str(exc)[:300]}"
