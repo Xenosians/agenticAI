@@ -1,4 +1,5 @@
 import hashlib
+import os
 import json
 import re
 
@@ -858,7 +859,8 @@ class MinistralHubBackend(
 
         print(f"[INFERENCE_INPUT] model={self.model_path.name!r} prompt_tokens={input_length} max_new_tokens={max_new_tokens}", flush=True)
 
-        output = (
+        reused = self._generate_with_prefix_cache(messages, tokenized, max_new_tokens)
+        output = reused if reused is not None else (
             self
             ._generate_with_active_profile(
                 **tokenized,
@@ -908,6 +910,63 @@ class MinistralHubBackend(
                 first_token_seconds=None,
             )
         )
+
+    def _prefix_cache_for_this_process(self):
+        """The routing-prefix cache when HUB_PREFIX_CACHE_DIR is set (decision 5 Dec 2026), else None."""
+        root = os.environ.get("HUB_PREFIX_CACHE_DIR", "").strip()
+        if not root:
+            return None
+        cache = getattr(self, "_prefix_cache", None)
+        if cache is None or str(cache.root) != root:
+            from subagents.llm.runtime.prefix_cache import PrefixCache
+
+            try:
+                min_tokens = int(os.environ.get("HUB_PREFIX_CACHE_MIN_TOKENS", "4096"))
+            except ValueError:
+                min_tokens = 4096
+            cache = PrefixCache(root, min_tokens=max(min_tokens, 1))
+            self._prefix_cache = cache
+        return cache
+
+    def _prefix_identity(self) -> str | None:
+        """What the cached keys and values depend on; None (no reuse) while any adapter is in play."""
+        if getattr(self, "_active_profile_adapter", None) is not None or getattr(self, "_hub_overlay_applied", False):
+            return None
+        import torch
+        import transformers
+
+        return f"{self.model_path}|base|torch={torch.__version__}|transformers={transformers.__version__}"
+
+    def _generate_with_prefix_cache(self, messages, tokenized, max_new_tokens):
+        """Generate reusing the stable system-prompt prefix's KV cache; None means "generate normally".
+
+        The stable prefix is what a different user turn would not change: the first token ids shared with the same
+        messages ending in a placeholder user turn. Greedy output is the same as a cold generation.
+        """
+        cache = self._prefix_cache_for_this_process()
+        identity = self._prefix_identity() if cache is not None else None
+        if cache is None or identity is None or len(messages) < 2 or messages[0].get("role") != "system":
+            return None
+        from subagents.llm.runtime.prefix_cache import stable_prefix_length
+
+        try:
+            probe = self.tokenizer.apply_chat_template(
+                [messages[0], {"role": "user", "content": "\u2063"}], return_tensors="pt", return_dict=True,
+            )
+            ids = tokenized["input_ids"][0]
+            stable = stable_prefix_length(ids.cpu(), probe["input_ids"][0])
+            if stable < cache.min_tokens:
+                return None
+            output = cache.generate(
+                self.model, ids, identity=identity, stable_tokens=stable,
+                max_new_tokens=max_new_tokens, do_sample=False,
+            )
+        except Exception as exc:  # noqa: BLE001 - reuse is an optimisation; any failure generates normally
+            print(f"[PREFIX_CACHE] not used error_type={type(exc).__name__}", flush=True)
+            return None
+        print(f"[PREFIX_CACHE] stable_tokens={stable} hits={cache.hits} misses={cache.misses} "
+              f"stored={cache.stored}", flush=True)
+        return output[0]
 
     def generate_observed(
         self,
