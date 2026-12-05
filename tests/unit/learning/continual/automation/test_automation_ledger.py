@@ -682,3 +682,90 @@ def test_qa_passes_run_only_when_idle_on_their_interval_and_show_in_the_status(t
     status = service.status()["qa_user"]
     assert status["enabled"] is True and status["latest"]["passed"] == 1
     assert status["recent_failure_classes"] == {"invalid_json": 1}
+
+
+class SilentTarget(Scans):
+    """VM 103 boots its installer ISO and never answers on its lab address (live 5 Dec 2026)."""
+
+    def scan(self, vmid):
+        self.targets.append(vmid)
+        if vmid == 103:
+            return {"outcome": "error", "target_vmid": vmid}
+        return {"outcome": "done", "target_vmid": vmid, "new_findings": 0}
+
+
+def test_a_target_that_never_answered_twice_rests_and_its_turn_goes_to_the_next(tmp_path, monkeypatch):
+    """Live 5 Dec 2026: VM 103 (OPNsense, never installed) was leased with Kali, which stopped the model store for
+    ten minutes, and "did not answer" after 7 minutes. A target whose last two scans in the ledger did not answer
+    rests for SCAN_REST_SECONDS: its turn goes to the next target, so nothing is started for it. The rest is visible
+    in the ledger (lab_scan_skipped) and ends on its own."""
+    import asyncio
+
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    monkeypatch.setattr(service_module, "automation_policy", lambda: LAB)
+    service, runtime, _specialists = build(tmp_path, monkeypatch)
+    monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: [])
+    service.ci_runner = None
+    for _ in range(2):
+        service.ledger.record("lab_scan_error", subject="103 10.77.0.102", reason="exit 255: the target did not answer")
+    scans = SilentTarget()
+    service.lab_scanner = scans
+    clock = [1000.0]
+    monkeypatch.setattr(service_module.time, "monotonic", lambda: clock[0])
+    service._last_activity = -10**6
+    service._scan_turn = 2  # 103's turn
+    asyncio.run(service.run_cycle())
+    assert scans.targets == [101]  # 103 rests: nothing leased for it; the next target scans instead
+    skipped = [row for row in service.ledger.recent() if row["action"] == "lab_scan_skipped"]
+    assert len(skipped) == 1 and skipped[0]["subject"].startswith("103 ")
+    assert "did not answer" in skipped[0]["reason"]
+
+
+def test_one_unanswered_scan_or_an_answer_in_between_does_not_rest_the_target(tmp_path, monkeypatch):
+    import asyncio
+
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    monkeypatch.setattr(service_module, "automation_policy", lambda: LAB)
+    service, runtime, _specialists = build(tmp_path, monkeypatch)
+    monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: [])
+    service.ci_runner = None
+    service.ledger.record("lab_scan_error", subject="103 10.77.0.102", reason="exit 255: the target did not answer")
+    service.ledger.record("lab_scan_done", subject="103 10.77.0.102", reason="1 open services, 0 new, 0 resolved")
+    service.ledger.record("lab_scan_error", subject="103 10.77.0.102", reason="exit 255: the target did not answer")
+    scans = SilentTarget()
+    service.lab_scanner = scans
+    clock = [1000.0]
+    monkeypatch.setattr(service_module.time, "monotonic", lambda: clock[0])
+    service._last_activity = -10**6
+    service._scan_turn = 2
+    asyncio.run(service.run_cycle())
+    assert scans.targets == [103]
+
+
+def test_a_rested_target_is_tried_again_after_the_rest(tmp_path, monkeypatch):
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    monkeypatch.setattr(service_module, "automation_policy", lambda: LAB)
+    service, runtime, _specialists = build(tmp_path, monkeypatch)
+    monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: [])
+    service.ci_runner = None
+    for _ in range(2):
+        service.ledger.record("lab_scan_error", subject="103 10.77.0.102", reason="exit 255: the target did not answer")
+    later = datetime.now(timezone.utc) + timedelta(seconds=service_module.SCAN_REST_SECONDS + 60)
+    monkeypatch.setattr(service_module, "_scan_clock", lambda: later)
+    scans = SilentTarget()
+    service.lab_scanner = scans
+    clock = [1000.0]
+    monkeypatch.setattr(service_module.time, "monotonic", lambda: clock[0])
+    service._last_activity = -10**6
+    service._scan_turn = 2
+    asyncio.run(service.run_cycle())
+    assert scans.targets == [103]

@@ -132,6 +132,11 @@ CI_KNOWN_HOSTS = CI_LIVE_DIRECTORY / "janus-ci-build_known_hosts"
 # Scheduled non-destructive lab scans from the Kali VM (owner, 1 Dec 2026; answer 2, 3 Dec): one target lab VM per
 # pass, in turn, every SCAN_SECONDS, only when idle. Findings go to Janus's own list (services/lab_scan.py).
 SCAN_SECONDS = 8 * 3600.0
+# A target whose last SCAN_REST_AFTER scans in the ledger all "did not answer" rests this long: its turn goes to the
+# next target, so nothing is started for it (live 5 Dec 2026: an OPNsense VM still booting its installer ISO was
+# leased with Kali, which stopped the model store for ten minutes, for a scan that could never run).
+SCAN_REST_AFTER = 2
+SCAN_REST_SECONDS = 7 * 86400.0
 # Idle self-learning from the internet (owner, 3 Dec 2026; answer 1: Janus's private SearXNG on this machine): one
 # pass every SELF_LEARNING_SECONDS when idle. Personal-machine automation (owner, 3 Dec: "the auto stuff is for me
 # only"): off unless CONTINUAL_SELF_LEARNING=1 on the owner's own deployment.
@@ -158,6 +163,11 @@ def automation_policy() -> dict | None:
     from services.lua_adapters.profile import automation_policy as declared
 
     return declared()
+
+
+def _scan_clock() -> datetime:
+    """Now, for the lab-scan rest (a separate name: _utc_now above returns ledger text)."""
+    return datetime.now(timezone.utc)
 
 
 def lab_proxmox_service():
@@ -1407,6 +1417,14 @@ class ContinualAutomationService:
         for _ in range(len(targets)):
             target = targets[self._scan_turn % len(targets)]
             self._scan_turn += 1
+            silent_since = self._target_resting(target)
+            if silent_since is not None:
+                self.ledger.record(
+                    "lab_scan_skipped", subject=f"{target} {self._scan_address(target)}",
+                    reason=f"its last {SCAN_REST_AFTER} scans did not answer (since {silent_since}); "
+                           f"it rests {int(SCAN_REST_SECONDS // 86400)} days, nothing was started for it")
+                print(f"[CONTINUAL] scheduled lab scan target={target} outcome=skipped reason=did_not_answer")
+                continue
             try:
                 result = await asyncio.to_thread(self.lab_scanner.scan, target)
             except Exception as exc:
@@ -1416,6 +1434,38 @@ class ContinualAutomationService:
             if not (result.get("outcome") == "waiting" and result.get("reason") == "already_running"):
                 break
         return result
+
+    def _scan_address(self, target: int) -> str:
+        targets = ((self.operator_automation or {}).get("scans") or {}).get("targets", {})
+        return str(targets.get(target, ""))
+
+    def _target_resting(self, target: int) -> str | None:
+        """The time of the older of the target's last SCAN_REST_AFTER scans when all of them "did not answer" and
+        the newest is younger than SCAN_REST_SECONDS; otherwise None (the target is scanned as usual)."""
+        try:
+            rows = self.ledger.recent(500)
+        except Exception:  # noqa: BLE001 - an unreadable ledger rests nothing
+            return None
+        own = []
+        for row in rows:  # newest first
+            action = str(row.get("action", ""))
+            if not action.startswith("lab_scan") or action in {"lab_scan_skipped", "lab_scan_waiting"}:
+                continue
+            if str(row.get("subject", "")).split()[:1] != [str(target)]:
+                continue
+            own.append(row)
+            if len(own) == SCAN_REST_AFTER:
+                break
+        if len(own) < SCAN_REST_AFTER or not all(
+                row.get("action") == "lab_scan_error" and "did not answer" in str(row.get("reason", "")) for row in own):
+            return None
+        try:
+            newest = datetime.strptime(str(own[0]["at"]), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except (KeyError, ValueError):
+            return None
+        if (_scan_clock() - newest).total_seconds() >= SCAN_REST_SECONDS:
+            return None
+        return str(own[-1].get("at"))
 
     def _turn_after_last_scan(self, targets: list[int]) -> int:
         """The index after the target of the newest lab scan in the ledger, or 0 when none is recorded."""
