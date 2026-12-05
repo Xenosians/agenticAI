@@ -1013,6 +1013,12 @@ class AgentRuntime:
                         arguments=(
                             arguments
                         ),
+
+                        # The step's own grounding: an optional read filter
+                        # whose value the user never wrote may be dropped.
+                        request_text=(
+                            task.user_request
+                        ),
                     )
                 )
 

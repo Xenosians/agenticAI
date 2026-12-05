@@ -352,3 +352,60 @@ def test_without_a_single_bound_value_nothing_is_dropped():
         intent=_group_intent(values=("vpn", "admins")), tool_name="fake_group_members",
         arguments={"argument_name": "vpn"}, tool_lookup=_group_lookup())
     assert result.arguments == {"argument_name": "vpn"}
+
+
+# ---- Live 5 Dec 2026 (cross-feature check "Who is on our wifi right now, and which Jira projects can I see?"):
+# routing reached both specialists, then the Jira worker proposed jira_project_list {'limit': 10,
+# 'query': 'jira_project_list'}: an optional grounded filter the user never wrote (the capability's own name) and
+# nothing the plan bound. SemanticGuard refused it as unbound and the whole answer failed. A filter value absent from
+# the user's words was invented; dropping it gives back the read the user asked for. A value the user did write may
+# be what they meant, so it stays the guard's refusal, as before.
+REQUEST = "Who is on our wifi right now, and which Jira projects can I see?"
+
+
+def _list_lookup(risk="read", optional=True):
+    fake_tool = {
+        "risk": risk,
+        "effect": "read" if risk == "read" else "mutation",
+        "requires_approval": risk != "read",
+        "resource_type": "fake.project",
+        "operation_kind": "read" if risk == "read" else "update",
+        "permission": "fake.project.read",
+        "grounded_arguments": ["query"],
+        "parameters": {"query": {"type": "str"}, "limit": {"type": "int"}},
+        "required_arguments": [] if optional else ["query"],
+    }
+    return lambda name: fake_tool if name == "fake_project_list" else None
+
+
+def _list_intent(values=None, effect="read"):
+    return SemanticIntent(summary="list projects", effect=effect, allowed_tools=["fake_project_list"],
+                          allowed_arguments={"query": list(values)} if values else {})
+
+
+def test_an_unbound_optional_filter_the_user_never_wrote_is_dropped_not_refused():
+    result = bind_authoritative_grounded_arguments(
+        intent=_list_intent(), tool_name="fake_project_list",
+        arguments={"limit": 10, "query": "jira_project_list"}, tool_lookup=_list_lookup(), request_text=REQUEST)
+    assert result.arguments == {"limit": 10}
+    assert [(event.argument_name, event.action, event.source) for event in result.events] == [
+        ("query", "dropped_unbound_filter", "trusted_semantic_contract")]
+
+
+def test_a_filter_the_user_wrote_a_required_argument_or_a_change_is_never_dropped():
+    cases = [
+        (_list_lookup(), _list_intent(), {"query": "wifi"}),  # the user wrote it: maybe meant, guard decides
+        (_list_lookup(optional=False), _list_intent(), {"query": "invented"}),  # required
+        (_list_lookup(risk="medium"), _list_intent(effect="mutation"), {"query": "invented"}),  # a change
+    ]
+    for lookup, intent, arguments in cases:
+        result = bind_authoritative_grounded_arguments(
+            intent=intent, tool_name="fake_project_list", arguments=dict(arguments), tool_lookup=lookup,
+            request_text=REQUEST)
+        assert result.arguments == arguments
+        assert all(event.action != "dropped_unbound_filter" for event in result.events)
+    # Without the request text (every caller before this change) nothing is dropped.
+    result = bind_authoritative_grounded_arguments(
+        intent=_list_intent(), tool_name="fake_project_list", arguments={"query": "jira_project_list"},
+        tool_lookup=_list_lookup())
+    assert result.arguments == {"query": "jira_project_list"}

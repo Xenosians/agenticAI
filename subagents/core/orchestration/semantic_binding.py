@@ -4,7 +4,9 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from subagents.core.definitions.types import AgentDefinition, SemanticIntent
-from subagents.core.orchestration.intent_contract import trusted_grounded_arguments, trusted_tool_effect
+from subagents.core.orchestration.intent_contract import (
+    trusted_grounded_arguments, trusted_required_arguments, trusted_tool_effect,
+)
 from subagents.core.tooling.capabilities import normalize_argument_values
 from tools.registry import get_tool
 
@@ -147,6 +149,22 @@ def determined_read_call(
     return {"name": tool_name, "arguments": arguments}
 
 
+def _optional_argument(tool_name: str, tool: dict, argument_name: str) -> bool:
+    try:
+        return argument_name not in trusted_required_arguments(tool_name=tool_name, tool=tool)
+    except ValueError:
+        return False  # incomplete metadata: SemanticGuard decides, as before
+
+
+def _absent_from(text: str, value: Any) -> bool:
+    """True when no part of a proposed string value occurs in the request text (case-insensitive)."""
+    values = value if isinstance(value, list) else [value]
+    if not values or not all(isinstance(item, str) and item.strip() for item in values):
+        return False
+    folded = text.casefold()
+    return all(item.strip().casefold() not in folded for item in values)
+
+
 def bind_authoritative_grounded_arguments(
     *,
     intent: SemanticIntent,
@@ -156,6 +174,7 @@ def bind_authoritative_grounded_arguments(
         Any,
     ],
     tool_lookup: ToolLookup = get_tool,
+    request_text: str | None = None,
 ) -> SemanticBindingResult:
     """
     Apply deterministic authority-preserving binding to one worker
@@ -270,6 +289,29 @@ def bind_authoritative_grounded_arguments(
                         worker_value=rebound.pop(argument_name),
                         bound_value=None,
                         source="capability_default",
+                    )
+                )
+
+            # An OPTIONAL grounded filter of a READ that the plan never bound and
+            # whose value the user never wrote (live 5 Dec 2026: jira_project_list
+            # query='jira_project_list', the capability's own name). The worker
+            # invented it; dropping it gives back the read the user asked for and
+            # names no target. A value found in the request (the user may have
+            # meant it), a required argument, or any argument of a change is
+            # still left for SemanticGuard, exactly as before.
+            elif (
+                request_text is not None
+                and argument_name in rebound
+                and trusted_tool_effect(tool) == "read"
+                and _optional_argument(tool_name, tool, argument_name)
+                and _absent_from(request_text, rebound[argument_name])
+            ):
+                events.append(
+                    SemanticBindingEvent(
+                        argument_name=argument_name,
+                        action="dropped_unbound_filter",
+                        worker_value=rebound.pop(argument_name),
+                        bound_value=None,
                     )
                 )
 
