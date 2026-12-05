@@ -448,3 +448,32 @@ def test_a_vm_named_in_keep_is_never_stopped_to_make_room(tmp_path):
         leases.acquire(104, purpose="lab scan of VM 101", minutes=60, keep=(101,))
     assert refused.value.code == "node_memory_low"
     assert proxmox.guests[101]["status"] == "running" and ("shutdown", 101) not in proxmox.calls
+
+
+def test_a_lease_right_after_a_stop_waits_for_the_node_reading_to_settle(tmp_path):
+    """Live 5 Dec 2026: the scan that follows a CI run in the same cycle was refused node_memory_low three times;
+    Proxmox's node reading still counted the CI VM stopped three seconds before (settled, the node had room)."""
+    proxmox, clock = Proxmox(free_gib=4.0), Clock()
+    ledger = AutomationLedger(tmp_path / "automation")
+    slept = []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        proxmox.free_gib = 4.0                      # the reading catches up with the stop
+
+    leases = LabLeases(tmp_path / "leases.json", service=lambda: proxmox, ledger=ledger, clock=clock, sleep=sleep)
+    lease = leases.acquire(102, purpose="CI", minutes=30)
+    assert leases.release(lease["id"])
+    proxmox.free_gib = 1.0                          # still counts VM 102 a few seconds after its stop
+    leases.acquire(104, purpose="lab scan of VM 101", minutes=60)
+    assert proxmox.guests[104]["status"] == "running" and slept == [5]
+
+
+def test_without_a_recent_stop_a_full_node_is_refused_at_once(tmp_path):
+    proxmox, clock = Proxmox(free_gib=1.0), Clock()
+    slept = []
+    leases = LabLeases(tmp_path / "leases.json", service=lambda: proxmox, ledger=AutomationLedger(tmp_path / "a"),
+                       clock=clock, sleep=slept.append)
+    with pytest.raises(LeaseRefused) as refused:
+        leases.acquire(104, purpose="x", minutes=60)
+    assert refused.value.code == "node_memory_low" and slept == []

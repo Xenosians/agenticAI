@@ -41,6 +41,10 @@ LAB_TAG = "janus-vm"
 MAX_LAB_RUNNING = 2
 MAX_LEASE_MINUTES = 6 * 60
 HEADROOM_MIB = 512                  # free memory the node keeps beyond the VM's own
+# Proxmox's node memory reading follows a stop by a few seconds; a lease within this long of one of Janus's own stops
+# waits up to SETTLE_TRIES x 5 s for the reading before it decides the node is full.
+SETTLE_SECONDS = 120
+SETTLE_TRIES = 6
 AUTOMATION_OWNER = "automation:lab"
 
 
@@ -64,6 +68,7 @@ class LabLeases:
         self.sleep = sleep
         self.yields = tuple(int(vmid) for vmid in yields)
         self._lock = threading.RLock()
+        self._last_stop: float | None = None
 
     # ---- saved leases --------------------------------------------------------------------------------------
 
@@ -163,6 +168,14 @@ class LabLeases:
                                    "only a stopped lab VM.")
             running = sum(1 for state in states.values() if state != "stopped")
             memory = service.guest_config(guest["node"], vmid)["data"].get("memory_mib") or 0
+            if (running < MAX_LAB_RUNNING and self._last_stop is not None
+                    and self.clock() - self._last_stop < SETTLE_SECONDS):
+                # Live 5 Dec 2026: every scan right after a CI run was refused node_memory_low, because the node's
+                # reading still counted the CI VM stopped seconds before. Let the reading settle first.
+                for _ in range(SETTLE_TRIES):
+                    if self._free_mib(service, guest["node"]) >= memory + HEADROOM_MIB:
+                        break
+                    self.sleep(5)
             made_room: list[int] = []
             if running >= MAX_LAB_RUNNING or self._free_mib(service, guest["node"]) < memory + HEADROOM_MIB:
                 made_room = self._make_room(service, guests, states, guest, memory, purpose,
@@ -229,6 +242,7 @@ class LabLeases:
             self.ledger.record("lab_vm_stop_failed", subject=f"{lease['vmid']} {lease['name']}", reason=reason,
                                details={"status": receipt.get("status"), "lease": lease["id"]})
             return False
+        self._last_stop = self.clock()
         data = self._load()
         data.pop(lease["id"], None)
         self._save(data)
