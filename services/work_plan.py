@@ -29,6 +29,10 @@ from typing import Any
 SCHEMA = "ticket-work-plan.v1"
 TICKET_KEY = re.compile(r"[A-Z][A-Z0-9_]{0,9}-[1-9][0-9]{0,8}")
 _ANY_KEY = re.compile(r"\b[A-Z][A-Z0-9_]{0,9}-[1-9][0-9]{0,8}\b")
+# Markdown emphasis and code marks a model adds around words ("**SUP-27**", "`x`"): requests are plain text.
+_MARKDOWN = re.compile(r"(\*\*|__|`)")
+# Dates and clock times: a draft may repeat one the ticket states, never invent one (live 5 Dec: an "example" date).
+_DATE_OR_TIME = re.compile(r"\b\d{4}-\d{1,2}-\d{1,2}\b|\b\d{1,2}/\d{1,2}/\d{2,4}\b|\b\d{1,2}:\d{2}\b")
 COMMENT_LIMIT = 10
 SUMMARY_CHARACTERS = 300
 COMMENT_CHARACTERS = 400
@@ -70,8 +74,9 @@ def work_plan_messages(ticket, comments) -> list[dict[str, str]]:
         '"<the ONE concrete action the agent should send you next>"}. The request is ONE concrete action, never '
         'several steps. If the ticket lacks a value the work needs, the action is a reply asking for it, written '
         'exactly as: Add a comment to <KEY>: "<the reply, in quotes>". Use the ticket key you were given and no other. '
-        "Never invent names, addresses, hosts or values the ticket does not state. Never propose moving the ticket "
-        "to Done; the agent decides that separately, with approval."
+        "Never invent names, addresses, hosts, dates, times or values the ticket does not state, not even as an "
+        "example. Plain text only, no markdown. Never propose moving the ticket to Done; the agent decides that "
+        "separately, with approval."
     )
     lines = [
         f"key: {ticket.key}",
@@ -107,8 +112,12 @@ def _json_object(text: str) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
-def plan_from_model(text: str, key: str) -> tuple[str, str] | None:
-    """(plan, request) when the model's draft is usable for this ticket, else None."""
+def plan_from_model(text: str, key: str, ticket_text: str = "") -> tuple[str, str] | None:
+    """(plan, request) when the model's draft is usable for this ticket, else None.
+
+    ``ticket_text`` is the ticket's own words (summary and comments as read): a date or time in the draft must
+    appear there, so the draft never presents an invented value as a fact or an example.
+    """
     from services.extensions.store import sensitive_content
 
     value = _json_object(text)
@@ -117,7 +126,9 @@ def plan_from_model(text: str, key: str) -> tuple[str, str] | None:
     plan, request = value.get("plan"), value.get("request")
     if not isinstance(plan, str) or not isinstance(request, str):
         return None
-    plan, request = plan.strip(), request.strip()
+    plan, request = _MARKDOWN.sub("", plan).strip(), _MARKDOWN.sub("", request).strip()
+    if any(found not in ticket_text for found in _DATE_OR_TIME.findall(plan + " " + request)):
+        return None
     if (not plan or not request or "\n" in plan or "\n" in request
             or len(plan) > PLAN_CHARACTERS or len(request) > REQUEST_CHARACTERS):
         return None
@@ -148,8 +159,9 @@ async def build_work_plan(tickets, ticket_key: str, draft: Draft | None) -> dict
 
     drafted = None
     if draft is not None:
+        ticket_text = " ".join([ticket.summary or ""] + [comment.body or "" for comment in comments])
         try:
-            drafted = plan_from_model(await draft(work_plan_messages(ticket, comments)), key)
+            drafted = plan_from_model(await draft(work_plan_messages(ticket, comments)), key, ticket_text)
         except Exception as exc:  # noqa: BLE001 - any model failure falls back to the fixed request
             print(f"[WORK_PLAN] Draft failed ticket={key} error_type={type(exc).__name__}", flush=True)
     plan, request = drafted or fixed_plan(ticket)

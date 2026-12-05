@@ -388,6 +388,21 @@ def proposed_tool(
                 "confirmation_text"
             ] = confirmation
 
+        # Values Janus composed, not written by the owner, are marked
+        # "generated" on the approval card (owner decisions 4-5 Dec 2026,
+        # empty values slice 2). Only for an approval, never a target.
+        if result.get("approval_id"):
+            from subagents.core.tooling.generated_values import generated_arguments
+            from tools.registry import get_tool
+
+            generated = generated_arguments(
+                get_tool(tool_name) or {},
+                arguments,
+                str(result_dict.get("user_request") or ""),
+            )
+            if generated:
+                proposal["generated_arguments"] = generated
+
         return proposal
 
     return None

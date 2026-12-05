@@ -64,6 +64,49 @@ def test_tiny_production_requests_have_small_trusted_packets(production_registry
             assert descriptor["intent_metadata"]["requires_approval"] == tool["requires_approval"]
 
 
+@pytest.mark.parametrize("user_request,expected", [
+    # Live 5 Dec 2026 (SUP-27): the comment's own words ("read", "planned", "test") were counted as requested
+    # operations, so this fell back to the whole catalog (~45 s) and the model answered in prose. Quoted text is
+    # the value to write, not the request.
+    ('Add a comment to SUP-27: "Janus end-to-end test: read, planned and commented through approvals."',
+     "ticket_add_comment"),
+    ("Add a comment to SUP-24: \u201cPlease restart the VPN and then run the tests again.\u201d", "ticket_add_comment"),
+    ('Create a Jira ticket in project SUP with summary "Delete the old backups and list the Proxmox nodes".',
+     "ticket_create"),
+])
+def test_quoted_values_are_content_not_requested_operations(production_registry, user_request, expected):
+    selection = DeterministicCandidateSelector().select(user_request, production_registry)
+    assert not selection.fallback_required, selection.reason
+    assert expected in {name for candidate in selection.candidates for name in candidate.capability_names}
+
+
+def test_quoted_text_counts_when_the_words_around_it_name_nothing(production_registry):
+    # Only quoted text, or a quoted command after a vague verb: the request is read exactly as before.
+    for request in ('"List Proxmox VE nodes"', 'Please do "List Proxmox VE nodes"'):
+        selection = DeterministicCandidateSelector().select(request, production_registry)
+        before = DeterministicCandidateSelector()._select(request, production_registry)
+        assert selection == before
+        assert "proxmox_nodes" in {name for candidate in selection.candidates for name in candidate.capability_names}
+
+
+@pytest.mark.parametrize("user_request", [
+    'Show git status for "/tmp/demo"',
+    'Run "git status" in /tmp/demo',
+    'Check account status for "alice"',
+    'Get Jira ticket "OPS-12"',
+])
+def test_a_request_that_matched_before_keeps_the_same_selection(production_registry, user_request):
+    selector = DeterministicCandidateSelector()
+    assert selector.select(user_request, production_registry) == selector._select(user_request, production_registry)
+
+
+def test_an_unclosed_quote_is_not_treated_as_a_value(production_registry):
+    # Without a closing mark nothing is quoted: the whole text stays evidence, as before.
+    with_quote = DeterministicCandidateSelector().select('List Proxmox VE nodes "now', production_registry)
+    assert not with_quote.fallback_required
+    assert "proxmox_nodes" in {name for candidate in with_quote.candidates for name in candidate.capability_names}
+
+
 def test_shared_capabilities_keep_all_owners(production_registry):
     selection = DeterministicCandidateSelector().select("Get Jira ticket OPS-12", production_registry)
     expected = {agent.name for agent in production_registry.list_agents() if "ticket_get" in agent.tools}

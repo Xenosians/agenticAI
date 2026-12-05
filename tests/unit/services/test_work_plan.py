@@ -151,3 +151,30 @@ def test_the_prompt_quotes_ticket_text_as_data_and_bounds_it():
 def test_plan_from_model_accepts_a_fenced_json_answer():
     fenced = "```json\n" + GOOD + "\n```"
     assert plan_from_model(fenced, "SUP-24")[1].startswith("Add a comment to SUP-24:")
+
+
+def test_markdown_around_the_key_is_removed_so_the_request_routes():
+    """Live 5 Dec (SUP-27): the draft wrote **SUP-27**; the request must be plain text."""
+    reply = ('{"plan": "Ask the requester to confirm the **test** result.", '
+             '"request": "Add a comment to **SUP-24**: \\"Please confirm the test result.\\""}')
+    plan = run(build_work_plan(Tickets(), "SUP-24", Model(reply)))
+    assert plan["drafted_by"] == "model"
+    assert plan["request"] == 'Add a comment to SUP-24: "Please confirm the test result."'
+    assert plan["plan"] == "Ask the requester to confirm the test result."
+
+
+def test_a_date_or_time_the_ticket_does_not_state_is_never_shown():
+    """Live 5 Dec (SUP-27): the draft invented "2024-05-20 at 14:30" as an example; a value that is not in the
+    ticket is refused, and the owner writes the request instead."""
+    for invented in ("Test ran on 2024-05-20 at 14:30", "due 20/05/2024", "at 09:15 tomorrow"):
+        reply = ('{"plan": "Ask for the result.", "request": "Add a comment to SUP-24: \\"' + invented + '\\""}')
+        plan = run(build_work_plan(Tickets(), "SUP-24", Model(reply)))
+        assert plan["drafted_by"] == "janus", invented
+        assert plan["request"] == ""
+
+
+def test_a_date_the_ticket_states_may_be_repeated():
+    ticket = record(summary="Laptop return due 2026-12-20")
+    reply = '{"plan": "Remind the user.", "request": "Add a comment to SUP-24: \\"Please return it by 2026-12-20.\\""}'
+    plan = run(build_work_plan(Tickets(ticket=ticket), "SUP-24", Model(reply)))
+    assert plan["drafted_by"] == "model" and "2026-12-20" in plan["request"]

@@ -74,9 +74,9 @@ def proposal(tmp_path):
     return result, store
 
 
-def job_proposal(*results):
+def job_proposal(*results, request="request"):
     """The proposal Phoenix stores for the job and the approval card renders."""
-    hub = asdict(HubResult(status=results[0].status, user_request="request",
+    hub = asdict(HubResult(status=results[0].status, user_request=request,
                            routes=[item.agent_name for item in results], results=list(results)))
     return completion_payload(SimpleNamespace(attempt=1), hub)["proposed_tool"]
 
@@ -125,3 +125,27 @@ def test_a_destructive_proposal_names_the_exact_text_the_owner_must_type():
                            proposed_tool="proxmox_snapshot_create", proposed_arguments={},
                            approval_id="approval-2", approval_arguments={**frozen, "snapshot": "s1"})
     assert "confirmation_text" not in job_proposal(snapshot)
+
+
+def test_the_card_names_each_value_janus_generated():
+    """Owner decisions 4-5 Dec 2026 (empty values, slice 2): every value Janus composed is marked "generated" on the
+    approval card; a value in the owner's own words and a target are not."""
+    composed = AgentResult(task_id="t", agent_name="ticket-specialist", status="approval_required",
+                           proposed_tool="ticket_create", proposed_arguments={},
+                           approval_id="approval-3",
+                           approval_arguments={"project_key": "SUP", "summary": "Printer on floor 2 is offline"})
+    assert job_proposal(composed, request="open a ticket in SUP, the printer upstairs stopped working") == {
+        "tool": "ticket_create", "arguments": {"project_key": "SUP", "summary": "Printer on floor 2 is offline"},
+        "approval_id": "approval-3", "generated_arguments": ["summary"]}
+
+    stated = AgentResult(task_id="t", agent_name="ticket-specialist", status="approval_required",
+                         proposed_tool="ticket_create", proposed_arguments={}, approval_id="approval-4",
+                         approval_arguments={"project_key": "SUP", "summary": "VPN drops every hour"})
+    assert "generated_arguments" not in job_proposal(
+        stated, request='Create a ticket in SUP with summary "VPN drops every hour".')
+
+
+def test_a_read_never_carries_generated_values():
+    read = AgentResult(task_id="read", agent_name="ticket-specialist", status="success",
+                       proposed_tool="ticket_get", proposed_arguments={"ticket_key": "SUP-1"})
+    assert "generated_arguments" not in job_proposal(read, request="show SUP-1")

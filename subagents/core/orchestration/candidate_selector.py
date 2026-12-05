@@ -170,6 +170,16 @@ _STOP_WORDS = frozenset("a an and are as at be by can could do does for from how
                         + "any some every each all".split())
 
 
+# Text inside closed double quotes (straight or curly) is a value to write: a comment, a summary. Its words are not
+# requested operations (live 5 Dec 2026: a comment saying "read, planned and commented" widened routing to the whole
+# catalog). Single quotes are left alone: they are also apostrophes.
+_QUOTED_VALUE = re.compile(r'"[^"\n]*"|\u201c[^\u201d\n]*\u201d')
+
+
+def _without_quoted_values(text: str) -> str:
+    return _QUOTED_VALUE.sub(" ", text)
+
+
 def _terms(text: str) -> set[str]:
     # Acronym plurals ("VMs", "SSDs", "CPUs") are their singular; the general
     # rule below skips words this short. An all-capital word ("DNS") is not.
@@ -208,6 +218,18 @@ class DeterministicCandidateSelector:
     def select(self, user_request: str, registry: AgentRegistry) -> CandidateSet:
         if not isinstance(user_request, str):
             raise ValueError("Candidate request must be text")
+        # The whole request is read first, exactly as before. Only when it would fall back to the whole catalog are
+        # quoted values read as content: if the words around them identify the operation, that compact packet is
+        # used. A request that matched before keeps the same selection (a quoted command keeps its evidence).
+        selection = self._select(user_request, registry)
+        around = _without_quoted_values(user_request)
+        if selection.fallback_required and around != user_request:
+            outside = self._select(around, registry)
+            if not outside.fallback_required:
+                return outside
+        return selection
+
+    def _select(self, user_request: str, registry: AgentRegistry) -> CandidateSet:
         query = _terms(user_request)
         if not query:
             return CandidateSet(fallback_required=True, reason="no_query_evidence")
