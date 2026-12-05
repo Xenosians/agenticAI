@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
+import subprocess
 import time
 import uuid
 
@@ -128,6 +130,10 @@ CI_SECONDS = 3600.0
 CI_LIVE_DIRECTORY = Path.home() / ".config" / "janus-live"
 CI_KEY = CI_LIVE_DIRECTORY / "janus-vm_ed25519"
 CI_KNOWN_HOSTS = CI_LIVE_DIRECTORY / "janus-ci-build_known_hosts"
+# Snyk in the lab CI (owner, 5 Dec 2026: "add snyk inside the proxmox ci/cd and like set it to oversee the whole
+# project too"): each tested commit is also scanned in the same lease, only with this private (0600) file holding the
+# owner's Snyk token and org id (services/snyk_scan.py).
+SNYK_CREDENTIALS = CI_LIVE_DIRECTORY / "snyk.json"
 
 # Scheduled non-destructive lab scans from the Kali VM (owner, 1 Dec 2026; answer 2, 3 Dec): one target lab VM per
 # pass, in turn, every SCAN_SECONDS, only when idle. Findings go to Janus's own list (services/lab_scan.py).
@@ -302,6 +308,8 @@ class ContinualAutomationService:
         self._latest_self_learning: dict | None = None
         self.qa_user = self._build_qa_user()
         self._next_qa = 0.0
+        self.snyk_triage = self._build_snyk_triage()
+        self._triaged: dict[str, str] = {}
         self._latest_qa: dict | None = None
         self._latest_specialist_cycle: dict | None = None
         self._latest_remote_dispatch: dict | None = None
@@ -469,6 +477,8 @@ class ContinualAutomationService:
             },
             # The QA user (owner, 5 Dec 2026): the latest plan-only pass and the failure classes of recent findings.
             "qa_user": self._qa_status(),
+            # Snyk in the lab CI (owner, 5 Dec 2026): per repository, the last scanned commit and its counts.
+            "snyk": self._snyk_status(),
             # What Janus did on its own, newest first, and whether the owner paused it.
             "automation": {
                 "paused": self.ledger.paused(),
@@ -1267,7 +1277,11 @@ class ContinualAutomationService:
         if ci is None or not (CI_KEY.is_file() and CI_KNOWN_HOSTS.is_file()):
             return None
         from services.ci_runner import CiRunner, github_head, repositories_from, ssh_remote
+        from services.snyk_scan import SnykScanner, load_credentials
 
+        credentials = load_credentials(SNYK_CREDENTIALS)
+        security = None if credentials is None else SnykScanner(
+            self.ledger.directory.parent / "snyk", credentials=credentials, ledger=self.ledger)
         return CiRunner(
             self.ledger.directory.parent / "ci",
             vmid=ci["vmid"],
@@ -1276,7 +1290,84 @@ class ContinualAutomationService:
             ledger=self.ledger,
             head=github_head,
             remote=ssh_remote(host=ci["host"], user=ci["user"], key=CI_KEY, known_hosts=CI_KNOWN_HOSTS),
+            security=security,
         )
+
+    def _snyk_status(self) -> dict:
+        security = getattr(self.ci_runner, "security", None)
+        if security is None:
+            return {"enabled": False}
+        try:
+            latest = security.latest()
+            triage = {key: self.snyk_triage.latest(key) for key in latest} if self.snyk_triage is not None else {}
+        except Exception:  # noqa: BLE001 - status never fails on the scan store
+            latest, triage = {}, {}
+        return {"enabled": True, "latest": latest, "triage": {key: value for key, value in triage.items() if value}}
+
+    def _build_snyk_triage(
+        self,
+    ):
+        """The local model's triage of Snyk's report (owner, 6 Dec 2026): only where the Snyk scan exists."""
+        security = getattr(self.ci_runner, "security", None)
+        if security is None:
+            return None
+        from services.snyk_triage import SnykTriage
+
+        repositories = dict(getattr(getattr(self.runtime, "settings", None), "git_repositories", None) or {})
+        runtime = self.runtime
+
+        def source(sha: str, path: str) -> str | None:
+            # Only the AI repository is checked out on this machine under its CI key; the scanned commit's file.
+            root = repositories.get("ai")
+            if not root or not re.fullmatch(r"[0-9a-f]{40}", sha) or not re.fullmatch(r"[A-Za-z0-9_./-]+", path) \
+                    or ".." in path.split("/") or path.startswith("/"):
+                return None
+            try:
+                result = subprocess.run(["git", "-C", str(root), "show", f"{sha}:{path}"], capture_output=True,
+                                        text=True, timeout=30)
+            except (OSError, subprocess.TimeoutExpired):
+                return None
+            return result.stdout if result.returncode == 0 and len(result.stdout) < 2_000_000 else None
+
+        async def model(messages: list[dict]) -> str:
+            from subagents.llm.runtime.scheduler import InferencePriority, job_turn
+            from subagents.llm.runtime.stages import InferenceStage
+
+            # The hub model judges at chat-answer priority and takes its turn behind every user job.
+            with job_turn():
+                return await runtime.inference.generate(
+                    stage=InferenceStage.PRIMARY_RESPONSE, model_key=runtime.settings.hub_model_key,
+                    messages=messages, max_new_tokens=200, priority=InferencePriority.PRIMARY_RESPONSE)
+
+        return SnykTriage(security.directory / "triage", model=model, source=source, ledger=self.ledger)
+
+    async def _scheduled_snyk_triage(
+        self,
+    ) -> dict | None:
+        """Triage each repository's newest Snyk scan once, only while no request runs (owner, 6 Dec 2026)."""
+        security = getattr(self.ci_runner, "security", None)
+        if self.snyk_triage is None or security is None or self.runtime.active_jobs:
+            return None
+
+        def idle() -> bool:
+            scheduler = getattr(self.runtime, "gpu_scheduler", None)
+            return not self.runtime.active_jobs and not getattr(scheduler, "queue_depth", 0)
+
+        for key, entry in sorted(security.latest().items()):
+            sha = (entry or {}).get("sha")
+            if not sha or self._triaged.get(key) == sha or self.snyk_triage.complete(key, sha):
+                continue
+            try:
+                result = await self.snyk_triage.triage(key, sha, security.summaries(key), idle=idle)
+            except Exception as exc:
+                print(f"[CONTINUAL] snyk triage failed repository={key} error={type(exc).__name__}: {str(exc)[:200]}")
+                self._triaged[key] = sha
+                continue
+            if result.get("outcome") == "done":
+                self._triaged[key] = sha
+                print(f"[CONTINUAL] snyk triage repository={key} counts={result.get('counts')}")
+            return result
+        return None
 
     def _build_lab_scanner(
         self,
@@ -1622,6 +1713,7 @@ class ContinualAutomationService:
         await self._scheduled_scan()
         await self._scheduled_self_learning()
         await self._scheduled_qa()
+        await self._scheduled_snyk_triage()
 
         if not self.settings.auto_train:
             # Collection-only mode: evidence remains pending and no cycle

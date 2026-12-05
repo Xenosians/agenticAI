@@ -86,6 +86,30 @@ def test_groq_endpoint_and_nested_harness_identifier():
     assert harness_provider("groq/openai/gpt-oss-120b") == "groq"
 
 
+@pytest.mark.parametrize("model", [
+    "openrouter/openrouter/free", "groq/openai/gpt-oss-120b", "anthropic/claude-sonnet-4.5",
+    "openrouter/deepseek/deepseek-chat-v3.1:free", "opencode/qwen3-coder@2026-01", "ollama/qwen3:4b",
+])
+def test_real_harness_model_identifiers_are_accepted(model):
+    from services.extensions.harness import split_harness_model
+    provider, identifier = split_harness_model(model)
+    assert f"{provider}/{identifier}" == model
+
+
+@pytest.mark.parametrize("model", [
+    "openrouter/--help", "openrouter/-x", "openrouter/a b", "openrouter/a\nb", "openrouter/$(reboot)",
+    "openrouter/a;b", "openrouter/a`b`", "openrouter/a|b", "openrouter/../../etc/passwd", "openrouter/a//b",
+    "openrouter/a/", "openrouter/" + "x" * 300, "openrouter/caf\u00e9",
+])
+def test_a_harness_model_identifier_never_becomes_an_option_or_a_path(model):
+    """Snyk Code (5 Dec 2026, python/CommandInjection at api/extensions.py:40): the stored model identifier flows
+    into the harness's argument list (``--model <identifier>``). No shell runs, but an identifier starting with
+    "-" would be read as another option and "../" walks paths; the save and every run refuse them."""
+    from services.extensions.harness import split_harness_model
+    with pytest.raises(ValueError):
+        split_harness_model(model)
+
+
 def test_remote_transport_rejects_truncated_proposals(monkeypatch):
     async def fake(*args, **kwargs):
         return {"choices": [{"message": {"content": '{"tool":'}, "finish_reason": "length"}]}

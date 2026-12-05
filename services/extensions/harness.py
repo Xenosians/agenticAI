@@ -87,6 +87,9 @@ def split_harness_model(
         )
     )
 
+    # The identifier reaches the harness's argument list (``--model <identifier>``). No shell runs, but it must
+    # never read as another option ("-x") or walk paths ("../"): Snyk Code, 5 Dec 2026 (CommandInjection from the
+    # stored connection into create_subprocess_exec). Real ids stay valid: "deepseek/deepseek-chat-v3.1:free".
     if (
         not separator
         or not identifier
@@ -94,6 +97,11 @@ def split_harness_model(
             r"[a-z0-9_-]+",
             provider,
         )
+        or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._:@+-]*(/[A-Za-z0-9][A-Za-z0-9._:@+-]*)*",
+            identifier,
+        )
+        or len(identifier) > 200
     ):
         raise ValueError(
             "Use an explicit "

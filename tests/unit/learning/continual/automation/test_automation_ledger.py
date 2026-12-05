@@ -402,6 +402,93 @@ def test_a_refused_automation_block_starts_no_personal_automation(tmp_path, monk
     assert service.status()["operator_automation"] == {"enabled": False, "error": "lua_adapter_configuration_invalid"}
 
 
+def test_snyk_scans_ride_the_owners_ci_only_with_its_private_credentials_file(tmp_path, monkeypatch):
+    """Owner, 5 Dec 2026: Snyk inside the lab CI/CD, overseeing the whole project; owner-only like the rest. The
+    scanner exists only with the automation block, a CI runner and a private (0600) credentials file."""
+    import json
+    import os
+
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    for name in ("CI_KEY", "CI_KNOWN_HOSTS"):
+        path = tmp_path / name.lower()
+        path.write_text("present", encoding="utf-8")
+        monkeypatch.setattr(service_module, name, path)
+    credentials = tmp_path / "snyk.json"
+    monkeypatch.setattr(service_module, "SNYK_CREDENTIALS", credentials)
+
+    def built(name):
+        folder = tmp_path / name
+        folder.mkdir()
+        return build(folder, monkeypatch)[0]
+
+    monkeypatch.setattr(service_module, "automation_policy", lambda: LAB)
+    assert built("a").ci_runner.security is None                 # no credentials file: CI runs without Snyk
+    credentials.write_text(json.dumps({"token": "11111111-2222-4333-8444-555555555555",
+                                       "org": "99999999-8888-4777-8666-555555555555"}), encoding="utf-8")
+    os.chmod(credentials, 0o600)
+    service = built("b")
+    assert service.ci_runner.security is not None
+    assert service.status()["snyk"]["enabled"] is True and service.status()["snyk"]["latest"] == {}
+    assert "11111111-2222" not in json.dumps(service.status())
+    if os.name == "posix":
+        os.chmod(credentials, 0o644)                              # readable by others: refused
+        assert built("c").ci_runner.security is None
+        os.chmod(credentials, 0o600)
+    monkeypatch.setattr(service_module, "automation_policy", lambda: None)
+    service = built("d")
+    assert service.ci_runner is None and service.status()["snyk"] == {"enabled": False}
+
+
+def test_a_new_snyk_scan_is_triaged_by_the_local_model_while_idle_and_shows_in_the_status(tmp_path, monkeypatch):
+    """Owner, 6 Dec 2026: the local LLM understands the Snyk report and acts on it (owner-only). After a scan, the
+    next idle cycle triages it once; a running job or a busy GPU queue waits for it."""
+    import asyncio
+    import json
+    import os
+    from types import SimpleNamespace
+
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    for name in ("CI_KEY", "CI_KNOWN_HOSTS"):
+        path = tmp_path / name.lower()
+        path.write_text("present", encoding="utf-8")
+        monkeypatch.setattr(service_module, name, path)
+    credentials = tmp_path / "snyk.json"
+    credentials.write_text(json.dumps({"token": "11111111-2222-4333-8444-555555555555",
+                                       "org": "99999999-8888-4777-8666-555555555555"}), encoding="utf-8")
+    os.chmod(credentials, 0o600)
+    monkeypatch.setattr(service_module, "SNYK_CREDENTIALS", credentials)
+    monkeypatch.setattr(service_module, "automation_policy", lambda: LAB)
+    service, runtime, _specialists = build(tmp_path, monkeypatch)
+    security = service.ci_runner.security
+    assert service.snyk_triage is not None
+    security._save({"ai": {"sha": "a" * 40, "at": 1.0, "counts": {}}})
+    (security.directory / "latest").mkdir(parents=True, exist_ok=True)
+    (security.directory / "latest" / "ai.json").write_text(json.dumps({"sha": "a" * 40, "summaries": [
+        {"kind": "open_source", "target": "requirements.txt", "issues": [
+            {"key": "k|pillow", "package": "pillow", "version": "12.3.0", "severity": "critical", "title": "t",
+             "fixed_in": ["12.4.0"], "direct": True}]}]}), encoding="utf-8")
+    calls = []
+
+    async def triage(repository, sha, summaries, *, idle):
+        calls.append((repository, sha, len(summaries), idle()))
+        return {"outcome": "done", "code": [], "dependencies": [], "counts": {}}
+
+    service.snyk_triage = SimpleNamespace(triage=triage, latest=lambda repository: {"sha": "a" * 40, "code": []},
+                                          complete=lambda repository, sha: False)
+    runtime.active_jobs = {"job": object()}
+    assert asyncio.run(service._scheduled_snyk_triage()) is None and calls == []      # a user job runs: wait
+    runtime.active_jobs = {}
+    asyncio.run(service._scheduled_snyk_triage())
+    assert calls == [("ai", "a" * 40, 1, True)]
+    asyncio.run(service._scheduled_snyk_triage())
+    assert len(calls) == 1                                    # the same scan is triaged once
+    assert service.status()["snyk"]["triage"] == {"ai": {"sha": "a" * 40, "code": []}}
+
+
 # ---- scheduled lab scans (owner decision 1 Dec 2026; answer 2, 3 Dec) -------------------------------------
 
 class Scans:

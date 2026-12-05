@@ -12,6 +12,10 @@ fixture credentials, exactly as the GitHub lane runs it. Nothing is pushed or de
 
 Toolchains are pinned and checked against their vendors' published SHA-256 before use (setup_script()).
 
+When a security scanner is given (services/snyk_scan.py, owner, 5 Dec 2026: Snyk in the lab CI), each checked-out
+commit is also scanned in the same lease, after its suite, whatever the suite said; a broken scan never changes the
+suite's outcome.
+
 Which VM and which repositories are the machine's own: the profile's automation block (owner, 4 Dec 2026: "Move
 every machine value out of code into one 'operator automation' block ... off by default";
 services/lua_adapters/profile.py automation_policy()). This module names no VM, address or repository.
@@ -203,13 +207,15 @@ def _now() -> str:
 class CiRunner:
     def __init__(self, directory: Path, *, vmid: int, repositories, leases, ledger,
                  head: Callable[[str], str], remote: Callable[..., tuple[int, str, str]],
-                 report: Callable[[dict], None] | None = None, sleep: Callable[[float], None] = time.sleep):
+                 report: Callable[[dict], None] | None = None, sleep: Callable[[float], None] = time.sleep,
+                 security=None):
         self.directory = Path(directory)
         self.vmid = int(vmid)
         self.repositories = list(repositories)
         self.leases, self.ledger, self.head, self.remote = leases, ledger, head, remote
         self.report = report or (lambda result: None)
         self.sleep = sleep
+        self.security = security
 
     # ---- state -----------------------------------------------------------------------------------------------
 
@@ -243,13 +249,28 @@ class CiRunner:
 
     # ---- one pass --------------------------------------------------------------------------------------------
 
+    def scan_pending(self, heads: dict[str, str] | None = None) -> list[tuple[Repository, str]]:
+        """Repositories whose head was already tested but never scanned (Snyk came later), when a scan is due."""
+        if self.security is None:
+            return []
+        state, scanned, waiting = self._state(), self.security.latest(), []
+        for repository in self.repositories:
+            sha = (heads or {}).get(repository.key) or (state.get(repository.key) or {}).get("sha")
+            if (isinstance(sha, str) and SHA.fullmatch(sha) and (state.get(repository.key) or {}).get("sha") == sha
+                    and (scanned.get(repository.key) or {}).get("sha") != sha and self.security.due(repository.key)):
+                waiting.append((repository, sha))
+        return waiting
+
     def run_pending(self) -> list[dict]:
         if self.ledger.paused() is not None:
             return []
         pending = self.pending()
-        if not pending:
+        scan_only = [(repository, sha) for repository, sha in self.scan_pending()
+                     if repository.key not in {queued.key for queued, _ in pending}]
+        if not pending and not scan_only:
             return []
-        subjects = ", ".join(f"{repository.key} {sha[:12]}" for repository, sha in pending)
+        subjects = ", ".join([f"{repository.key} {sha[:12]}" for repository, sha in pending]
+                             + [f"{repository.key} {sha[:12]} (scan)" for repository, sha in scan_only])
         try:
             lease = self.leases.acquire(self.vmid, purpose=f"CI: {subjects}", minutes=LEASE_MINUTES)
         except LeaseRefused as refused:
@@ -261,6 +282,8 @@ class CiRunner:
             for repository, sha in pending:
                 results.append(self._run_one(repository, sha) if unreachable is None else
                                self._result(repository, sha, "error", [unreachable]))
+            for repository, sha in scan_only if unreachable is None else ():
+                results.append(self._scan_only(repository, sha))
         finally:
             self.leases.release(lease["id"], reason=f"CI finished: {subjects}")
         return results
@@ -284,6 +307,32 @@ class CiRunner:
         return "the ci-build VM did not answer SSH"
 
     def _run_one(self, repository: Repository, sha: str) -> dict:
+        result = self._run_suite(repository, sha)
+        if self.security is not None and result.get("checked_out"):
+            try:
+                if self.security.due(repository.key):
+                    result["security"] = self.security.scan(self.remote, repository, sha)
+            except Exception as exc:  # noqa: BLE001 - the scan is extra: it never changes the suite's outcome
+                print(f"[CI] security scan failed repository={repository.key} error={type(exc).__name__}")
+        result.pop("checked_out", None)
+        return result
+
+    def _scan_only(self, repository: Repository, sha: str) -> dict:
+        """Check out an already tested commit and scan it; its suite does not run again."""
+        code, _out, err = self.remote(f"# checkout (scan)\nbash -s <<'JANUS_CI'\n{checkout_script(repository, sha)}JANUS_CI",
+                                      timeout=SUITE_TIMEOUT_SECONDS)
+        if code != 0:
+            print(f"[CI] scan checkout failed repository={repository.key} exit={code} {err.strip()[-160:]}")
+            return {"repository": repository.key, "sha": sha, "outcome": "scan_error"}
+        try:
+            result = self.security.scan(self.remote, repository, sha)
+        except Exception as exc:  # noqa: BLE001 - a broken scan is retried with the next pass
+            print(f"[CI] security scan failed repository={repository.key} error={type(exc).__name__}")
+            return {"repository": repository.key, "sha": sha, "outcome": "scan_error"}
+        return {"repository": repository.key, "sha": sha, "outcome": result.get("outcome", "scanned"),
+                "security": result}
+
+    def _run_suite(self, repository: Repository, sha: str) -> dict:
         started = time.monotonic()
         log_lines = []
         for step, script in (("checkout", checkout_script(repository, sha)),
@@ -296,9 +345,11 @@ class CiRunner:
             if code != 0:
                 failures = [line for line in (out + "\n" + err).splitlines()
                             if line.startswith(("FAILED ", "ERROR ", "** (", "  ", "not ok")) or "failed" in line]
-                return self._result(repository, sha, "failed" if step != "checkout" else "error",
-                                    failures[-MAX_FAILURE_LINES:], log_lines, started)
-        return self._result(repository, sha, "passed", [], log_lines, started)
+                result = self._result(repository, sha, "failed" if step != "checkout" else "error",
+                                      failures[-MAX_FAILURE_LINES:], log_lines, started)
+                result["checked_out"] = step != "checkout"
+                return result
+        return {**self._result(repository, sha, "passed", [], log_lines, started), "checked_out": True}
 
     def _result(self, repository: Repository, sha: str, outcome: str, failures: list[str],
                 log_lines: list[str] | None = None, started: float | None = None) -> dict:
@@ -355,13 +406,14 @@ def github_head(name: str, *, branch: str = "main", timeout: float = 30.0) -> st
 def ssh_remote(*, host: str, user: str, key: Path, known_hosts: Path) -> Callable[..., tuple[int, str, str]]:
     """Run one command on the VM over SSH with the pinned host key only."""
 
-    def run(command: str, *, timeout: float) -> tuple[int, str, str]:
+    def run(command: str, *, timeout: float, input: str | None = None) -> tuple[int, str, str]:
+        """``input`` goes to the remote command's standard input only (how a scan receives its token)."""
         try:
             result = subprocess.run(["ssh", "-i", str(key), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
                                      "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}",
                                      "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30",
                                      f"{user}@{host}", command],
-                                    capture_output=True, text=True, timeout=timeout)
+                                    capture_output=True, text=True, timeout=timeout, input=input)
         except subprocess.TimeoutExpired:
             return 124, "", "timed out"
         return result.returncode, result.stdout[-200_000:], result.stderr[-20_000:]
