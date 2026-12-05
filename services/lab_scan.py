@@ -6,8 +6,10 @@ against janus-lab and the profile VMs; findings become tickets; any exploit step
 3 Dec, "no fake nodes, actual automation now".
 
 Boundaries enforced here (and by the lab leases and the Lua change guard behind them):
-- targets are only the profile VMs 101-103 at their fixed lab addresses; never the Kali VM itself, Janus's
-  trainer, control plane or model store, the host, the LAN or the tailnet (the lab network drops those anyway);
+- targets are only the lab VMs the machine profile's automation block names, at their declared addresses inside
+  the declared lab subnet (owner, 4 Dec 2026: machine values live in that block, off by default;
+  services/lua_adapters/profile.py automation_policy()); never the Kali VM itself, Janus's trainer, control plane
+  or model store, the host, the LAN or the tailnet (the lab network drops those anyway);
 - one fixed nmap profile, connect scan with service detection and nmap's "default and safe" scripts at a capped
   rate: nothing intrusive, no brute force, no exploit, no denial of service; no argument comes from a model;
 - Kali and the target are leased for the scan and stopped after, whatever happens; the owner's pause stops it;
@@ -28,29 +30,26 @@ import xml.etree.ElementTree as ElementTree
 
 from services.lab_lease import LeaseRefused
 
-KALI_VMID = 104
-KALI_HOST = "10.77.0.103"
-TARGETS = {101: "10.77.0.100", 102: "10.77.0.101", 103: "10.77.0.102"}
 LEASE_MINUTES = 60
 SCAN_TIMEOUT_SECONDS = 1800
 MAX_XML_BYTES = 5 * 1024 * 1024
 
 
-def _lab_target(address: str) -> str:
-    if address not in TARGETS.values():
-        raise ValueError("Janus scans only its own lab VMs at their fixed addresses")
+def _lab_target(address: str, targets: dict[int, str]) -> str:
+    if address not in targets.values():
+        raise ValueError("Janus scans only its own lab VMs at their declared addresses")
     return address
 
 
-def scan_command(address: str) -> str:
+def scan_command(address: str, targets: dict[int, str]) -> str:
     """The one scan Janus runs: non-destructive, rate-capped, against one lab address."""
     return ("nmap -n -Pn -sT -sV --version-light --script 'default and safe' -T3 --max-rate 50 "
-            f"--host-timeout 20m -oX - {_lab_target(address)}")
+            f"--host-timeout 20m -oX - {_lab_target(address, targets)}")
 
 
-def reach_command(address: str) -> str:
+def reach_command(address: str, targets: dict[int, str]) -> str:
     """Whether the target answers yet (it boots beside Kali); one ping, nothing else."""
-    return f"ping -c 1 -W 2 {_lab_target(address)}"
+    return f"ping -c 1 -W 2 {_lab_target(address, targets)}"
 
 
 def _nmap_root(xml_text: str) -> ElementTree.Element | None:
@@ -112,9 +111,9 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def findings_from_nmap(xml_text: str, *, target_vmid: int) -> list[dict]:
+def findings_from_nmap(xml_text: str, *, target_vmid: int, targets: dict[int, str]) -> list[dict]:
     """One finding per open TCP service of the scanned target; [] for anything malformed or hostile."""
-    address = TARGETS.get(target_vmid)
+    address = targets.get(target_vmid)
     root = _nmap_root(xml_text)
     if address is None or root is None:
         return []
@@ -150,9 +149,12 @@ def findings_from_nmap(xml_text: str, *, target_vmid: int) -> list[dict]:
 
 
 class LabScanner:
-    def __init__(self, directory: Path, *, leases, ledger, kali: Callable[..., tuple[int, str, str]],
+    def __init__(self, directory: Path, *, lab: dict, leases, ledger, kali: Callable[..., tuple[int, str, str]],
                  sleep: Callable[[float], None] = time.sleep):
+        """``lab``: the profile's checked ``scans`` block (kali_vmid, targets: vmid -> address)."""
         self.directory = Path(directory)
+        self.kali_vmid = int(lab["kali_vmid"])
+        self.targets = {int(vmid): str(address) for vmid, address in lab["targets"].items()}
         self.leases, self.ledger, self.kali, self.sleep = leases, ledger, kali, sleep
 
     def findings(self) -> list[dict]:
@@ -197,7 +199,7 @@ class LabScanner:
             return held, True
         known_ids = {lease.get("id") for lease in held if isinstance(lease, dict)}
         before_ids = {vmid: lease.get("id") for vmid, lease in before.items() if isinstance(lease, dict)}
-        for vmid in (target_vmid, KALI_VMID):
+        for vmid in (target_vmid, self.kali_vmid):
             lease = after.get(vmid)
             if not isinstance(lease, dict):
                 continue
@@ -209,10 +211,10 @@ class LabScanner:
         return held, False
 
     def scan(self, target_vmid: int) -> dict:
-        address = TARGETS.get(target_vmid)
+        address = self.targets.get(target_vmid)
         if address is None:
             return {"outcome": "refused", "target_vmid": target_vmid,
-                    "reason": "Janus scans only its own lab VMs 101-103"}
+                    "reason": "Janus scans only the lab VMs its machine profile names"}
         if self.ledger.paused() is not None:
             return {"outcome": "paused", "target_vmid": target_vmid}
         subject = f"{target_vmid} {address}"
@@ -230,7 +232,7 @@ class LabScanner:
         purpose = f"lab scan of VM {target_vmid}"
         try:
             # The target first: a target that is busy (a CI run holds it) starts nothing at all.
-            for vmid in (target_vmid, KALI_VMID):
+            for vmid in (target_vmid, self.kali_vmid):
                 held.append(self.leases.acquire(vmid, purpose=purpose, minutes=LEASE_MINUTES))
         except LeaseRefused as refused:
             unconfirmed = self._release_held(held, reason="lab scan not started")
@@ -256,9 +258,9 @@ class LabScanner:
         code, out, err, seconds = 255, "", "Kali did not answer", 0.0
         try:
             if self._wait(lambda: self.kali("true", timeout=30)[0] == 0):          # Kali booted
-                if self._wait(lambda: self.kali(reach_command(address), timeout=30)[0] == 0):   # the target too
-                    started = time.monotonic()
-                    code, out, err = self.kali(scan_command(address), timeout=SCAN_TIMEOUT_SECONDS)
+                if self._wait(lambda: self.kali(reach_command(address, self.targets), timeout=30)[0] == 0):
+                    started = time.monotonic()                                              # the target too
+                    code, out, err = self.kali(scan_command(address, self.targets), timeout=SCAN_TIMEOUT_SECONDS)
                     seconds = round(time.monotonic() - started, 1)
                 else:
                     err = "the target did not answer"
@@ -279,7 +281,7 @@ class LabScanner:
             reason = err.strip()[:200] if code != 0 else "the report is incomplete"
             self.ledger.record("lab_scan_error", subject=subject, reason=f"exit {code}: {reason}")
             return {"outcome": "error", "target_vmid": target_vmid, "seconds": seconds}
-        found = findings_from_nmap(out, target_vmid=target_vmid)
+        found = findings_from_nmap(out, target_vmid=target_vmid, targets=self.targets)
         data, now = self._load(), _now()
         seen = {finding["fingerprint"] for finding in found}
         new = 0
@@ -311,19 +313,23 @@ class LabScanner:
         return False
 
 
-def kali_remote(*, key: Path, known_hosts: Path) -> Callable[..., tuple[int, str, str]]:
+def kali_remote(*, lab: dict, key: Path, known_hosts: Path) -> Callable[..., tuple[int, str, str]]:
     """One command on the Kali VM over SSH (key login only, pinned host key)."""
     import subprocess
 
+    targets = {int(vmid): str(address) for vmid, address in lab["targets"].items()}
+    login = f"{lab['user']}@{lab['kali_host']}"
+    allowed = {"true"} | {scan_command(a, targets) for a in targets.values()} \
+        | {reach_command(a, targets) for a in targets.values()}
+
     def run(command: str, *, timeout: float) -> tuple[int, str, str]:
-        if command != "true" and command not in {scan_command(a) for a in TARGETS.values()} \
-                and command not in {reach_command(a) for a in TARGETS.values()}:
+        if command not in allowed:
             raise ValueError("only the fixed scan and reach probe run on Kali")
         try:
             result = subprocess.run(["ssh", "-i", str(key), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
                                      "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}",
                                      "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30",
-                                     f"kali@{KALI_HOST}", command], capture_output=True, text=True, timeout=timeout)
+                                     login, command], capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             return 124, "", "timed out"
         return result.returncode, result.stdout[:MAX_XML_BYTES], result.stderr[-20_000:]

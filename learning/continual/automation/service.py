@@ -120,14 +120,14 @@ CRAWL_SECONDS = 3600.0
 
 # Full suites on the ci-build VM for every new commit on main (owner answer 4, 3 Dec 2026), checked hourly when
 # idle. The VM's SSH key and pinned host key live with the live host's other guest records.
+# Which VMs, addresses and repositories form the owner's lab is the machine profile's automation block (owner,
+# 4 Dec 2026: "Move every machine value out of code into one 'operator automation' block ... with one explicit
+# switch that's off by default"; services/lua_adapters/profile.py automation_policy()). Without it, or switched
+# off, there is no CI runner, no lab scanner and no VM that yields its room, even when the keys exist.
 CI_SECONDS = 3600.0
 CI_LIVE_DIRECTORY = Path.home() / ".config" / "janus-live"
 CI_KEY = CI_LIVE_DIRECTORY / "janus-vm_ed25519"
 CI_KNOWN_HOSTS = CI_LIVE_DIRECTORY / "janus-ci-build_known_hosts"
-CI_HOST = "10.77.0.101"
-# Lab VMs Janus may stop to make room for a lease and restarts after (owner answer 5, 3 Dec 2026): VM 101, the
-# Fedora model store. Serving keeps working from Blackhawk's verified cache (local manifest receipts).
-LAB_YIELDING_VMS = (101,)
 
 # Scheduled non-destructive lab scans from the Kali VM (owner, 1 Dec 2026; answer 2, 3 Dec): one target lab VM per
 # pass, in turn, every SCAN_SECONDS, only when idle. Findings go to Janus's own list (services/lab_scan.py).
@@ -136,7 +136,6 @@ SCAN_SECONDS = 8 * 3600.0
 # pass every SELF_LEARNING_SECONDS when idle. Personal-machine automation (owner, 3 Dec: "the auto stuff is for me
 # only"): off unless CONTINUAL_SELF_LEARNING=1 on the owner's own deployment.
 SELF_LEARNING_SECONDS = 1800.0
-SCAN_TARGETS = (101, 102, 103)
 KALI_KNOWN_HOSTS = CI_LIVE_DIRECTORY / "janus-pentest_known_hosts"
 # One pass starts no new file after this long, so training and other idle work get their turn.
 MODEL_SYNC_BUDGET_SECONDS = 600.0
@@ -146,6 +145,13 @@ def _utc_now() -> str:
     return datetime.now(
         timezone.utc
     ).isoformat()
+
+
+def automation_policy() -> dict | None:
+    """The owner's lab automation block of this machine's profile, or None (off)."""
+    from services.lua_adapters.profile import automation_policy as declared
+
+    return declared()
 
 
 def lab_proxmox_service():
@@ -257,14 +263,17 @@ class ContinualAutomationService:
         self.ledger = AutomationLedger(
             self.settings.state_db_path.parent / "automation"
         )
+        # The owner's lab automation (CI, scans, VMs that yield room), from the machine profile; None = off.
+        self.operator_automation, self._operator_automation_error = self._read_operator_automation()
+        lab = self.operator_automation or {}
         # Lab VMs Janus starts on its own for a task, each with a deadline (services/lab_lease.py).
         self.lab_leases = LabLeases(
             self.ledger.directory / "lab-leases.json",
             service=lab_proxmox_service,
             ledger=self.ledger,
-            # Owner answer 5, 3 Dec 2026: the Fedora model store (VM 101) runs at boot and yields its room to CI
-            # and scans; models are served from Blackhawk's verified cache meanwhile.
-            yields=LAB_YIELDING_VMS,
+            # Owner answer 5, 3 Dec 2026: the Fedora model store runs at boot and yields its room to CI and scans;
+            # models are served from Blackhawk's verified cache meanwhile. Which VMs yield: the profile's block.
+            yields=tuple(lab.get("yields") or ()),
         )
         self._lab_cleanup_done = False
         self.ci_runner = self._build_ci_runner()
@@ -431,6 +440,8 @@ class ContinualAutomationService:
             "latest_specialist_cycle": self._latest_specialist_cycle,
             # Janus's own lab findings (owner answer 2, 3 Dec 2026): counts by status.
             "lab_findings": self._finding_counts(),
+            # The owner's lab automation block of the machine profile (owner, 4 Dec 2026): off unless declared.
+            "operator_automation": self._operator_automation_status(),
             # Idle self-learning (owner, 3 Dec 2026): the latest pass and the size of Janus's own word corpus.
             "self_learning": {
                 "enabled": self.self_learner is not None,
@@ -1205,35 +1216,63 @@ class ContinualAutomationService:
         self._record_specialist_result(result)
         return result
 
+    @staticmethod
+    def _read_operator_automation() -> tuple[dict | None, str | None]:
+        """The profile's automation block, or (None, why) when it is absent, off or refused: never half of it."""
+        try:
+            return automation_policy(), None
+        except Exception as exc:  # noqa: BLE001 - a refused block switches the personal automation off
+            code = getattr(exc, "code", None) or type(exc).__name__
+            print(f"[CONTINUAL] operator automation refused error={code}; it stays off")
+            return None, str(code)[:80]
+
+    def _operator_automation_status(
+        self,
+    ) -> dict:
+        lab = self.operator_automation
+        if lab is None:
+            return {"enabled": False, **({"error": self._operator_automation_error}
+                                         if self._operator_automation_error else {})}
+        return {"enabled": True, "ci_vm": (lab.get("ci") or {}).get("vmid"),
+                "scan_targets": sorted((lab.get("scans") or {}).get("targets", {})),
+                "yields": list(lab.get("yields") or ())}
+
     def _build_ci_runner(
         self,
     ):
-        """The CI runner, only when the ci-build VM's key and pinned host key exist on this machine."""
-        if not (CI_KEY.is_file() and CI_KNOWN_HOSTS.is_file()):
+        """The CI runner, only when the profile's automation block declares the ci-build VM and its key and pinned
+        host key exist on this machine."""
+        ci = (self.operator_automation or {}).get("ci")
+        if ci is None or not (CI_KEY.is_file() and CI_KNOWN_HOSTS.is_file()):
             return None
-        from services.ci_runner import CiRunner, github_head, ssh_remote
+        from services.ci_runner import CiRunner, github_head, repositories_from, ssh_remote
 
         return CiRunner(
             self.ledger.directory.parent / "ci",
+            vmid=ci["vmid"],
+            repositories=repositories_from(ci["repositories"]),
             leases=self.lab_leases,
             ledger=self.ledger,
             head=github_head,
-            remote=ssh_remote(host=CI_HOST, user="ubuntu", key=CI_KEY, known_hosts=CI_KNOWN_HOSTS),
+            remote=ssh_remote(host=ci["host"], user=ci["user"], key=CI_KEY, known_hosts=CI_KNOWN_HOSTS),
         )
 
     def _build_lab_scanner(
         self,
     ):
-        """The lab scanner, only when the Kali VM's key and pinned host key exist on this machine."""
-        if not (CI_KEY.is_file() and KALI_KNOWN_HOSTS.is_file()):
+        """The lab scanner, only when the profile's automation block declares the Kali VM and its targets and the
+        Kali key and pinned host key exist on this machine."""
+        scans = (self.operator_automation or {}).get("scans")
+        if scans is None or not (CI_KEY.is_file() and KALI_KNOWN_HOSTS.is_file()):
             return None
         from services.lab_scan import LabScanner, kali_remote
 
         return LabScanner(
             self.ledger.directory.parent / "scans",
+            lab=scans,
             leases=self.lab_leases,
             ledger=self.ledger,
-            kali=kali_remote(key=CI_KEY, known_hosts=KALI_KNOWN_HOSTS),
+            kali=kali_remote(lab=scans, key=CI_KEY, known_hosts=KALI_KNOWN_HOSTS),
         )
 
     def _build_self_learner(
@@ -1284,7 +1323,10 @@ class ContinualAutomationService:
         if self.lab_scanner is None or now < self._next_scan or self.runtime.active_jobs:
             return None
         self._next_scan = now + SCAN_SECONDS
-        target = SCAN_TARGETS[self._scan_turn % len(SCAN_TARGETS)]
+        targets = sorted(((self.operator_automation or {}).get("scans") or {}).get("targets", {}))
+        if not targets:
+            return None
+        target = targets[self._scan_turn % len(targets)]
         self._scan_turn += 1
         try:
             result = await asyncio.to_thread(self.lab_scanner.scan, target)

@@ -20,5 +20,7 @@ def no_real_lab_or_ci(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(service_module, "CI_KEY", keys / "janus-vm_ed25519")
     monkeypatch.setattr(service_module, "CI_KNOWN_HOSTS", keys / "janus-ci-build_known_hosts")
     monkeypatch.setattr(service_module, "KALI_KNOWN_HOSTS", keys / "janus-pentest_known_hosts")
+    # The owner's lab automation block of this machine's profile is not read either: off unless a test sets it.
+    monkeypatch.setattr(service_module, "automation_policy", lambda: None)
     monkeypatch.delenv("CONTINUAL_SELF_LEARNING", raising=False)
     monkeypatch.delenv("CONTINUAL_SELF_LEARNING_OWNER", raising=False)

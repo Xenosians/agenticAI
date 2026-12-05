@@ -15,6 +15,7 @@ from services.ci_runner import CiRunner, Repository
 AI = Repository(key="ai", name="Xenosians/agenticAI", suite="ai")
 BE = Repository(key="backend", name="Xenosians/agenticBackend", suite="backend")
 FE = Repository(key="frontend", name="Xenosians/agenticFrontend", suite="frontend")
+CI_VMID = 102
 SHA = "a" * 40
 
 
@@ -63,7 +64,7 @@ def runner(tmp_path):
     leases, vm = Leases(), Vm()
     heads = {AI.name: SHA, BE.name: "b" * 40, FE.name: "c" * 40}
     reports = []
-    ci = CiRunner(tmp_path / "ci", repositories=[AI, BE, FE], leases=leases, ledger=ledger,
+    ci = CiRunner(tmp_path / "ci", vmid=CI_VMID, repositories=[AI, BE, FE], leases=leases, ledger=ledger,
                   head=lambda name: heads[name], remote=vm, report=reports.append, sleep=lambda seconds: None)
     return ci, leases, vm, heads, ledger, reports
 
@@ -160,7 +161,7 @@ def test_only_a_full_commit_hash_ever_reaches_the_vm(runner, sha):
 def test_the_state_survives_a_restart(runner, tmp_path):
     ci, leases, vm, heads, ledger, reports = runner
     ci.run_pending()
-    again = CiRunner(tmp_path / "ci", repositories=[AI, BE, FE], leases=leases, ledger=ledger,
+    again = CiRunner(tmp_path / "ci", vmid=CI_VMID, repositories=[AI, BE, FE], leases=leases, ledger=ledger,
                      head=lambda name: heads[name], remote=vm, report=reports.append, sleep=lambda seconds: None)
     assert again.run_pending() == []
     state = json.loads((tmp_path / "ci" / "state.json").read_text(encoding="utf-8"))
@@ -235,7 +236,7 @@ CHANGED_KEY = ("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n"
 def test_a_changed_host_key_is_reported_as_such_and_stops_waiting_at_once(tmp_path):
     ledger = AutomationLedger(tmp_path / "automation")
     leases, vm = Leases(), Refusing(CHANGED_KEY)
-    ci = CiRunner(tmp_path / "ci", repositories=[AI], leases=leases, ledger=ledger,
+    ci = CiRunner(tmp_path / "ci", vmid=CI_VMID, repositories=[AI], leases=leases, ledger=ledger,
                   head=lambda name: SHA, remote=vm, sleep=lambda seconds: None)
     [result] = ci.run_pending()
     assert result["outcome"] == "error"
@@ -249,7 +250,7 @@ def test_a_changed_host_key_is_reported_as_such_and_stops_waiting_at_once(tmp_pa
 def test_an_unanswering_vm_is_still_reported_as_not_answering(tmp_path):
     ledger = AutomationLedger(tmp_path / "automation")
     vm = Refusing("ssh: connect to host 10.77.0.101 port 22: Connection timed out")
-    ci = CiRunner(tmp_path / "ci", repositories=[AI], leases=Leases(), ledger=ledger,
+    ci = CiRunner(tmp_path / "ci", vmid=CI_VMID, repositories=[AI], leases=Leases(), ledger=ledger,
                   head=lambda name: SHA, remote=vm, sleep=lambda seconds: None)
     [result] = ci.run_pending()
     assert result["failures"] == ["the ci-build VM did not answer SSH"]
@@ -258,7 +259,35 @@ def test_an_unanswering_vm_is_still_reported_as_not_answering(tmp_path):
 def test_a_refused_login_is_reported_as_refused(tmp_path):
     ledger = AutomationLedger(tmp_path / "automation")
     vm = Refusing("ubuntu@10.77.0.101: Permission denied (publickey).")
-    ci = CiRunner(tmp_path / "ci", repositories=[AI], leases=Leases(), ledger=ledger,
+    ci = CiRunner(tmp_path / "ci", vmid=CI_VMID, repositories=[AI], leases=Leases(), ledger=ledger,
                   head=lambda name: SHA, remote=vm, sleep=lambda seconds: None)
     [result] = ci.run_pending()
     assert result["failures"] == ["the ci-build VM refused Janus's key"]
+
+
+# ---- the lab comes from the machine profile (owner, 4 Dec 2026: no machine values in code) ---------------------
+
+def test_the_ci_vm_and_repositories_come_from_the_machine_profile_not_the_code(tmp_path):
+    """Owner, 4 Dec 2026 (answer ~13:45): machine values live in the profile's automation block; the code names no
+    VM, address or repository of the owner's lab."""
+    import inspect
+
+    source = inspect.getsource(ci_runner)
+    assert "Xenosians" not in source and "10.77." not in source
+    assert not hasattr(ci_runner, "REPOSITORIES") and not hasattr(ci_runner, "CI_VMID")
+    ledger, leases, vm = AutomationLedger(tmp_path / "automation"), Leases(), Vm()
+    repositories = ci_runner.repositories_from({"ai": "Example/agentic-ai", "frontend": "Example/agentic-frontend"})
+    assert [(r.key, r.name, r.suite) for r in repositories] == [
+        ("ai", "Example/agentic-ai", "ai"), ("frontend", "Example/agentic-frontend", "frontend")]
+    ci = CiRunner(tmp_path / "ci", vmid=117, repositories=repositories, leases=leases, ledger=ledger,
+                  head=lambda name: SHA, remote=vm, sleep=lambda seconds: None)
+    assert [result["outcome"] for result in ci.run_pending()] == ["passed", "passed"]
+    assert [lease["vmid"] for lease in leases.held] == [117]
+
+
+def test_a_checkout_lands_where_its_suite_runs_whatever_the_repository_is_called(tmp_path):
+    """The suite scripts work in fixed folders (~/ci/src/agenticAI ...); a profile may name the repository anything."""
+    [repository] = ci_runner.repositories_from({"backend": "Example/janus-be"})
+    script = ci_runner.checkout_script(repository, SHA)
+    assert '"$HOME/ci/src/agenticBackend"' in script and "https://github.com/Example/janus-be.git" in script
+    assert 'cd "$HOME/ci/src/agenticBackend"' in ci_runner.suite_script("backend")

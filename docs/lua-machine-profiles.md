@@ -62,6 +62,7 @@ and a malformed host, port, origin or name.
 | `mailbox` | `enabled`, `domain`, `smtp_port`, `imap_port` | Lab mailbox provisioning |
 | `models` | `hub`, `profiles`, `allowed_origins`, `insecure_http_origins` | Hub model, local model profiles and the outbound model origins |
 | `sources` | `allowed_origins`, `insecure_http_origins`, `private_networks`, `user_sites` | What the knowledge crawler may read and where it may connect (see below) |
+| `automation` | `enabled`, `lab_subnet`, `ci`, `scans`, `yields` | The machine owner's own lab automation: CI and scans on lab VMs (see below); off unless declared |
 
 A declared section replaces every setting it controls, including ones it leaves
 out, which take their defaults. A stale host or credential left in the
@@ -128,6 +129,47 @@ retrieval only: crawled third-party text is never training data. A page the scan
 would refuse is withheld and counted rather than blocking the site. The dataset
 records each page's address and SHA-256.
 
+## Operator automation
+
+`automation` is the machine owner's own lab automation, and nobody else's: the
+full test suites of every new commit on the owner's repositories, run on a lab
+VM, and scheduled non-destructive scans of the owner's lab VMs from a Kali VM.
+It is off unless the profile declares the block with `enabled = true`; a
+machine without it runs no CI, no scan and stops no VM for room, even when the
+VMs' SSH keys exist on it. No VM, address or repository is written in code.
+
+```lua
+automation = {
+  enabled = true,
+  lab_subnet = "10.77.0.0/24",            -- every address below lies inside it
+  ci = {vmid = 102, host = "10.77.0.101", user = "ubuntu",
+        repositories = {ai = "owner/agenticAI", backend = "owner/agenticBackend",
+                        frontend = "owner/agenticFrontend"}},
+  scans = {kali_vmid = 104, kali_host = "10.77.0.103", user = "kali",
+           targets = {{vmid = 101, address = "10.77.0.100"},
+                      {vmid = 102, address = "10.77.0.101"}}},
+  yields = {101},                         -- lab VMs that may stop to make room
+},
+```
+
+- `ci` names the VM the suites run on and, per suite (`ai`, `backend`,
+  `frontend`), the public GitHub repository whose `main` it tests. A commit is
+  fetched by its exact hash; nothing is pushed or deployed.
+- `scans` names the Kali VM and the scan targets. The scan is one fixed
+  non-destructive nmap profile, at a capped rate, against one declared target
+  at a time; Kali never scans itself.
+- `yields` names the lab VMs Janus may stop when a lease needs their room, and
+  starts again after.
+- Each part is optional. The host refuses the whole block, and the automation
+  stays off, for a VM id that is not a Proxmox id, an address outside
+  `lab_subnet` (or its network or broadcast address), a public or IPv6
+  `lab_subnet`, a repository that is not `owner/name`, a suite Janus does not
+  have, a target listed twice, Kali among its own targets, or an unknown key.
+
+Every lease, run and scan goes into the automation ledger, which the owner can
+read, pause and undo; the VMs keep every limit of the lab leases (lab VMs only,
+at most two running, stopped afterwards).
+
 ## Credentials
 
 A credential is never written into Lua. A key named `secret` holds the name of
@@ -155,7 +197,9 @@ never falls back to the packaged file when a selected one is invalid.
 ## Checking a profile
 
 `services.lua_adapters.profile.settings_values()` returns the settings a profile
-defines, with credentials resolved, and `process_policy()` the outbound model
-origins. Both refuse with `lua_adapter_configuration_invalid` instead of
-returning partial values. The tests in `tests/unit/services/test_lua_profile.py`
-show accepted and refused profiles.
+defines, with credentials resolved, `process_policy()` the outbound model
+origins and `automation_policy()` the operator automation (or `None`: off). All
+three refuse with `lua_adapter_configuration_invalid` instead of returning
+partial values. The tests in `tests/unit/services/test_lua_profile.py` and
+`tests/unit/services/test_lua_profile_automation.py` show accepted and refused
+profiles.

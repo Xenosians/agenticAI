@@ -4,13 +4,17 @@ Owner answer 4 (3 Dec 2026): "Full test suites on the ci-build VM for every new 
 no automatic deployment". Owner, 3 Dec: "no fake nodes, actual automation now".
 
 For each repository Janus reads main's head on GitHub (the repositories are public; no token). A commit it has
-not tested gets a run: one lab lease on the ci-build VM (VM 102, services/lab_lease.py) for the whole pass, the
+not tested gets a run: one lab lease on the ci-build VM (services/lab_lease.py) for the whole pass, the
 repository fetched at that exact commit (never a branch name), the repository's own full suite run by a fixed
 script (no argument comes from a model), the result and its log kept here, a failure reported, and the VM
 stopped. The VM holds no credential: the backend's test database is a throwaway in-memory SurrealDB with
 fixture credentials, exactly as the GitHub lane runs it. Nothing is pushed or deployed.
 
 Toolchains are pinned and checked against their vendors' published SHA-256 before use (setup_script()).
+
+Which VM and which repositories are the machine's own: the profile's automation block (owner, 4 Dec 2026: "Move
+every machine value out of code into one 'operator automation' block ... off by default";
+services/lua_adapters/profile.py automation_policy()). This module names no VM, address or repository.
 """
 from __future__ import annotations
 
@@ -28,7 +32,6 @@ import uuid
 
 from services.lab_lease import LeaseRefused
 
-CI_VMID = 102
 LEASE_MINUTES = 150
 SHA = re.compile(r"[0-9a-f]{40}")
 REMOTE_ROOT = "$HOME/ci"
@@ -44,11 +47,13 @@ class Repository:
     suite: str          # which suite script runs it
 
 
-REPOSITORIES = (
-    Repository(key="ai", name="Xenosians/agenticAI", suite="ai"),
-    Repository(key="backend", name="Xenosians/agenticBackend", suite="backend"),
-    Repository(key="frontend", name="Xenosians/agenticFrontend", suite="frontend"),
-)
+# The folder each suite script works in on the VM (_SUITES below), whatever the repository is called on GitHub.
+SUITE_FOLDERS = {"ai": "agenticAI", "backend": "agenticBackend", "frontend": "agenticFrontend"}
+
+
+def repositories_from(declared: dict) -> list[Repository]:
+    """The profile's ``ci.repositories`` (suite -> GitHub owner/name), in suite order."""
+    return [Repository(key=suite, name=declared[suite], suite=suite) for suite in SUITE_FOLDERS if suite in declared]
 
 # ---- the VM's toolchains, pinned (vendor SHA-256, read 3 Dec 2026) -------------------------------------------
 
@@ -151,7 +156,7 @@ def checkout_script(repository: Repository, sha: str) -> str:
     """Fetch exactly ``sha`` of the public repository into ~/ci/src/<name> (a detached checkout)."""
     if not SHA.fullmatch(sha):
         raise ValueError("a CI run names one full commit hash")
-    folder = repository.name.split("/", 1)[1]
+    folder = SUITE_FOLDERS[repository.suite]
     url = f"https://github.com/{repository.name}.git"
     return ("set -euo pipefail\n"
             f'd="$HOME/ci/src/{folder}"; mkdir -p "$HOME/ci/src"\n'
@@ -164,10 +169,11 @@ def _now() -> str:
 
 
 class CiRunner:
-    def __init__(self, directory: Path, *, repositories=REPOSITORIES, leases, ledger,
+    def __init__(self, directory: Path, *, vmid: int, repositories, leases, ledger,
                  head: Callable[[str], str], remote: Callable[..., tuple[int, str, str]],
                  report: Callable[[dict], None] | None = None, sleep: Callable[[float], None] = time.sleep):
         self.directory = Path(directory)
+        self.vmid = int(vmid)
         self.repositories = list(repositories)
         self.leases, self.ledger, self.head, self.remote = leases, ledger, head, remote
         self.report = report or (lambda result: None)
@@ -213,7 +219,7 @@ class CiRunner:
             return []
         subjects = ", ".join(f"{repository.key} {sha[:12]}" for repository, sha in pending)
         try:
-            lease = self.leases.acquire(CI_VMID, purpose=f"CI: {subjects}", minutes=LEASE_MINUTES)
+            lease = self.leases.acquire(self.vmid, purpose=f"CI: {subjects}", minutes=LEASE_MINUTES)
         except LeaseRefused as refused:
             self.ledger.record("ci_waiting", subject=subjects, reason=f"ci-build VM not leased: {refused.code}")
             return []

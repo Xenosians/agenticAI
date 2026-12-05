@@ -338,10 +338,19 @@ def test_a_failing_ci_pass_never_stops_the_cycle(tmp_path, monkeypatch):
     assert specialists.cycles == 1
 
 
+LAB = {"lab_subnet": "10.77.0.0/24",
+       "ci": {"vmid": 102, "host": "10.77.0.101", "user": "ubuntu",
+              "repositories": {"ai": "Example/agentic-ai", "backend": "Example/agentic-backend"}},
+       "scans": {"kali_vmid": 104, "kali_host": "10.77.0.103", "user": "kali",
+                 "targets": {101: "10.77.0.100", 102: "10.77.0.101", 103: "10.77.0.102"}},
+       "yields": (101,)}
+
+
 def test_without_a_pinned_ci_vm_key_there_is_no_ci_runner(tmp_path, monkeypatch):
     from learning.continual.automation import service as service_module
     from tests.unit.learning.continual.automation.test_service_specialists import build
 
+    monkeypatch.setattr(service_module, "automation_policy", lambda: LAB)
     key, pinned = tmp_path / "janus-vm_ed25519", tmp_path / "janus-ci-build_known_hosts"
     key.write_text("test key", encoding="utf-8")
     monkeypatch.setattr(service_module, "CI_KEY", key)
@@ -352,6 +361,45 @@ def test_without_a_pinned_ci_vm_key_there_is_no_ci_runner(tmp_path, monkeypatch)
     monkeypatch.setattr(service_module, "CI_KNOWN_HOSTS", pinned)
     service, _runtime, _specialists = build(tmp_path, monkeypatch)
     assert service.ci_runner is not None
+    assert service.ci_runner.vmid == 102
+    assert [repository.name for repository in service.ci_runner.repositories] == [
+        "Example/agentic-ai", "Example/agentic-backend"]
+
+
+def test_without_the_profiles_automation_block_keys_alone_start_no_personal_automation(tmp_path, monkeypatch):
+    """Owner, 4 Dec 2026: the personal automation is "for me only", one switch, off by default. Before, the SSH
+    keys alone switched CI and scans on; now an enterprise machine that happens to hold keys runs none of it."""
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    for name in ("CI_KEY", "CI_KNOWN_HOSTS", "KALI_KNOWN_HOSTS"):
+        path = tmp_path / name.lower()
+        path.write_text("present", encoding="utf-8")
+        monkeypatch.setattr(service_module, name, path)
+    monkeypatch.setattr(service_module, "automation_policy", lambda: None)
+    service, _runtime, _specialists = build(tmp_path, monkeypatch)
+    assert service.ci_runner is None and service.lab_scanner is None
+    assert service.lab_leases.yields == ()               # no VM is ever stopped to make room
+    assert service.status()["operator_automation"] == {"enabled": False}
+    monkeypatch.setattr(service_module, "automation_policy", lambda: LAB)
+    service, _runtime, _specialists = build(tmp_path, monkeypatch)
+    assert service.ci_runner is not None and service.lab_scanner is not None
+    assert service.status()["operator_automation"] == {"enabled": True, "ci_vm": 102, "scan_targets": [101, 102, 103],
+                                                       "yields": [101]}
+
+
+def test_a_refused_automation_block_starts_no_personal_automation(tmp_path, monkeypatch):
+    from learning.continual.automation import service as service_module
+    from services.lua_adapters.runtime import LuaAdapterError
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    def refused():
+        raise LuaAdapterError("lua_adapter_configuration_invalid")
+
+    monkeypatch.setattr(service_module, "automation_policy", refused)
+    service, _runtime, _specialists = build(tmp_path, monkeypatch)
+    assert service.ci_runner is None and service.lab_scanner is None and service.lab_leases.yields == ()
+    assert service.status()["operator_automation"] == {"enabled": False, "error": "lua_adapter_configuration_invalid"}
 
 
 # ---- scheduled lab scans (owner decision 1 Dec 2026; answer 2, 3 Dec) -------------------------------------
@@ -374,6 +422,7 @@ def test_lab_scans_run_one_target_per_pass_in_turn_only_when_idle(tmp_path, monk
     from learning.continual.automation import service as service_module
     from tests.unit.learning.continual.automation.test_service_specialists import build
 
+    monkeypatch.setattr(service_module, "automation_policy", lambda: LAB)
     service, runtime, _specialists = build(tmp_path, monkeypatch)
     monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: [])
     service.ci_runner = None
@@ -405,6 +454,7 @@ def test_without_a_pinned_kali_key_there_is_no_scanner(tmp_path, monkeypatch):
     from learning.continual.automation import service as service_module
     from tests.unit.learning.continual.automation.test_service_specialists import build
 
+    monkeypatch.setattr(service_module, "automation_policy", lambda: LAB)
     key, pinned = tmp_path / "janus-vm_ed25519", tmp_path / "janus-pentest_known_hosts"
     key.write_text("test key", encoding="utf-8")
     monkeypatch.setattr(service_module, "CI_KEY", key)
@@ -422,6 +472,9 @@ def test_the_controllers_lab_leases_may_make_room_only_from_the_fedora_store_vm(
     """Owner answer 5, 3 Dec 2026: VM 101 yields its room to CI and scans; no other VM is ever stopped for room."""
     from tests.unit.learning.continual.automation.test_service_specialists import build
 
+    from learning.continual.automation import service as service_module
+
+    monkeypatch.setattr(service_module, "automation_policy", lambda: LAB)
     service, _runtime, _specialists = build(tmp_path, monkeypatch)
     assert service.lab_leases.yields == (101,)
 

@@ -39,6 +39,7 @@ SECTIONS = {
     "mailbox": {"enabled", "domain", "smtp_port", "imap_port"},
     "models": {"hub", "profiles", "allowed_origins", "insecure_http_origins"},
     "sources": {"allowed_origins", "insecure_http_origins", "private_networks", "user_sites"},
+    "automation": {"enabled", "lab_subnet", "ci", "scans", "yields"},
 }
 PLUGIN_IDS = frozenset({"model.local", "model.openai", "model.anthropic", "model.harness",
                         "connection.default", "source.default", "tool.default",
@@ -57,6 +58,7 @@ CONTROLLED_FIELDS = {
     "mailbox": {"mailbox_lab_enabled", "mailbox_lab_domain", "mailbox_smtp_port", "mailbox_imap_port"},
     "models": {"hub_model_key", "model_profiles"},
     "sources": set(),  # Read by the knowledge crawler through source_policy(), never Settings.
+    "automation": set(),  # Read by the owner's lab automation through automation_policy(), never Settings.
 }
 
 
@@ -444,3 +446,107 @@ def source_policy() -> dict:
     return {"allowed_origins": allowed, "insecure_http_origins": insecure,
             "private_networks": [_private_network(item) for item in networks],
             "user_sites": _flag(section.get("user_sites", False))}
+
+
+# ---- the owner's personal lab automation ---------------------------------------------------------------------
+# Owner, 4 Dec 2026 (answer ~13:45): "Move every machine value out of code into one 'operator automation' block of
+# your machine profile (lab network, VM ids, CI repos, Kali/scan targets, yield VM), with one explicit switch that's
+# off by default. Your live setup is unchanged. Enterprise deployments get none of it".
+
+AUTOMATION_CI_KEYS = {"vmid", "host", "user", "repositories"}
+AUTOMATION_SCAN_KEYS = {"kali_vmid", "kali_host", "user", "targets"}
+AUTOMATION_TARGET_KEYS = {"vmid", "address"}
+CI_SUITES = frozenset({"ai", "backend", "frontend"})   # the suites services/ci_runner.py knows how to run
+ACCOUNT = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
+REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
+
+
+def _vmid(value):
+    if type(value) is not int or not 100 <= value <= 999_999_999:
+        raise _invalid()   # Proxmox guest ids
+    return value
+
+
+def _lab_address(value, subnet):
+    """One usable IPv4 address inside the declared lab subnet (not its network or broadcast address)."""
+    try:
+        address = ipaddress.IPv4Address(_text(value))
+    except ValueError:
+        raise _invalid() from None
+    if address not in subnet or address in (subnet.network_address, subnet.broadcast_address):
+        raise _invalid()
+    return str(address)
+
+
+def _plain(value, keys):
+    """A table with only the named keys (an empty Lua table counts as one)."""
+    if value == []:
+        value = {}
+    if type(value) is not dict or set(value) - keys:
+        raise _invalid()
+    return value
+
+
+def _automation_ci(value, subnet):
+    section = _plain(value, AUTOMATION_CI_KEYS)
+    if set(section) != AUTOMATION_CI_KEYS:
+        raise _invalid()
+    repositories = _plain(section["repositories"], CI_SUITES)
+    if not repositories:
+        raise _invalid()
+    return {"vmid": _vmid(section["vmid"]), "host": _lab_address(section["host"], subnet),
+            "user": _text(section["user"], ACCOUNT),
+            "repositories": {suite: _text(name, REPOSITORY) for suite, name in sorted(repositories.items())}}
+
+
+def _automation_scans(value, subnet):
+    section = _plain(value, AUTOMATION_SCAN_KEYS)
+    if set(section) != AUTOMATION_SCAN_KEYS:
+        raise _invalid()
+    kali_vmid, kali_host = _vmid(section["kali_vmid"]), _lab_address(section["kali_host"], subnet)
+    rows = section["targets"]
+    if type(rows) is not list or not 0 < len(rows) <= MAX_ENTRIES:
+        raise _invalid()
+    targets: dict[int, str] = {}
+    for row in rows:
+        row = _plain(row, AUTOMATION_TARGET_KEYS)
+        if set(row) != AUTOMATION_TARGET_KEYS:
+            raise _invalid()
+        vmid, address = _vmid(row["vmid"]), _lab_address(row["address"], subnet)
+        # One address per VM and one VM per address; Kali never scans itself.
+        if vmid in targets or address in targets.values() or vmid == kali_vmid or address == kali_host:
+            raise _invalid()
+        targets[vmid] = address
+    return {"kali_vmid": kali_vmid, "kali_host": kali_host, "user": _text(section["user"], ACCOUNT),
+            "targets": targets}
+
+
+def automation_policy() -> dict | None:
+    """The lab this machine's owner automates (CI, scans, VMs that yield room), or None: off.
+
+    Off unless the machine profile declares ``automation`` with ``enabled = true``. A declared block is checked
+    whole (a malformed value refuses the profile, never runs half of it): VM ids are Proxmox ids, every address
+    is a usable IPv4 address inside the private ``lab_subnet``, repositories are GitHub ``owner/name`` for a
+    suite Janus has, Kali never scans itself, and the CI VM, when also a scan target, has one address.
+    """
+    section = _section(load_links().declared, "automation")
+    if section == {} or section == []:
+        return None
+    if _flag(section.get("enabled", False)) is False:
+        return None
+    subnet = ipaddress.ip_network(_private_network(section.get("lab_subnet")))
+    if subnet.version != 4:
+        raise _invalid()
+    ci = _automation_ci(section["ci"], subnet) if "ci" in section else None
+    scans = _automation_scans(section["scans"], subnet) if "scans" in section else None
+    if ci and scans and ci["vmid"] in scans["targets"] and scans["targets"][ci["vmid"]] != ci["host"]:
+        raise _invalid()
+    yields = section.get("yields", [])
+    if yields == {}:
+        yields = []
+    if type(yields) is not list or len(yields) > MAX_ENTRIES:
+        raise _invalid()
+    yields = tuple(_vmid(vmid) for vmid in yields)
+    if len(set(yields)) != len(yields):
+        raise _invalid()
+    return {"lab_subnet": str(subnet), "ci": ci, "scans": scans, "yields": yields}
