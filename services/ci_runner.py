@@ -101,6 +101,35 @@ def setup_script() -> str:
 _ENV = ('export PATH="$HOME/ci/tools/uv:$HOME/ci/tools/otp/bin:$HOME/ci/tools/elixir/bin:'
         '$HOME/ci/tools/surreal:$HOME/ci/tools/nim/bin:$HOME/.nimble/bin:$HOME/ci/tools/node/bin:$PATH"')
 
+# The AI unit suite runs in sorted chunks of at most this many test files, one pytest process each (live 5 Dec
+# 2026: the ci-build VM, 1.4 GB and no swap, killed the single process of the whole suite with exit 137).
+AI_CHUNK_FILES = 50
+
+
+def ai_chunked_pytest(files_per_chunk: int) -> str:
+    """Bash that runs tests/unit in sorted chunks of ``files_per_chunk`` test files, one pytest process each.
+
+    Every chunk runs even after one fails; the suite fails if any chunk failed or was killed. A chunk that
+    collects no tests (pytest exit 5) is not a failure. Failure lines contain "failed", which the runner keeps.
+    """
+    if not isinstance(files_per_chunk, int) or isinstance(files_per_chunk, bool) or files_per_chunk < 1:
+        raise ValueError("a chunk holds at least one test file")
+    return f"""mapfile -t janus_tests < <(find tests/unit -name 'test_*.py' -type f | LC_ALL=C sort)
+janus_failed=0; janus_chunks=0
+for ((janus_i = 0; janus_i < ${{#janus_tests[@]}}; janus_i += {files_per_chunk})); do
+  janus_chunk=("${{janus_tests[@]:janus_i:{files_per_chunk}}}")
+  janus_chunks=$((janus_chunks + 1)); janus_code=0
+  .venv/bin/python -m pytest -p no:cacheprovider -q -rfE "${{janus_chunk[@]}}" || janus_code=$?
+  if [ "$janus_code" -ne 0 ] && [ "$janus_code" -ne 5 ]; then
+    janus_failed=$((janus_failed + 1))
+    janus_why="exit $janus_code"; [ "$janus_code" -eq 137 ] && janus_why="exit 137, killed: out of memory?"
+    echo "test chunk failed ($janus_why): ${{janus_chunk[0]}} and $((${{#janus_chunk[@]}} - 1)) more"
+  fi
+done
+if [ "$janus_failed" -ne 0 ]; then echo "$janus_failed of $janus_chunks test chunks failed"; exit 1; fi
+"""
+
+
 _SUITES = {
     # The AI unit suite, as the GitHub lane runs it (CPU-only torch, the project's pins), on Python 3.12.
     "ai": """cd "$HOME/ci/src/agenticAI"
@@ -118,8 +147,7 @@ export PROCESS_WORKSPACE_ROOT="$root" GIT_DEFAULT_REPOSITORY=ai
 export ACCEPTANCE_BACKEND_REPO="$root/agenticBackend/itsm_backend"
 export ACCEPTANCE_FRONTEND_REPO="$root/agenticFrontend"
 export GIT_REPOSITORIES="{\\"ai\\": \\"$root/agenticaiPersonal/itsm-agent\\", \\"backend\\": \\"$root/agenticBackend/itsm_backend\\", \\"frontend\\": \\"$root/agenticFrontend\\"}"
-.venv/bin/python -m pytest -p no:cacheprovider -q -rfE tests/unit
-""",
+""" + ai_chunked_pytest(AI_CHUNK_FILES),
     # The backend gate: mix precommit against a throwaway in-memory SurrealDB with fixture credentials.
     "backend": """cd "$HOME/ci/src/agenticBackend"
 export MIX_ENV=test SURREALDB_URL=http://127.0.0.1:8001 SURREALDB_NAMESPACE=ci SURREALDB_DATABASE=ci_unused

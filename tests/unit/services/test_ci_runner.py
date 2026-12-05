@@ -302,3 +302,62 @@ def test_the_ai_suite_reads_its_sibling_repositories_from_the_ci_workspace():
     assert 'export ACCEPTANCE_BACKEND_REPO="$root/agenticBackend/itsm_backend"' in script
     assert 'export ACCEPTANCE_FRONTEND_REPO="$root/agenticFrontend"' in script
     assert script.index("ACCEPTANCE_BACKEND_REPO") < script.index("-m pytest")
+
+
+
+def _chunk_tree(tmp_path, codes):
+    """A fake checkout: five test files and a .venv python that records each pytest call and exits with a code."""
+    import os
+    import stat
+
+    for relative in ("tests/unit/test_top.py", "tests/unit/agent/test_a.py", "tests/unit/learning/test_l.py",
+                     "tests/unit/learning/training/test_t.py", "tests/unit/learning/continual/automation/test_c.py",
+                     "tests/unit/learning/helpers.py", "tests/unit/learning/__pycache__/test_x.cpython-312.pyc"):
+        (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / relative).write_text("", encoding="utf-8")
+    python = tmp_path / ".venv/bin/python"
+    python.parent.mkdir(parents=True)
+    cases = "".join(f'  *{marker}*) exit {code} ;;\n' for marker, code in codes.items())
+    python.write_text('#!/usr/bin/env bash\necho "$*" >> calls.log\ncase "$*" in\n' + cases + "esac\nexit 0\n",
+                      encoding="utf-8")
+    python.chmod(python.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return os.environ.copy()
+
+
+def _run_chunks(tmp_path, codes, files_per_chunk=2):
+    import subprocess
+
+    env = _chunk_tree(tmp_path, codes)
+    script = "set -euo pipefail\n" + ci_runner.ai_chunked_pytest(files_per_chunk)
+    result = subprocess.run(["bash", "-c", script], cwd=tmp_path, capture_output=True, text=True, env=env, timeout=60)
+    calls = (tmp_path / "calls.log").read_text(encoding="utf-8").splitlines()
+    return result, [call.removeprefix("-m pytest -p no:cacheprovider -q -rfE ") for call in calls]
+
+
+def test_the_ai_suite_runs_in_bounded_chunks_of_test_files_one_process_each(tmp_path):
+    """Live 5 Dec 2026: the ci-build VM (1.4 GB, no swap) killed the single pytest process of the whole AI suite
+    (exit 137: 93b852f at 27%, 1adad36 after 167 s). The test files now run in sorted chunks of a bounded size,
+    each in its own process, so the memory one chunk built up is returned before the next starts."""
+    result, calls = _run_chunks(tmp_path, {})
+    assert result.returncode == 0, result.stderr
+    assert calls == ["tests/unit/agent/test_a.py tests/unit/learning/continual/automation/test_c.py",
+                     "tests/unit/learning/test_l.py tests/unit/learning/training/test_t.py",
+                     "tests/unit/test_top.py"]
+    script = ci_runner.suite_script("ai")
+    assert ci_runner.ai_chunked_pytest(ci_runner.AI_CHUNK_FILES) in script
+    assert "-rfE tests/unit\n" not in script  # never one process for the whole suite
+
+
+def test_a_failing_or_killed_chunk_fails_the_suite_but_every_other_chunk_still_runs(tmp_path):
+    result, calls = _run_chunks(tmp_path, {"test_c": 137, "training": 1})
+    assert result.returncode == 1
+    assert len(calls) == 3  # nothing was skipped after the failures
+    lines = result.stdout.splitlines()
+    assert any("failed" in line and "killed: out of memory?" in line and "tests/unit/agent/test_a.py" in line
+               for line in lines)  # the runner keeps lines containing "failed" as failure lines
+    assert lines[-1] == "2 of 3 test chunks failed"
+
+
+def test_a_chunk_that_collects_no_tests_is_not_a_failure(tmp_path):
+    result, _calls = _run_chunks(tmp_path, {"test_top": 5})
+    assert result.returncode == 0
