@@ -567,3 +567,39 @@ def test_the_vm_profile_cases_take_their_image_and_profile_from_the_runs_own_rea
         image["stored"] = True
     matrix.record_created("proxmox_vm_profiles", read, context)
     assert context == {"proxmox_ready_profile": "ai-server"}
+
+
+def test_proposals_only_turns_every_approval_into_a_rejection_and_keeps_reads():
+    """Owner, 5 Dec 2026: every tool proven through the product path within the standing limits — reads run, each
+    change is proposed (the right tool on the approval card) and then rejected, so nothing changes."""
+    cases = [("read", "read_tool", "Read", None), ("change", "change_tool", "Change", True),
+             ("auto", "process_exec", "Run pwd", "auto"), ("already", "vm_tool", "Make a VM", "reject")]
+    assert matrix.proposals_only(cases) == [
+        ("read", "read_tool", "Read", None), ("change", "change_tool", "Change", "reject"),
+        ("auto", "process_exec", "Run pwd", "reject"), ("already", "vm_tool", "Make a VM", "reject")]
+
+
+def test_proposals_only_is_a_cli_flag(tmp_path, monkeypatch):
+    seen = {}
+
+    def stop(cases, requested):
+        seen["approvals"] = [case[3] for case in cases]
+        raise ValueError("stop here")
+
+    monkeypatch.setattr(matrix, "select_matrix_cases", stop)
+    monkeypatch.setattr(matrix.sys, "argv", ["tool_matrix", "--report", str(tmp_path / "r.json"),
+                                          "--proposals-only"])
+    with pytest.raises(SystemExit):
+        matrix.main()
+    assert seen["approvals"] and True not in seen["approvals"] and "auto" not in seen["approvals"]
+
+
+def test_proposals_only_mints_no_tailnet_key(monkeypatch):
+    """Minting an enrolment key is a real change outside the approval path; a proposals-only run names a fixture
+    id in the revoke request instead (the proposal is rejected, so the id is never used)."""
+    minted = []
+    monkeypatch.setattr(matrix, "mint_tailnet_matrix_key", lambda: minted.append(1) or {"tailnet_matrix_key": "k"})
+    monkeypatch.setattr(matrix, "jira_admin_client", lambda: (_ for _ in ()).throw(AssertionError("no Jira read")))
+    context = {"other_ticket": "SUP-1", "ticket_priority": "Low", "service_desk": "SUP", "request_type": "Help"}
+    matrix.discover_fixtures(context, False)
+    assert minted == [] and context["tailnet_matrix_key"] == "kMATRIXPROPOSAL1"

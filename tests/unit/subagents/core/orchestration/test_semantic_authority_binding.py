@@ -299,3 +299,56 @@ def test_unbound_value_other_than_default_is_left_for_the_guard():
     )
     assert result.arguments == {"repository": "mvp", "relative_path": "src"}
     assert result.events == ()
+
+
+# ---- not that strict (owner, 5 Dec 2026: "make sure all tools actually work as intended ... but aren't that
+# strict"). Live, 4 of 6 unknown_arguments refusals: "Who is in the vpn access group?" -> the worker proposed
+# group_members {'argument_name': 'vpn'}; binding inserted group='vpn' from the trusted contract, and the gateway then
+# denied the whole request for the stray key. A stray key that only repeats a value the trusted binding already
+# holds is dropped (and logged); any other unknown key is still the gateway's refusal.
+
+def _group_lookup():
+    fake_tool = {
+        "risk": "read",
+        "grounded_arguments": ["group"],
+        "parameters": {"group": {"type": "str"}, "limit": {"type": "int", "default": 50}},
+    }
+    return lambda name: fake_tool if name == "fake_group_members" else None
+
+
+def _group_intent(values=("vpn",)):
+    return SemanticIntent(summary="members of a group", effect="read", allowed_tools=["fake_group_members"],
+                          allowed_arguments={"group": list(values)})
+
+
+def test_a_stray_key_repeating_the_bound_value_is_dropped_not_refused():
+    result = bind_authoritative_grounded_arguments(
+        intent=_group_intent(), tool_name="fake_group_members", arguments={"argument_name": "vpn"},
+        tool_lookup=_group_lookup())
+    assert result.arguments == {"group": "vpn"}
+    assert [(event.argument_name, event.action) for event in result.events] == [
+        ("group", "inserted"), ("argument_name", "dropped_duplicate")]
+    assert result.events[1].source == "trusted_semantic_contract"
+
+
+def test_a_stray_key_with_any_other_value_is_left_for_the_gateway_to_refuse():
+    for stray in ({"argument_name": "admins"}, {"argument_name": ["vpn"]}, {"group_name": "vpn ", "x": 1}):
+        result = bind_authoritative_grounded_arguments(
+            intent=_group_intent(), tool_name="fake_group_members", arguments=dict(stray),
+            tool_lookup=_group_lookup())
+        assert set(stray) <= set(result.arguments)
+        assert all(event.action != "dropped_duplicate" for event in result.events)
+
+
+def test_a_declared_parameter_is_never_dropped_as_a_duplicate():
+    result = bind_authoritative_grounded_arguments(
+        intent=_group_intent(), tool_name="fake_group_members", arguments={"group": "vpn", "limit": 50},
+        tool_lookup=_group_lookup())
+    assert result.arguments == {"group": "vpn", "limit": 50}
+
+
+def test_without_a_single_bound_value_nothing_is_dropped():
+    result = bind_authoritative_grounded_arguments(
+        intent=_group_intent(values=("vpn", "admins")), tool_name="fake_group_members",
+        arguments={"argument_name": "vpn"}, tool_lookup=_group_lookup())
+    assert result.arguments == {"argument_name": "vpn"}

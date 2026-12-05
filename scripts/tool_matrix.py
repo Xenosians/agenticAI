@@ -332,8 +332,16 @@ def atlassian_admin_configured() -> bool:
     return bool(get_settings().atlassian_admin_api_key)
 
 
-def discover_fixtures(context: dict) -> None:
-    """Fill prompt placeholders that need read-only lookups of disposable lab data."""
+# A tailnet auth key id in Tailscale's shape that names no real key: the revoke request a proposals-only run sends
+# is rejected, so the id is never used.
+PROPOSAL_ONLY_KEY_ID = "kMATRIXPROPOSAL1"
+
+
+def discover_fixtures(context: dict, mint_keys: bool = True) -> None:
+    """Fill prompt placeholders that need read-only lookups of disposable lab data.
+
+    ``mint_keys=False`` (proposals-only runs) mints no tailnet enrolment key: that would be a real change outside
+    the approval path."""
     # --- Jira depth fixtures ---
     if "other_ticket" not in context or "ticket_priority" not in context:
         with jira_admin_client() as client:
@@ -375,7 +383,7 @@ def discover_fixtures(context: dict) -> None:
     # The device-remove case runs only on a disposable device an operator names in
     # ACCEPTANCE_TAILNET_DEVICE; without one it is skipped, never pointed at a real machine.
     if "tailnet_matrix_key" not in context:
-        context.update(mint_tailnet_matrix_key())
+        context.update(mint_tailnet_matrix_key() if mint_keys else {"tailnet_matrix_key": PROPOSAL_ONLY_KEY_ID})
     device = os.environ.get("ACCEPTANCE_TAILNET_DEVICE")
     if device and "tailnet_matrix_device" not in context:
         context["tailnet_matrix_device"] = device
@@ -570,6 +578,16 @@ VERDICTS = ("pass", "fail", "plan_limited", "not_configured", "blocked", "skippe
 REPORT_SCHEMA = "live-tool-matrix.v2"
 
 
+def proposals_only(cases):
+    """Every change case becomes propose-then-reject; reads are unchanged.
+
+    Owner, 5 Dec 2026: "make sure all tools actually work as intended". Within the standing limits a run proves
+    each change tool reaches its approval card with the right tool, and rejects it, so nothing changes; reads run.
+    """
+    return [(identity, tool, prompt, None if approve is None else "reject")
+            for identity, tool, prompt, approve in cases]
+
+
 def select_matrix_cases(cases, requested):
     known = {case[0] for case in cases}
     unknown = set(requested) - known
@@ -727,12 +745,15 @@ def main() -> int:
     parser.add_argument("--model-id", help="The owner's ready connection for an outbound --adapter")
     parser.add_argument("--networking", choices=("preserve", "local", "follow"),
                         help="Networking specialist: keep its assignment, use the local model, or follow --model-id")
+    parser.add_argument("--proposals-only", action="store_true",
+                        help="Run reads; propose every change and reject it (nothing is changed)")
     args = parser.parse_args()
+    shape = proposals_only if args.proposals_only else (lambda cases: cases)
 
     try:
         if args.only == []:
             raise ValueError("--only needs at least one case identity")
-        select_matrix_cases(build_cases(RUN, PROJECT), args.only or [])
+        select_matrix_cases(shape(build_cases(RUN, PROJECT)), args.only or [])
         requested_profile = profile_request(args)
     except ValueError as exc:
         parser.error(str(exc))
@@ -744,8 +765,10 @@ def main() -> int:
     report = load_matrix_report(args.report, resume=args.resume, identity=identity, run=RUN, project=PROJECT,
                                 execution_context=execution_context)
     RUN = report["run"]
-    selected = select_matrix_cases(build_cases(RUN, PROJECT, os.environ.get("ACCEPTANCE_PROXMOX_POOL") or None),
-                                   args.only or [])
+    selected = select_matrix_cases(
+        shape(build_cases(RUN, PROJECT, os.environ.get("ACCEPTANCE_PROXMOX_POOL") or None)), args.only or [])
+    if args.proposals_only:
+        report.setdefault("mode", "proposals_only")
     args.report.parent.mkdir(parents=True, exist_ok=True)
 
     def save() -> None:
@@ -777,7 +800,7 @@ def main() -> int:
     # Disposable guest names carry the run's fixture identity, so a resumed report
     # never reuses a name another run may still hold.
     context.setdefault("run", RUN)
-    discover_fixtures(context)
+    discover_fixtures(context, not args.proposals_only)
     pending_git = [case for case in selected if case[0] in GIT_MUTATION_CASES
                    and case[0] not in report["results"]]
     if pending_git:

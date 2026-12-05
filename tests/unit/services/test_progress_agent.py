@@ -51,7 +51,18 @@ def memory():
 
 def test_each_inference_step_names_the_agent_doing_it(monkeypatch):
     monkeypatch.setattr(JobProgress, "run", lambda self: asyncio.sleep(0))
-    settings = SimpleNamespace(require_phoenix_base_url=lambda: "http://127.0.0.1:4000",
+    # The test's job scope also opens the metrics publisher. Live, 5 Dec 2026: with the real Phoenix address here
+    # every full AI suite POSTed this fake job's metrics to the running backend (102 bursts of 401s in its log).
+    # A unit test never reaches a live service: the address is a reserved .invalid name and sends are captured.
+    from services.job_metrics import JobMetricPublisher
+
+    posted = []
+
+    async def capture(self, payload):
+        posted.append(self.url)
+
+    monkeypatch.setattr(JobMetricPublisher, "_send", capture)
+    settings = SimpleNamespace(require_phoenix_base_url=lambda: "http://phoenix.invalid:4000",
                                require_internal_job_token=lambda: "test-private")
     sent = []
 
@@ -85,6 +96,7 @@ def test_each_inference_step_names_the_agent_doing_it(monkeypatch):
     asyncio.run(scenario())
     assert sent == [("routing", "hub"), ("planning", "proxmox-specialist"),
                     ("executing", "proxmox-specialist"), ("synthesizing", "hub")]
+    assert posted and all(url.startswith("http://phoenix.invalid:4000/") for url in posted)
 
 
 def test_the_gateway_names_the_agent_whose_tool_runs_even_outside_his_role(monkeypatch):

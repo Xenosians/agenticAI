@@ -78,7 +78,8 @@ async def test_progress_scope_isolated_and_unavailable_server_does_not_fail_job(
         raise ConnectionError("offline")
 
     monkeypatch.setattr(JobProgress, "run", unavailable)
-    settings = SimpleNamespace(require_phoenix_base_url=lambda: "http://127.0.0.1:4000",
+    # The job scope also opens the metrics publisher: a reserved address, never the live Phoenix (5 Dec 2026).
+    settings = SimpleNamespace(require_phoenix_base_url=lambda: "http://phoenix.invalid:4000",
                                require_internal_job_token=lambda: "test-private")
     async with job_progress(settings, "b" * 32, 1) as outer:
         report_progress("planning")

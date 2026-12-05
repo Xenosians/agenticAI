@@ -467,6 +467,34 @@ def bind_authoritative_grounded_arguments(
             )
         )
 
+    # ------------------------------------------------------------
+    # STRAY DUPLICATES (owner, 5 Dec 2026: "... but aren't that strict")
+    #
+    # A key the capability does not declare, whose value is exactly a
+    # value this binding holds for a grounded argument, only repeats the
+    # trusted target under a wrong name (live: group_members
+    # {'argument_name': 'vpn'} beside the bound group='vpn'). Dropping it
+    # changes nothing that runs; refusing it failed the whole request.
+    # Any other undeclared key is left for the gateway to refuse.
+    # ------------------------------------------------------------
+
+    declared = set((tool.get("parameters") or {}))
+    bound_values = [
+        rebound[name] for name in grounded_arguments
+        if name in rebound and name in declared
+    ]
+    for name in [key for key in rebound if key not in declared]:
+        stray = rebound[name]
+        if any(stray == value for value in bound_values):
+            events.append(
+                SemanticBindingEvent(
+                    argument_name=name,
+                    action="dropped_duplicate",
+                    worker_value=rebound.pop(name),
+                    bound_value=None,
+                )
+            )
+
     return (
         SemanticBindingResult(
             arguments=(
