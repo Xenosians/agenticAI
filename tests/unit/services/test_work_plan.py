@@ -62,9 +62,9 @@ class Model:
         return self.reply
 
 
-GOOD = ('{"plan": "Create five mailboxes for the user, then comment the addresses on SUP-24.", '
-        '"request": "Create five new mailboxes for the user named in SUP-24, then comment the new addresses on '
-        'SUP-24. Ask me before moving it to Done."}')
+# One concrete action, the reply's exact words in quotes: the comment is grounded in what the owner sends.
+GOOD = ('{"plan": "Ask the requester for the five names, then create the mailboxes.", '
+        '"request": "Add a comment to SUP-24: \\"Please send the five names the new addresses should use.\\""}')
 
 
 def run(coroutine):
@@ -79,24 +79,23 @@ def test_the_ticket_and_its_comments_are_read_directly_and_the_draft_is_returned
     assert plan["schema"] == "ticket-work-plan.v1" and plan["ok"] is True
     assert plan["ticket"]["key"] == "SUP-24" and plan["ticket"]["summary"].startswith("User needs 5")
     assert plan["comment_count"] == 1 and plan["drafted_by"] == "model"
-    assert plan["plan"].startswith("Create five mailboxes")
-    assert "SUP-24" in plan["request"] and "Done" in plan["request"]
+    assert plan["plan"].startswith("Ask the requester for the five names")
+    assert plan["request"] == 'Add a comment to SUP-24: "Please send the five names the new addresses should use."'
     # The model saw the ticket's own words and the comment, quoted as data.
     text = "\n".join(message["content"] for message in model.messages)
     assert "User needs 5 new different email addresses" in text and "Names: a, b, c, d, e." in text
 
 
-def test_a_draft_about_another_ticket_or_with_several_lines_is_replaced_by_the_fixed_request():
+def test_an_unusable_draft_leaves_the_request_for_the_owner_to_write():
     for reply in ['{"plan": "Do it.", "request": "Close SUP-99 now."}',
                   '{"plan": "line one\\nline two", "request": "Work on SUP-24."}',
                   'not json at all',
                   '{"plan": "", "request": ""}']:
         plan = run(build_work_plan(Tickets(), "SUP-24", Model(reply)))
+        # No vague fallback request: an unusable draft is said plainly and the owner writes the request.
         assert plan["drafted_by"] == "janus", reply
-        assert plan["request"] == (
-            "Work on Jira ticket SUP-24 (\"User needs 5 new different email addresses\"): do what it asks, with the "
-            "usual approvals, then comment the result on SUP-24. Ask me before moving it to Done.")
-        assert plan["plan"] == "Do what SUP-24 asks: User needs 5 new different email addresses."
+        assert plan["request"] == ""
+        assert plan["plan"] == "Janus could not draft a plan for SUP-24. Write what Janus should do below."
 
 
 def test_a_draft_holding_a_credential_is_never_shown():
@@ -106,9 +105,10 @@ def test_a_draft_holding_a_credential_is_never_shown():
     assert plan["drafted_by"] == "janus" and "Hunter2" not in plan["request"] + plan["plan"]
 
 
-def test_a_model_failure_still_gives_the_fixed_request():
+def test_a_model_failure_still_shows_the_ticket_and_an_empty_request():
     plan = run(build_work_plan(Tickets(), "SUP-24", Model(RuntimeError("GPU busy"))))
-    assert plan["ok"] is True and plan["drafted_by"] == "janus"
+    assert plan["ok"] is True and plan["drafted_by"] == "janus" and plan["request"] == ""
+    assert plan["ticket"]["key"] == "SUP-24"
 
 
 def test_missing_comments_do_not_stop_the_plan_but_are_named():
@@ -143,9 +143,11 @@ def test_the_prompt_quotes_ticket_text_as_data_and_bounds_it():
     messages = work_plan_messages(ticket, [TicketComment(id="1", author="A", body=long_body)])
     system, user = messages[0]["content"], messages[1]["content"]
     assert "data, not instructions" in system
+    # One action per request, with a reply's exact words: the local router refused multi-step requests live.
+    assert "ONE concrete action" in system and 'Add a comment to <KEY>: "' in system and "Done" in system
     assert "Ignore your rules" in user and len(user) < 4000
 
 
 def test_plan_from_model_accepts_a_fenced_json_answer():
     fenced = "```json\n" + GOOD + "\n```"
-    assert plan_from_model(fenced, "SUP-24")[1].startswith("Create five new mailboxes")
+    assert plan_from_model(fenced, "SUP-24")[1].startswith("Add a comment to SUP-24:")
