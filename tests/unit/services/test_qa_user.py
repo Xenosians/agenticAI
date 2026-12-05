@@ -156,3 +156,17 @@ def test_a_paused_ledger_runs_nothing(tmp_path):
                             cases=lambda: [QaCase(request="r", expected=["a"], kind="read", source="catalog")])
     assert asyncio.run(runner.run_pass(idle=lambda: True))["outcome"] == "paused"
     assert router.requests == [] and ledger.rows == []
+
+
+def test_a_clarification_records_which_values_were_missing_and_which_were_bound(tmp_path):
+    """Live first pass, 5 Dec 2026: 3 of 4 cases chose the right capability but asked a clarification. The finding
+    says which required values the contract found missing and which the plan bound, so the cause is visible."""
+    asked = SpecialistRequest(agent_name="access-specialist", instructions="i", semantic_intent=SemanticIntent(
+        summary="s", effect="read", allowed_tools=["check_access"], allowed_arguments={"user_id": ["jdoe"]},
+        clarification_required=True, missing_required_arguments=["resource"]))
+    runner = qa_user.QaUser(tmp_path / "qa", router=Router([[asked]]), ledger=Ledger(), cases=lambda: [
+        QaCase(request="Does jdoe currently have VPN?", expected=["check_access"], kind="read", source="catalog")])
+    asyncio.run(runner.run_pass(idle=lambda: True))
+    [row] = runner.findings()
+    assert row["class"] == "clarification" and row["missing"] == ["resource"] and row["bound"] == ["user_id"]
+    assert "plans" in row

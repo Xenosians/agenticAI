@@ -228,6 +228,7 @@ class QaUser:
 
         started = time.monotonic()
         error = None
+        routes: list = []
         try:
             routes = await self.router.route_with_repair(case.request)
             score = score_routes(case, routes)
@@ -248,8 +249,17 @@ class QaUser:
             row["class"] = classify_failure(error=error, proposed=score["proposed"], expected=case.expected)
             if score["clarification"]:
                 row["class"] = "clarification"
+                row["missing"] = sorted({name for route in routes for name in
+                                         (route.semantic_intent.missing_required_arguments
+                                          if route.semantic_intent else [])})
+                row["bound"] = sorted({name for route in routes for name in
+                                       (route.semantic_intent.allowed_arguments if route.semantic_intent else {})})
             if error:
                 row["refusal"] = _trusted_refusal(error)
+            # The router's own sanitized trace of the plan(s) the model wrote, cut short: the evidence a reviewer (or
+            # a later automated diagnosis) needs to see why the case failed. It is the router's stored trace, never
+            # executed and never used as authority.
+            row["plans"] = [str(getattr(attempt, "raw_response", ""))[:600] for attempt in trace][:2]
         self._append(row)
         return row
 

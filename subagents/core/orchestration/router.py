@@ -60,6 +60,8 @@ from subagents.core.orchestration.condition_contract import (
 from subagents.core.orchestration.intent_contract import (
     build_router_semantic_agent_spec,
     parse_semantic_intent,
+    trusted_grounded_arguments,
+    trusted_required_arguments,
 )
 
 from subagents.core.orchestration.plan_format import (
@@ -98,6 +100,33 @@ def selected_request_budget(profile: dict | None) -> int:
 # listed. Task-local: concurrent jobs share one router.
 _CONTRACT_CLARIFIED: ContextVar[tuple[tuple[int, tuple[str, ...]], ...]] = ContextVar(
     "hub_contract_clarified", default=())
+# For this task's last validated plan: (position, capability) of intents where
+# the model itself asked a clarification although the contract bound every
+# required value of the one capability from the request (QA user, 5 Dec 2026:
+# "Give jdoe VPN access" became a question the owner could not answer).
+_UNNEEDED_QUESTIONS: ContextVar[tuple[tuple[int, str], ...]] = ContextVar(
+    "hub_unneeded_questions", default=())
+
+
+def _copied_placeholder(value: Any) -> bool:
+    """A value copied from the prompt's angle-bracket placeholders: a slip, never a value."""
+    values = value if isinstance(value, list) else [value]
+    return bool(values) and all(
+        isinstance(item, str) and item.strip().startswith("<") and item.strip().endswith(">") for item in values
+    )
+
+
+def _every_required_value_bound(intent: Any) -> bool:
+    """Whether the intent's one capability has required values and the contract bound each from the request."""
+    if intent is None or len(intent.allowed_tools) != 1 or intent.missing_required_arguments:
+        return False
+    name = intent.allowed_tools[0]
+    tool = get_tool(name)
+    if tool is None:
+        return False
+    required = set(trusted_required_arguments(tool_name=name, tool=tool))
+    grounded = set(trusted_grounded_arguments(tool_name=name, tool=tool))
+    return bool(required) and required <= grounded and required <= set(intent.allowed_arguments)
 
 
 class RoutingContractError(
@@ -416,14 +445,16 @@ class LLMRouter:
                 except ValueError as exc:
                     raise RoutingContractError(str(exc)) from exc
             unbound = self._unasked_missing_values(plan)
-            if unbound:
-                # The plan asked nothing, yet left a required value unbound: a
-                # generation slip, not a question for the owner. Spend the one
-                # repair on it; if the repair still leaves it unbound, this
-                # first plan's clarification stands.
+            unneeded = self._unneeded_questions(plan)
+            if unbound or unneeded:
+                # The plan asked nothing, yet left a required value unbound, or
+                # asked although every required value was bound: a generation
+                # slip, not a question for the owner. Spend the one repair on
+                # it; if the repair still does it, this first plan's
+                # clarification stands.
                 return await self._repair_unbound(
                     user_request, context=context, options=options, workflow_contract=workflow_contract,
-                    unbound=unbound, fallback=plan,
+                    unbound=unbound, unneeded=unneeded, fallback=plan,
                 )
             return plan
 
@@ -507,18 +538,41 @@ class LLMRouter:
                 unbound.extend(f"required argument {name} of {intent.allowed_tools[0]}" for name in names)
         return unbound
 
-    async def _repair_unbound(self, user_request, *, context, options, workflow_contract, unbound, fallback):
-        """Spend the one repair on required values the plan neither bound nor asked for.
+    @staticmethod
+    def _unneeded_questions(plan: list[SpecialistRequest]) -> list[str]:
+        """Trusted capability names whose intent asked although every required value was bound."""
+        names = []
+        for position, name in _UNNEEDED_QUESTIONS.get():
+            intent = plan[position].semantic_intent if position < len(plan) else None
+            if intent is not None and intent.allowed_tools == [name]:
+                names.append(name)
+        return names
+
+    async def _repair_unbound(self, user_request, *, context, options, workflow_contract, unbound, fallback,
+                              unneeded=()):
+        """Spend the one repair on required values the plan neither bound nor asked for, and on questions
+        asked although every required value was bound.
 
         The repaired plan passes the same contract. Only a non-empty valid plan
         replaces the first one; otherwise the first plan's clarification stands.
         """
-        feedback = (
-            "The plan asked no clarification, but these values were not copied from the final user "
-            "message: " + ", ".join(unbound) + ". Bind each exactly as the user wrote it; if the user "
-            "did not give it, set clarification_required=true."
-        )
-        print(f"[ROUTER] Required value neither bound nor asked; one bounded repair count={len(unbound)}")
+        parts = []
+        if unbound:
+            parts.append(
+                "The plan asked no clarification, but these values were not copied from the final user "
+                "message: " + ", ".join(unbound) + ". Bind each exactly as the user wrote it; if the user "
+                "did not give it, set clarification_required=true."
+            )
+            print(f"[ROUTER] Required value neither bound nor asked; one bounded repair count={len(unbound)}")
+        if unneeded:
+            parts.append(
+                "The plan set clarification_required=true for " + ", ".join(unneeded) + ", but nothing is "
+                "missing: every required value was copied from the final user message. Set "
+                "clarification_required=false unless the final user message is ambiguous about its target; "
+                "every change still waits for the owner's approval."
+            )
+            print(f"[ROUTER] Clarification with every required value bound; one bounded repair count={len(unneeded)}")
+        feedback = " ".join(parts)
         try:
             plan = await self.route(
                 user_request, context=context, repair_mode=True, include_workflow_protocol=False,
@@ -554,7 +608,9 @@ class LLMRouter:
             reset_hub_routing_trace()
 
         _CONTRACT_CLARIFIED.set(())
+        _UNNEEDED_QUESTIONS.set(())
         contract_clarified_positions: list[tuple[int, tuple[str, ...]]] = []
+        unneeded_question_positions: list[tuple[int, str]] = []
 
         # Routing must answer in JSON: earlier turns are quoted evidence, so a
         # prior prose answer cannot set this generation's reply format.
@@ -979,10 +1035,17 @@ class LLMRouter:
                     and isinstance(raw_intent, dict) and raw_intent.get("clarification_required") is not True):
                 raw_arguments = raw_intent.get("allowed_arguments")
                 raw_arguments = raw_arguments if isinstance(raw_arguments, dict) else {}
+                # A copied placeholder ("<trusted resource identifier>", QA user
+                # 5 Dec 2026) is a value left out, not a value the user gave.
                 left_out = tuple(
                     name for name in semantic_intent.missing_required_arguments
-                    if raw_arguments.get(name) in (None, [], {}, "")
+                    if raw_arguments.get(name) in (None, [], {}, "") or _copied_placeholder(raw_arguments.get(name))
                 )
+            asked_with_nothing_missing = (
+                semantic_intent is not None and semantic_intent.clarification_required
+                and isinstance(raw_intent, dict) and raw_intent.get("clarification_required") is True
+                and _every_required_value_bound(semantic_intent)
+            )
 
             try:
 
@@ -1071,6 +1134,8 @@ class LLMRouter:
 
             if left_out:
                 contract_clarified_positions.append((len(validated), left_out))
+            if asked_with_nothing_missing:
+                unneeded_question_positions.append((len(validated), semantic_intent.allowed_tools[0]))
 
             validated.append(
                 SpecialistRequest(
@@ -1120,5 +1185,6 @@ class LLMRouter:
         )
 
         _CONTRACT_CLARIFIED.set(tuple(contract_clarified_positions))
+        _UNNEEDED_QUESTIONS.set(tuple(unneeded_question_positions))
 
         return validated

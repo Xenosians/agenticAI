@@ -386,6 +386,57 @@ def _grounded_value_appears_in_request(
     )
 
 
+def _single_spelling_in_request(
+    value: str,
+    user_request: str,
+) -> str | None:
+    """
+    The user's own spelling of a value the model lower-cased ("VPN" for a
+    model's "vpn"), when the request contains it as a whole identifier in
+    exactly one spelling; otherwise None.
+
+    The returned text is copied from the request, so authority still
+    originates in what the user wrote. Two spellings (``VPN`` and ``vpn``)
+    are ambiguous and bind nothing. Only lower-casing is recovered: a model
+    that upper-cases a prose word ("internal meeting" -> ``INTERNAL``) is
+    inventing an identifier, and that value stays refused.
+    """
+
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or not isinstance(user_request, str)
+    ):
+        return None
+
+    identifier_chars = r"A-Za-z0-9._/\\-"
+
+    pattern = (
+        rf"(?<![{identifier_chars}])"
+        rf"({re.escape(value)})"
+        rf"(?=$|[\s,;:!?()\[\]{{}}\"'`]|\.(?=\s|$))"
+    )
+
+    spellings = {
+        match.group(1)
+        for match in re.finditer(
+            pattern,
+            user_request,
+            flags=re.IGNORECASE,
+        )
+    }
+
+    if len(spellings) != 1:
+        return None
+
+    spelling = next(iter(spellings))
+
+    if value != spelling.lower():
+        return None
+
+    return spelling
+
+
 def trusted_condition_fields(
     *,
     tool_name: str,
@@ -1954,6 +2005,21 @@ def parse_semantic_intent(
                             if upper_case
                             else item
                         )
+                        continue
+
+                    # The model lower-cased the user's value ("vpn" for
+                    # "VPN", recorded 5 Dec 2026). Bind the user's own
+                    # spelling, never the model's, and only when the
+                    # request spells it exactly one way.
+                    if not allow_casefold_match and not upper_case:
+                        spelling = _single_spelling_in_request(
+                            item,
+                            user_request,
+                        )
+                        if spelling is not None:
+                            current_values.append(
+                                spelling
+                            )
 
                 if current_values:
                     narrowed[

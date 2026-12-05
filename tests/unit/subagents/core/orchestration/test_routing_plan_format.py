@@ -459,3 +459,88 @@ def test_argument_fit_narrows_only_when_exactly_one_read_takes_every_bound_argum
 def registry_tool(name):
     from tools.registry import get_tool
     return get_tool(name)
+
+
+# Recorded 5 Dec 2026 by the QA user (its first live pass) and reproduced by the plan-only eval: reviewed held-out
+# requests routed to the right capability, but 3 of 4 became questions. None was ambiguous.
+def access_router(registry, *responses):
+    selection = CandidateSet((Candidate("access-specialist", ("check_access", "grant_access", "revoke_access")),),
+                             confidence=1)
+    return local_router(registry, selection, *responses)
+
+
+def access_plan(tool, effect, arguments, *, asks=False):
+    return json.dumps({"delegations": [{"agent": "access-specialist", "instructions": "Check or change access",
+                                        "intent": {"summary": "access", "effect": effect, "allowed_tools": [tool],
+                                                   "forbidden_tools": [], "allowed_arguments": arguments,
+                                                   "forbidden_arguments": {}, "max_tool_calls": 1,
+                                                   "clarification_required": asks}}]})
+
+
+def test_a_value_the_model_wrote_in_another_case_binds_the_users_own_spelling(registry):
+    # The model bound "vpn"; the user wrote "VPN". The bound value is the user's literal text, never the model's.
+    router, inference = access_router(registry, access_plan("check_access", "read",
+                                                            {"user_id": ["jdoe"], "resource": ["vpn"]}))
+    [route] = asyncio.run(router.route_with_repair("Does jdoe currently have VPN?"))
+    assert len(inference.calls) == 1
+    assert not route.semantic_intent.clarification_required
+    assert route.semantic_intent.allowed_arguments == {"user_id": ["jdoe"], "resource": ["VPN"]}
+
+
+def test_a_value_the_model_upper_cased_stays_refused(registry):
+    # "internal meeting" -> INTERNAL is the model inventing an identifier (test_semantic_argument_roles.py).
+    router, _ = access_router(registry, access_plan("check_access", "read", {"user_id": ["jdoe"], "resource": ["VPN"]}))
+    [route] = asyncio.run(router.route_with_repair("Does jdoe currently have vpn?"))
+    assert route.semantic_intent.clarification_required
+    assert "resource" not in route.semantic_intent.allowed_arguments
+
+
+def test_two_spellings_of_the_value_in_the_request_keep_the_strict_rule(registry):
+    router, _ = access_router(registry, access_plan("check_access", "read", {"user_id": ["jdoe"], "resource": ["Vpn"]}))
+    [route] = asyncio.run(router.route_with_repair("Does jdoe have VPN, or only the vpn profile?"))
+    assert route.semantic_intent.clarification_required
+    assert "resource" not in route.semantic_intent.allowed_arguments
+
+
+def test_a_copied_placeholder_is_a_slip_and_gets_the_one_repair(registry):
+    placeholder = access_plan("check_access", "read", {"user_id": ["alice"], "resource": ["<trusted resource identifier>"]})
+    bound = access_plan("check_access", "read", {"user_id": ["alice"], "resource": ["admin"]})
+    router, inference = access_router(registry, placeholder, bound)
+    [route] = asyncio.run(router.route_with_repair("Don't change anything, just check whether alice has admin"))
+    assert len(inference.calls) == 2
+    assert not route.semantic_intent.clarification_required
+    assert route.semantic_intent.allowed_arguments == {"user_id": ["alice"], "resource": ["admin"]}
+    feedback = next(message["content"] for message in inference.calls[1]["messages"]
+                    if message["role"] == "system" and "VALIDATION FEEDBACK" in message["content"])
+    assert "required argument resource of check_access" in feedback
+    assert "<trusted resource identifier>" not in feedback  # model text never enters trusted feedback
+
+
+def test_a_question_with_nothing_left_to_ask_gets_the_one_repair(registry):
+    asks = access_plan("grant_access", "mutation", {"user_id": ["jdoe"], "resource": ["vpn"]}, asks=True)
+    proposes = access_plan("grant_access", "mutation", {"user_id": ["jdoe"], "resource": ["VPN"]})
+    router, inference = access_router(registry, asks, proposes)
+    [route] = asyncio.run(router.route_with_repair("Give jdoe VPN access"))
+    assert len(inference.calls) == 2
+    assert not route.semantic_intent.clarification_required  # a proposal: the owner still approves it
+    assert route.semantic_intent.allowed_arguments == {"user_id": ["jdoe"], "resource": ["VPN"]}
+    feedback = next(message["content"] for message in inference.calls[1]["messages"]
+                    if message["role"] == "system" and "VALIDATION FEEDBACK" in message["content"])
+    assert "grant_access" in feedback and "nothing is missing" in feedback
+
+
+def test_if_the_repair_still_asks_the_question_stands(registry):
+    asks = access_plan("grant_access", "mutation", {"user_id": ["jdoe"], "resource": ["VPN"]}, asks=True)
+    router, inference = access_router(registry, asks, asks)
+    [route] = asyncio.run(router.route_with_repair("Give jdoe VPN access, but wait for my go-ahead"))
+    assert len(inference.calls) == 2
+    assert route.semantic_intent.clarification_required
+
+
+def test_a_question_about_a_value_the_user_never_gave_is_still_asked_at_once(registry):
+    asks = access_plan("grant_access", "mutation", {"user_id": ["jdoe"]}, asks=True)
+    router, inference = access_router(registry, asks)
+    [route] = asyncio.run(router.route_with_repair("Give jdoe access"))
+    assert len(inference.calls) == 1
+    assert route.semantic_intent.clarification_required
+    assert route.semantic_intent.missing_required_arguments == ["resource"]
