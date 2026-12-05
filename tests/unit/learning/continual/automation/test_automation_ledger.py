@@ -549,3 +549,58 @@ def test_a_service_built_in_a_test_never_reaches_the_real_lab_or_github(tmp_path
 
     service, _runtime, _specialists = build(tmp_path, monkeypatch)
     assert service.ci_runner is None and service.lab_scanner is None and service.self_learner is None
+
+
+class BusyScans(Scans):
+    """VM 101 (the model store, running on purpose) can never be leased; the others scan."""
+
+    def scan(self, vmid):
+        self.targets.append(vmid)
+        if vmid == 101:
+            return {"outcome": "waiting", "target_vmid": vmid, "reason": "already_running"}
+        return {"outcome": "done", "target_vmid": vmid, "new_findings": 0}
+
+
+def test_a_busy_target_hands_its_turn_to_the_next_target_in_the_same_pass(tmp_path, monkeypatch):
+    """Live 3-5 Dec 2026: 24 scheduled scans in a row waited on VM 101 ("already_running": the Fedora model store
+    runs at boot) and only one scan ever completed. A busy target is skipped for the next one in the same pass."""
+    import asyncio
+
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    monkeypatch.setattr(service_module, "automation_policy", lambda: LAB)
+    service, runtime, _specialists = build(tmp_path, monkeypatch)
+    monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: [])
+    service.ci_runner = None
+    scans = BusyScans()
+    service.lab_scanner = scans
+    clock = [1000.0]
+    monkeypatch.setattr(service_module.time, "monotonic", lambda: clock[0])
+    service._last_activity = -10**6
+    asyncio.run(service.run_cycle())
+    assert scans.targets == [101, 102]  # 101 waits, 102 scans in the same pass
+
+
+def test_the_turn_survives_a_restart_from_the_ledger(tmp_path, monkeypatch):
+    """Every AI restart began the turn at the first target again, so with passes 8 h apart the same busy target
+    was tried after each restart. The next target follows the newest scan recorded in the ledger."""
+    import asyncio
+
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    monkeypatch.setattr(service_module, "automation_policy", lambda: LAB)
+    service, runtime, _specialists = build(tmp_path, monkeypatch)
+    monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: [])
+    service.ci_runner = None
+    service.ledger.record("lab_scan_done", subject="102 10.77.0.101", reason="1 open services, 0 new, 0 resolved")
+    scans = Scans()
+    service.lab_scanner = scans
+    clock = [1000.0]
+    monkeypatch.setattr(service_module.time, "monotonic", lambda: clock[0])
+    service._last_activity = -10**6
+    asyncio.run(service.run_cycle())
+    assert scans.targets[0] != 102  # not the target scanned last, wherever the turn counter starts
+    assert scans.targets[0] == sorted(LAB["scans"]["targets"])[(sorted(LAB["scans"]["targets"]).index(102) + 1)
+                                                               % len(LAB["scans"]["targets"])]

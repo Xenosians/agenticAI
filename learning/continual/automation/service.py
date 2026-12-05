@@ -1326,15 +1326,41 @@ class ContinualAutomationService:
         targets = sorted(((self.operator_automation or {}).get("scans") or {}).get("targets", {}))
         if not targets:
             return None
-        target = targets[self._scan_turn % len(targets)]
-        self._scan_turn += 1
-        try:
-            result = await asyncio.to_thread(self.lab_scanner.scan, target)
-        except Exception as exc:
-            print(f"[CONTINUAL] scheduled lab scan failed error={type(exc).__name__}: {str(exc)[:200]}")
-            return None
-        print(f"[CONTINUAL] scheduled lab scan target={target} outcome={result.get('outcome')}")
+        if self._scan_turn == 0:
+            # The turn survives an AI restart: start after the newest scan in the ledger (live 3-5 Dec 2026:
+            # every restart began at the first target again, the model-store VM that runs on purpose).
+            self._scan_turn = self._turn_after_last_scan(targets)
+        result = None
+        # A busy target (a lab VM that is running on purpose) hands its turn to the next one in the same pass;
+        # at most one round, so a lab where every target is busy still costs one pass, not a loop.
+        for _ in range(len(targets)):
+            target = targets[self._scan_turn % len(targets)]
+            self._scan_turn += 1
+            try:
+                result = await asyncio.to_thread(self.lab_scanner.scan, target)
+            except Exception as exc:
+                print(f"[CONTINUAL] scheduled lab scan failed error={type(exc).__name__}: {str(exc)[:200]}")
+                return None
+            print(f"[CONTINUAL] scheduled lab scan target={target} outcome={result.get('outcome')}")
+            if not (result.get("outcome") == "waiting" and result.get("reason") == "already_running"):
+                break
         return result
+
+    def _turn_after_last_scan(self, targets: list[int]) -> int:
+        """The index after the target of the newest lab scan in the ledger, or 0 when none is recorded."""
+        try:
+            rows = self.ledger.recent(500)
+        except Exception:  # noqa: BLE001 - an unreadable ledger starts at the first target, as before
+            return 0
+        for row in rows:
+            if str(row.get("action", "")).startswith("lab_scan"):
+                try:
+                    vmid = int(str(row.get("subject", "")).split()[0])
+                except (ValueError, IndexError):
+                    continue
+                if vmid in targets:
+                    return targets.index(vmid) + 1
+        return 0
 
     async def _scheduled_ci(
         self,
