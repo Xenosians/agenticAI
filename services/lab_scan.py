@@ -230,10 +230,23 @@ class LabScanner:
             return {"outcome": "error", "target_vmid": target_vmid, "reason": "lease_state_unreadable"}
         held = []
         purpose = f"lab scan of VM {target_vmid}"
+        in_place = False
         try:
             # The target first: a target that is busy (a CI run holds it) starts nothing at all.
-            for vmid in (target_vmid, self.kali_vmid):
-                held.append(self.leases.acquire(vmid, purpose=purpose, minutes=LEASE_MINUTES))
+            try:
+                held.append(self.leases.acquire(target_vmid, purpose=purpose, minutes=LEASE_MINUTES))
+            except LeaseRefused as refused:
+                # A lab VM that runs on purpose (the model store) and that no Janus task holds is scanned where it
+                # runs: only Kali is started, and making room for Kali never stops the target (live 5 Dec 2026:
+                # every pass refused 101 as "already_running" and nothing was ever scanned).
+                # Only when the leases can say who holds what, re-read now: a CI run that started the target since
+                # the pass began still makes this scan wait.
+                if refused.code != "already_running" or not callable(read_active) \
+                        or target_vmid in active_before or target_vmid in read_active():
+                    raise
+                in_place = True
+            held.append(self.leases.acquire(self.kali_vmid, purpose=purpose, minutes=LEASE_MINUTES,
+                                            **({"keep": (target_vmid,)} if in_place else {})))
         except LeaseRefused as refused:
             unconfirmed = self._release_held(held, reason="lab scan not started")
             if unconfirmed:
@@ -299,7 +312,8 @@ class LabScanner:
                 resolved += 1
         self._save(data)
         self.ledger.record("lab_scan_done", subject=subject,
-                           reason=f"{len(found)} open services, {new} new, {resolved} resolved, in {seconds}s")
+                           reason=f"{len(found)} open services, {new} new, {resolved} resolved, in {seconds}s"
+                                  + ("; scanned where it runs (only Kali was started)" if in_place else ""))
         return {"outcome": "done", "target_vmid": target_vmid, "open": len(found), "new_findings": new,
                 "resolved": resolved, "seconds": seconds}
 

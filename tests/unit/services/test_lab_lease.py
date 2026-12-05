@@ -436,3 +436,15 @@ def test_a_yielding_vm_the_owner_stopped_is_not_started_by_janus(tmp_path):
     leases.release(lease["id"])
     assert proxmox.guests[101]["status"] == "stopped"
     assert ("start", 101) not in proxmox.calls
+
+
+def test_a_vm_named_in_keep_is_never_stopped_to_make_room(tmp_path):
+    """A scan of the running model store (101) starts Kali beside it: making room for Kali must not stop the
+    target it is about to scan. Without keep the same lease would yield 101."""
+    proxmox, clock = Proxmox(free_gib=2.0, running=(101,)), Clock()
+    ledger = AutomationLedger(tmp_path / "automation")
+    leases = LabLeases(tmp_path / "leases.json", service=lambda: proxmox, ledger=ledger, clock=clock, yields=(101,))
+    with pytest.raises(LeaseRefused) as refused:
+        leases.acquire(104, purpose="lab scan of VM 101", minutes=60, keep=(101,))
+    assert refused.value.code == "node_memory_low"
+    assert proxmox.guests[101]["status"] == "running" and ("shutdown", 101) not in proxmox.calls

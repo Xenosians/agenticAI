@@ -143,8 +143,11 @@ class LabLeases:
 
     # ---- acquire and release -------------------------------------------------------------------------------
 
-    def acquire(self, vmid: int, *, purpose: str, minutes: int) -> dict:
-        """Start one lab VM for a task; returns the lease. Refused (LeaseRefused) outside the boundaries."""
+    def acquire(self, vmid: int, *, purpose: str, minutes: int, keep: tuple[int, ...] = ()) -> dict:
+        """Start one lab VM for a task; returns the lease. Refused (LeaseRefused) outside the boundaries.
+
+        ``keep``: VMs the task needs running as they are (a scan of the running model store), so making room
+        never stops them, even when they are named in ``yields``."""
         if type(minutes) is not int or not (1 <= minutes <= MAX_LEASE_MINUTES):
             raise LeaseRefused("lease_too_long", f"A lab lease lasts at most {MAX_LEASE_MINUTES} minutes.")
         if self.ledger.paused() is not None:
@@ -163,7 +166,7 @@ class LabLeases:
             made_room: list[int] = []
             if running >= MAX_LAB_RUNNING or self._free_mib(service, guest["node"]) < memory + HEADROOM_MIB:
                 made_room = self._make_room(service, guests, states, guest, memory, purpose,
-                                            full=running >= MAX_LAB_RUNNING)
+                                            full=running >= MAX_LAB_RUNNING, keep=set(keep))
                 running = sum(1 for key, state in self._live_lab(service, guests).items()
                               if state != "stopped" and key != vmid)
             arguments = {"node": guest["node"], "vmid": vmid, "expected_type": guest["type"],
@@ -237,12 +240,13 @@ class LabLeases:
     # ---- making room ---------------------------------------------------------------------------------------
 
     def _make_room(self, service, guests: list[dict], states: dict[int, str], guest: dict, memory: int,
-                   purpose: str, *, full: bool) -> list[int]:
+                   purpose: str, *, full: bool, keep: set[int] = frozenset()) -> list[int]:
         """Stop the owner-named yielding VMs (running, not leased) when that gives the lease its slot and its
         memory; otherwise refuse as before (``lab_full`` / ``node_memory_low``) and stop nothing."""
         held = set(self.active())
         candidates = [row for row in guests if row.get("vmid") in self.yields and row.get("vmid") != guest["vmid"]
-                      and states.get(row.get("vmid")) == "running" and row.get("vmid") not in held]
+                      and states.get(row.get("vmid")) == "running" and row.get("vmid") not in held
+                      and row.get("vmid") not in keep]
         refusal = (LeaseRefused("lab_full", f"{MAX_LAB_RUNNING} lab VMs run already; at most {MAX_LAB_RUNNING}.")
                    if full else
                    LeaseRefused("node_memory_low", f"{guest['node']} lacks the memory for {guest['name']}."))

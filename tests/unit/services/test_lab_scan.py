@@ -227,3 +227,49 @@ def test_the_remote_runs_only_the_fixed_commands_for_this_labs_targets(tmp_path,
     assert calls[-1][-2] == "kali@10.77.0.103"
     with pytest.raises(ValueError):
         run("nmap -sS 10.77.0.102", timeout=5)
+
+
+# ---- a running lab target is scanned where it runs (live 5 Dec 2026) -----------------------------------------
+
+class KnowingLeases(Leases):
+    """Leases that can say which VMs a Janus task holds (the real LabLeases.active())."""
+
+    def __init__(self, refuse=None, held_by_janus=()):
+        super().__init__(refuse)
+        self.held_by_janus = set(held_by_janus)
+        self.keep = []
+
+    def active(self):
+        return {vmid: {"id": f"task-{vmid}", "vmid": vmid} for vmid in self.held_by_janus}
+
+    def acquire(self, vmid, *, purpose, minutes, keep=()):
+        self.keep.append((vmid, tuple(keep)))
+        return super().acquire(vmid, purpose=purpose, minutes=minutes)
+
+
+def test_a_running_target_no_janus_task_holds_is_scanned_where_it_runs(tmp_path):
+    """Live 5 Dec 2026: the model store (101) runs on purpose, so every pass refused it ("already_running"), 102
+    plus Kali never fit next to the trainer, and 103 is not installed: the scanner could scan nothing. A running
+    lab VM that no Janus task holds is scanned in place: only Kali is started (and stopped after); the target is
+    never started, stopped or yielded for room."""
+    ledger = AutomationLedger(tmp_path / "automation")
+    leases = KnowingLeases(refuse={101: "already_running"})
+    kali = Kali(xml=XML.replace('addr="10.77.0.101"', 'addr="10.77.0.100"'))
+    scan = LabScanner(tmp_path / "scans", lab=LAB, leases=leases, ledger=ledger, kali=kali, sleep=lambda s: None)
+    result = scan.scan(101)
+    assert result["outcome"] == "done" and result["new_findings"] == 2
+    assert [lease["vmid"] for lease in leases.held] == [104]          # only Kali was started
+    assert leases.released == ["lease-104"]                           # and only Kali stopped
+    assert (104, (101,)) in leases.keep                                # making room for Kali never stops 101
+    assert any(command.startswith("nmap ") and command.endswith(" 10.77.0.100") for command in kali.commands)
+    done = [row for row in ledger.recent() if row["action"] == "lab_scan_done"]
+    assert done and "scanned where it runs" in done[0]["reason"]
+
+
+def test_a_target_a_janus_task_holds_is_still_left_alone(tmp_path):
+    ledger = AutomationLedger(tmp_path / "automation")
+    leases = KnowingLeases(refuse={102: "already_running"}, held_by_janus={102})   # a CI run holds it
+    kali = Kali()
+    scan = LabScanner(tmp_path / "scans", lab=LAB, leases=leases, ledger=ledger, kali=kali, sleep=lambda s: None)
+    assert scan.scan(102)["outcome"] == "waiting"
+    assert leases.held == [] and kali.commands == []
