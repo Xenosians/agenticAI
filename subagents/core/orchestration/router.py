@@ -66,6 +66,10 @@ from subagents.core.orchestration.plan_format import (
     parse_routing_plan,
 )
 
+from tools.registry import (
+    get_tool,
+)
+
 from subagents.llm.runtime.inference import (
     InferenceEngine,
 )
@@ -726,7 +730,7 @@ class LLMRouter:
 
             # Only repairs with one possible result (closer order, omitted
             # constants); each is named in the trace and the log.
-            parsed, format_repairs = parse_routing_plan(response)
+            parsed, format_repairs = parse_routing_plan(response, get_tool)
 
         except json.JSONDecodeError as exc:
 

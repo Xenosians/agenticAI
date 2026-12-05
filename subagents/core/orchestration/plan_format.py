@@ -6,11 +6,16 @@ fields whose only valid value the contract fixes, or one argument value written
 without its list. Each repair here has exactly one possible result and cannot
 change an agent, capability, argument value, effect or clarification. Anything else stays malformed and takes the one trusted repair
 generation. The caller records every repair in the routing trace.
+
+One content narrowing also has exactly one result (`companion_reads`): an intent whose own effect is "mutation" and
+whose capabilities are exactly one approval-gated change plus reads keeps only the change. The effect says a change
+was asked for, the runtime runs one call, and the owner still approves the exact proposal; two changes, a read-effect
+intent or a change without approval are never narrowed.
 """
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Callable
 
 _CLOSER = {"{": "}", "[": "]"}
 
@@ -102,11 +107,46 @@ def _argument_lists(plan: Any) -> list[str]:
     return wrapped
 
 
-def parse_routing_plan(response: str) -> tuple[Any, tuple[str, ...]]:
+def _companion_reads(plan: Any, tool_lookup: Callable[[str], dict | None] | None) -> list[str]:
+    """Drop reads listed beside the one approval-gated change of a mutation intent (live 5 Dec 2026).
+
+    The local Hub wrote "create a ticket in project SUP" as ticket_create plus the project get/list reads; the
+    one-call contract refused it and the most basic request failed. Only trusted capability metadata decides: the
+    risk ("read" or not) and requires_approval. Nothing is dropped unless exactly one listed capability is a change,
+    it requires approval, every other listed capability is a read, and the intent's own effect is "mutation".
+    """
+    if tool_lookup is None:
+        return []
+    narrowed: list[str] = []
+    delegations = plan.get("delegations") if isinstance(plan, dict) else None
+    for delegation in delegations if isinstance(delegations, list) else ():
+        intent = delegation.get("intent") if isinstance(delegation, dict) else None
+        if not isinstance(intent, dict):
+            continue
+        tools, effect = intent.get("allowed_tools"), intent.get("effect")
+        if (not isinstance(tools, list) or len(tools) < 2 or not isinstance(effect, str)
+                or effect.strip().lower() != "mutation" or intent.get("clarification_required") is True):
+            continue
+        if any(not isinstance(name, str) for name in tools) or len(set(tools)) != len(tools):
+            continue
+        records = [tool_lookup(name) for name in tools]
+        if any(not isinstance(record, dict) or not isinstance(record.get("risk"), str) for record in records):
+            continue
+        changes = [name for name, record in zip(tools, records) if record["risk"].strip().lower() != "read"]
+        if len(changes) != 1 or tool_lookup(changes[0]).get("requires_approval") is not True:
+            continue
+        intent["allowed_tools"] = changes
+        narrowed.append("companion_reads")
+    return narrowed
+
+
+def parse_routing_plan(response: str, tool_lookup: Callable[[str], dict | None] | None = None,
+                       ) -> tuple[Any, tuple[str, ...]]:
     """Parse a Hub routing response; return the plan and the format repairs made.
 
     Raises the original JSONDecodeError for anything the narrow repairs do not
     cover, so the trusted one-repair path and its feedback stay unchanged.
+    `tool_lookup` (trusted capability metadata) enables the `companion_reads` narrowing.
     """
     repairs: list[str] = []
     try:
@@ -122,4 +162,5 @@ def parse_routing_plan(response: str) -> tuple[Any, tuple[str, ...]]:
         repairs.append("closing_order")
     repairs.extend(_intent_constants(plan))
     repairs.extend(_argument_lists(plan))
+    repairs.extend(_companion_reads(plan, tool_lookup))
     return plan, tuple(dict.fromkeys(repairs))

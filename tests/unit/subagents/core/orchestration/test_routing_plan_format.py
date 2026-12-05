@@ -339,3 +339,62 @@ def test_a_value_the_model_bound_but_the_contract_refused_is_asked_not_repaired(
     assert len(inference.calls) == 1
     assert route.semantic_intent.clarification_required
     assert route.semantic_intent.allowed_arguments == {}
+
+
+# Recorded live 5 Dec 2026 (generated-mark check, 3 of 3 runs; plan-only eval case ticket-create-unnamed-summary):
+# "Create a Jira ticket in project SUP: the second-floor printer has been offline since this morning." The first
+# plan was invalid JSON; the one repair kept the mutation but also listed the two project reads beside it, and the
+# job failed "could not be safely interpreted". The most basic ITSM request did not work.
+TICKET_REQUEST = "Create a Jira ticket in project SUP: the second-floor printer has been offline since this morning."
+TICKET_FIRST_INVALID = (
+    '{"delegations":[{"agent":"jira-specialist","instructions":"Create a ticket in project SUP:SUP with summary '
+    "'Second-floor printer offline since this morning','after_success_of\":\"jira-specialist\",\"intent\":{}}]}"
+)
+TICKET_REPAIR_WITH_READS = json.dumps({"delegations": [{
+    "agent": "jira-specialist",
+    "instructions": "Create a ticket in project SUP with the exact summary 'the second-floor printer has been "
+                    "offline since this morning'",
+    "intent": {"summary": "ticket_create in project SUP with exact summary", "effect": "mutation",
+               "allowed_tools": ["jira_project_get", "jira_project_list", "ticket_create"], "forbidden_tools": [],
+               "allowed_arguments": {"project_key": ["SUP"],
+                                     "summary": ["the second-floor printer has been offline since this morning"]},
+               "forbidden_arguments": {}, "max_tool_calls": 1, "clarification_required": False}}]})
+
+
+def ticket_router(registry, *responses):
+    selection = CandidateSet((Candidate("jira-specialist", (
+        "jira_project_create", "jira_project_get", "jira_project_list", "ticket_create", "ticket_worklog_add",
+        "jira_project_update")),), confidence=1)
+    return local_router(registry, selection, *responses)
+
+
+def test_reads_listed_beside_the_one_approved_change_are_dropped_and_the_change_is_proposed(registry):
+    """Owner, 5 Dec 2026: "aren't that strict". A mutation intent names one approval-gated change plus reads of
+    its own scope: the effect is "mutation", so the reads cannot be what was asked; keeping only the change is the
+    one possible narrowing, and the owner still approves the exact proposal."""
+    router, inference = ticket_router(registry, TICKET_FIRST_INVALID, TICKET_REPAIR_WITH_READS)
+
+    async def scenario():
+        routes = await router.route_with_repair(TICKET_REQUEST)
+        return routes, consume_hub_routing_trace()
+
+    routes, trace = asyncio.run(scenario())
+    assert len(inference.calls) == 2  # the one repair generation, never a third
+    [route] = routes
+    assert route.semantic_intent.allowed_tools == ["ticket_create"]
+    assert route.semantic_intent.effect == "mutation"
+    assert trace[-1].format_repairs == ["companion_reads"]
+
+
+@pytest.mark.parametrize("allowed, effect", [
+    (["ticket_create", "jira_project_create"], "mutation"),  # two changes: which one is the owner's call
+    (["jira_project_get", "jira_project_list"], "read"),  # several reads: unchanged (one-capability rule)
+    (["jira_project_get", "ticket_create"], "read"),  # the effect says read: the change is not what was asked
+])
+def test_only_reads_beside_exactly_one_change_of_a_mutation_intent_are_dropped(registry, allowed, effect):
+    plan = json.loads(TICKET_REPAIR_WITH_READS)
+    plan["delegations"][0]["intent"].update(allowed_tools=allowed, effect=effect)
+    router, inference = ticket_router(registry, json.dumps(plan), json.dumps(plan))
+    with pytest.raises(RoutingContractError):
+        asyncio.run(router.route_with_repair(TICKET_REQUEST))
+    assert len(inference.calls) == 2
