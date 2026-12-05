@@ -85,6 +85,30 @@ def test_dependency_issues_get_a_fix_rule_from_their_versions_alone():
     assert [item["package"] for item in plan] == ["pillow", "phoenix", "idna", "oldlib"]   # worst first
 
 
+def test_several_advisories_of_one_package_make_one_upgrade_to_the_version_that_fixes_them_all():
+    """Live 6 Dec 2026, first automatic triage: "18 to upgrade (pypdf 6.21.4 -> 7.0.0, pypdf 6.21.4 -> 7.1.1, ...)".
+    One package is one upgrade: to the smallest version that fixes every advisory listed for it."""
+    plan = snyk_triage.dependency_plan([
+        dependency("pypdf", "6.21.4", "high", fixed=["7.0.0"], key="a|pypdf"),
+        dependency("pypdf", "6.21.4", "high", fixed=["7.1.1"], key="b|pypdf"),
+        dependency("pypdf", "6.21.4", "medium", fixed=["7.0.0"], key="c|pypdf"),
+        dependency("httpx", "0.29.0", "high", key="d|httpx"),
+    ])
+    pypdf = [item for item in plan if item["package"] == "pypdf"]
+    assert len(pypdf) == 1 and pypdf[0]["action"] == "upgrade" and pypdf[0]["to"] == "7.1.1"
+    assert pypdf[0]["advisories"] == 3 and pypdf[0]["severity"] == "high"
+    assert [item["package"] for item in plan] == ["httpx", "pypdf"]   # same severity: by name
+
+
+def test_a_package_with_one_unfixed_advisory_upgrades_only_what_can_be_fixed():
+    plan = snyk_triage.dependency_plan([
+        dependency("lib", "1.0.0", "high", fixed=["1.2.0"], key="a|lib"),
+        dependency("lib", "1.0.0", "critical", key="b|lib"),
+    ])
+    [lib] = plan
+    assert (lib["action"], lib["to"], lib["severity"], lib["unfixed"]) == ("upgrade", "1.2.0", "critical", 1)
+
+
 def test_only_errors_and_warnings_outside_tests_reach_the_model():
     worklist = snyk_triage.code_worklist(SUMMARIES[1]["results"])
     assert [item["key"] for item in worklist] == ["python/CommandInjection|api/extensions.py|6", "pt-1"]

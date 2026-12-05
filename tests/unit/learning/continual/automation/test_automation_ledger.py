@@ -537,6 +537,48 @@ def test_lab_scans_run_one_target_per_pass_in_turn_only_when_idle(tmp_path, monk
     assert status["lab_findings"]["open"] == 1
 
 
+def test_a_restart_keeps_the_scan_rhythm_instead_of_scanning_at_once(tmp_path, monkeypatch):
+    """Live 5-6 Dec 2026: every AI restart started a lab scan within a minute (two lab VMs started, VM 101 yielded),
+    because the 8-hour clock lived only in memory. The next scan is due SCAN_SECONDS after the newest scan in the
+    ledger, whatever restarted in between; a lab with no recorded scan is scanned at once as before."""
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    monkeypatch.setattr(service_module, "automation_policy", lambda: LAB)
+    monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: [])
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(service_module, "_scan_clock", lambda: now)
+
+    def restarted(name):
+        folder = tmp_path / name
+        folder.mkdir()
+        service, _runtime, _specialists = build(folder, monkeypatch)
+        service.ci_runner, service.lab_scanner = None, Scans()
+        service._last_activity = -10**6
+        return service
+
+    fresh = restarted("fresh")
+    asyncio.run(fresh.run_cycle())
+    assert fresh.lab_scanner.targets == [101]                 # nothing recorded yet: scanned at once
+
+    service = restarted("after")
+    an_hour_ago = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    service.ledger.path.parent.mkdir(parents=True, exist_ok=True)
+    with service.ledger.path.open("a", encoding="utf-8") as handle:
+        handle.write('{"action": "lab_scan_done", "at": "' + an_hour_ago + '", "subject": "101 10.77.0.100", '
+                     '"reason": "1 open services", "id": "x1", "undo": null, "details": {}}\n')
+    asyncio.run(service.run_cycle())
+    assert service.lab_scanner.targets == []                  # scanned an hour ago: not again after a restart
+    now = now + timedelta(hours=7, minutes=1)                 # 8 h after that scan
+    clock = [service_module.time.monotonic() + service_module.SCAN_SECONDS]
+    monkeypatch.setattr(service_module.time, "monotonic", lambda: clock[0])
+    asyncio.run(service.run_cycle())
+    assert service.lab_scanner.targets == [102]
+
+
 def test_without_a_pinned_kali_key_there_is_no_scanner(tmp_path, monkeypatch):
     from learning.continual.automation import service as service_module
     from tests.unit.learning.continual.automation.test_service_specialists import build
@@ -682,6 +724,8 @@ def test_the_turn_survives_a_restart_from_the_ledger(tmp_path, monkeypatch):
     monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: [])
     service.ci_runner = None
     service.ledger.record("lab_scan_done", subject="102 10.77.0.101", reason="1 open services, 0 new, 0 resolved")
+    # The recorded scans are one interval old: the next scan is due (the rhythm survives restarts).
+    _one_interval_later(monkeypatch, service_module)
     scans = Scans()
     service.lab_scanner = scans
     clock = [1000.0]
@@ -771,6 +815,14 @@ def test_qa_passes_run_only_when_idle_on_their_interval_and_show_in_the_status(t
     assert status["recent_failure_classes"] == {"invalid_json": 1}
 
 
+def _one_interval_later(monkeypatch, service_module):
+    """Read the ledger's scan history as SCAN_SECONDS (and a minute) old, still inside a target's rest window."""
+    from datetime import datetime, timedelta, timezone
+
+    later = datetime.now(timezone.utc) + timedelta(seconds=service_module.SCAN_SECONDS + 60)
+    monkeypatch.setattr(service_module, "_scan_clock", lambda: later)
+
+
 class SilentTarget(Scans):
     """VM 103 boots its installer ISO and never answers on its lab address (live 5 Dec 2026)."""
 
@@ -797,6 +849,8 @@ def test_a_target_that_never_answered_twice_rests_and_its_turn_goes_to_the_next(
     service.ci_runner = None
     for _ in range(2):
         service.ledger.record("lab_scan_error", subject="103 10.77.0.102", reason="exit 255: the target did not answer")
+    # The recorded scans are one interval old: the next scan is due (the rhythm survives restarts).
+    _one_interval_later(monkeypatch, service_module)
     scans = SilentTarget()
     service.lab_scanner = scans
     clock = [1000.0]
@@ -823,6 +877,8 @@ def test_one_unanswered_scan_or_an_answer_in_between_does_not_rest_the_target(tm
     service.ledger.record("lab_scan_error", subject="103 10.77.0.102", reason="exit 255: the target did not answer")
     service.ledger.record("lab_scan_done", subject="103 10.77.0.102", reason="1 open services, 0 new, 0 resolved")
     service.ledger.record("lab_scan_error", subject="103 10.77.0.102", reason="exit 255: the target did not answer")
+    # The recorded scans are one interval old: the next scan is due (the rhythm survives restarts).
+    _one_interval_later(monkeypatch, service_module)
     scans = SilentTarget()
     service.lab_scanner = scans
     clock = [1000.0]

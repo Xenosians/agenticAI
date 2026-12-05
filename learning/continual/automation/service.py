@@ -1494,6 +1494,14 @@ class ContinualAutomationService:
         now = time.monotonic()
         if self.lab_scanner is None or now < self._next_scan or self.runtime.active_jobs:
             return None
+        if self._next_scan == 0.0:
+            # The rhythm survives an AI restart (live 5-6 Dec 2026: every restart started a scan within a minute,
+            # starting two lab VMs and yielding the model store): the next scan is due SCAN_SECONDS after the newest
+            # scan in the ledger.
+            since = self._seconds_since_last_scan()
+            if since is not None and since < SCAN_SECONDS:
+                self._next_scan = now + (SCAN_SECONDS - since)
+                return None
         self._next_scan = now + SCAN_SECONDS
         targets = sorted(((self.operator_automation or {}).get("scans") or {}).get("targets", {}))
         if not targets:
@@ -1557,6 +1565,22 @@ class ContinualAutomationService:
         if (_scan_clock() - newest).total_seconds() >= SCAN_REST_SECONDS:
             return None
         return str(own[-1].get("at"))
+
+    def _seconds_since_last_scan(self) -> float | None:
+        """How long ago the newest lab scan (done, error or waiting) was recorded; None when none is."""
+        try:
+            rows = self.ledger.recent(500)
+        except Exception:  # noqa: BLE001 - an unreadable ledger keeps the old behaviour
+            return None
+        for row in rows:
+            action = str(row.get("action", ""))
+            if action.startswith("lab_scan") and action != "lab_scan_skipped":
+                try:
+                    at = datetime.strptime(str(row["at"]), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                except (KeyError, ValueError):
+                    return None
+                return max(0.0, (_scan_clock() - at).total_seconds())
+        return None
 
     def _turn_after_last_scan(self, targets: list[int]) -> int:
         """The index after the target of the newest lab scan in the ledger, or 0 when none is recorded."""

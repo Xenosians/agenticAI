@@ -53,21 +53,35 @@ def _version(text: str) -> tuple:
 
 
 def dependency_plan(issues: list[dict]) -> list[dict]:
-    """Each dependency issue with its fix rule, worst first; no model involved."""
-    plan = []
+    """One line per package, worst first; no model involved (live 6 Dec 2026: pypdf's 18 advisories read as 18
+    upgrades). ``upgrade``: a direct dependency, to the smallest version above the installed one that fixes every
+    fixable advisory listed for it; ``transitive``: it comes in through another package; ``no_fix``: no advisory has
+    a fixed version above the installed one. ``unfixed`` counts the advisories no version fixes yet."""
+    order = {severity: index for index, severity in enumerate(SEVERITIES)}
+    packages: dict[str, dict] = {}
     for issue in issues:
+        name = str(issue.get("package"))
+        entry = packages.setdefault(name, {"package": issue.get("package"), "version": issue.get("version"),
+                                           "severity": issue.get("severity"), "title": issue.get("title"),
+                                           "keys": [], "direct": False, "needed": [], "unfixed": 0})
+        entry["keys"].append(issue.get("key"))
+        entry["direct"] = entry["direct"] or bool(issue.get("direct"))
+        if order.get(issue.get("severity"), len(order)) < order.get(entry["severity"], len(order)):
+            entry["severity"], entry["title"] = issue.get("severity"), issue.get("title")
         installed = _version(issue.get("version", ""))
         newer = sorted((version for version in issue.get("fixed_in") or [] if _version(version) > installed),
                        key=_version)
-        if not issue.get("direct"):
-            action, target = "transitive", newer[0] if newer else None
-        elif newer:
-            action, target = "upgrade", newer[0]
+        if newer:
+            entry["needed"].append(newer[0])
         else:
-            action, target = "no_fix", None
-        plan.append({"key": issue.get("key"), "package": issue.get("package"), "version": issue.get("version"),
-                     "severity": issue.get("severity"), "title": issue.get("title"), "action": action, "to": target})
-    order = {severity: index for index, severity in enumerate(SEVERITIES)}
+            entry["unfixed"] += 1
+    plan = []
+    for entry in packages.values():
+        target = max(entry["needed"], key=_version) if entry["needed"] else None
+        action = "transitive" if not entry["direct"] else ("upgrade" if target else "no_fix")
+        plan.append({"key": entry["keys"][0], "package": entry["package"], "version": entry["version"],
+                     "severity": entry["severity"], "title": entry["title"], "action": action, "to": target,
+                     "advisories": len(entry["keys"]), "unfixed": entry["unfixed"]})
     plan.sort(key=lambda item: (order.get(item["severity"], len(order)), str(item["package"])))
     return plan
 
