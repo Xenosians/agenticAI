@@ -178,3 +178,28 @@ def test_a_date_the_ticket_states_may_be_repeated():
     reply = '{"plan": "Remind the user.", "request": "Add a comment to SUP-24: \\"Please return it by 2026-12-20.\\""}'
     plan = run(build_work_plan(Tickets(ticket=ticket), "SUP-24", Model(reply)))
     assert plan["drafted_by"] == "model" and "2026-12-20" in plan["request"]
+
+
+def test_why_a_draft_was_not_used_is_logged_by_name_only(capsys):
+    """Live 5 Dec (SUP-27, closed): "could not draft" with no reason in the log. The reason is a fixed name."""
+    cases = {
+        "not_json": "I would ask the user.",
+        "empty": '{"plan": "Nothing to do.", "request": ""}',
+        "other_ticket": '{"plan": "Check.", "request": "Add a comment to SUP-1: \\"x\\""}',
+        "invented_date_or_time": '{"plan": "Check.", "request": "Add a comment to SUP-24: \\"by 2024-01-02\\""}',
+    }
+    for reason, reply in cases.items():
+        plan = run(build_work_plan(Tickets(), "SUP-24", Model(reply)))
+        assert plan["drafted_by"] == "janus"
+        line = [row for row in capsys.readouterr().out.splitlines() if row.startswith("[WORK_PLAN]")][-1]
+        assert f"reason={reason}" in line, (reason, line)
+        assert "SUP-1" not in line and "2024" not in line  # never the model's text
+
+
+def test_a_closed_ticket_says_so_instead_of_could_not_draft():
+    """A Done ticket needs no next step unless someone asks again: say it is closed, request left empty."""
+    ticket = record(status="Done")
+    plan = run(build_work_plan(Tickets(ticket=ticket), "SUP-24", Model('{"plan": "Nothing.", "request": ""}')))
+    assert plan["drafted_by"] == "janus"
+    assert plan["plan"] == "SUP-24 is already Done. Write what Janus should do below if it needs more work."
+    assert plan["request"] == ""

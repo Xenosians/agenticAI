@@ -112,36 +112,49 @@ def _json_object(text: str) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
-def plan_from_model(text: str, key: str, ticket_text: str = "") -> tuple[str, str] | None:
-    """(plan, request) when the model's draft is usable for this ticket, else None.
+def draft_refusal(text: str, key: str, ticket_text: str = "") -> tuple[tuple[str, str] | None, str]:
+    """((plan, request), "") when the model's draft is usable for this ticket, else (None, <fixed reason name>).
 
     ``ticket_text`` is the ticket's own words (summary and comments as read): a date or time in the draft must
-    appear there, so the draft never presents an invented value as a fact or an example.
+    appear there, so the draft never presents an invented value as a fact or an example. The reason is one of a
+    fixed set of names, never the model's text, so it can be logged.
     """
     from services.extensions.store import sensitive_content
 
     value = _json_object(text)
     if value is None:
-        return None
+        return None, "not_json"
     plan, request = value.get("plan"), value.get("request")
     if not isinstance(plan, str) or not isinstance(request, str):
-        return None
+        return None, "not_text"
     plan, request = _MARKDOWN.sub("", plan).strip(), _MARKDOWN.sub("", request).strip()
+    if not plan or not request:
+        return None, "empty"
     if any(found not in ticket_text for found in _DATE_OR_TIME.findall(plan + " " + request)):
-        return None
-    if (not plan or not request or "\n" in plan or "\n" in request
-            or len(plan) > PLAN_CHARACTERS or len(request) > REQUEST_CHARACTERS):
-        return None
+        return None, "invented_date_or_time"
+    if "\n" in plan or "\n" in request or len(plan) > PLAN_CHARACTERS or len(request) > REQUEST_CHARACTERS:
+        return None, "too_long"
     # About this ticket and no other: any ticket key named is this one.
     if any(found != key for found in _ANY_KEY.findall(plan + " " + request)):
-        return None
+        return None, "other_ticket"
     if sensitive_content(plan) or sensitive_content(request):
-        return None
-    return plan, request
+        return None, "sensitive"
+    return (plan, request), ""
+
+
+def plan_from_model(text: str, key: str, ticket_text: str = "") -> tuple[str, str] | None:
+    """(plan, request) when the model's draft is usable for this ticket, else None."""
+    return draft_refusal(text, key, ticket_text)[0]
+
+
+_CLOSED = {"done", "closed", "resolved", "cancelled", "canceled", "won't do", "declined"}
 
 
 def fixed_plan(ticket) -> tuple[str, str]:
     """No usable draft: say so plainly; the owner writes the request (a vague one would fail in routing)."""
+    if " ".join(str(ticket.status or "").split()).casefold() in _CLOSED:
+        return (f"{ticket.key} is already {ticket.status}. Write what Janus should do below if it needs more work.",
+                "")
     return (f"Janus could not draft a plan for {ticket.key}. Write what Janus should do below.", "")
 
 
@@ -157,16 +170,17 @@ async def build_work_plan(tickets, ticket_key: str, draft: Draft | None) -> dict
     comments_result = tickets.get_ticket_comments(key, limit=COMMENT_LIMIT)
     comments = list(comments_result.comments) if comments_result.ok else []
 
-    drafted = None
+    drafted, reason = None, "no_model"
     if draft is not None:
         ticket_text = " ".join([ticket.summary or ""] + [comment.body or "" for comment in comments])
         try:
-            drafted = plan_from_model(await draft(work_plan_messages(ticket, comments)), key, ticket_text)
+            drafted, reason = draft_refusal(await draft(work_plan_messages(ticket, comments)), key, ticket_text)
         except Exception as exc:  # noqa: BLE001 - any model failure falls back to the fixed request
+            reason = "model_failed"
             print(f"[WORK_PLAN] Draft failed ticket={key} error_type={type(exc).__name__}", flush=True)
     plan, request = drafted or fixed_plan(ticket)
-    print(f"[WORK_PLAN] ticket={key} comments={len(comments)} drafted_by={'model' if drafted else 'janus'}",
-          flush=True)
+    print(f"[WORK_PLAN] ticket={key} comments={len(comments)} drafted_by={'model' if drafted else 'janus'}"
+          + ("" if drafted else f" reason={reason}"), flush=True)
     return {
         "ok": True,
         "schema": SCHEMA,
