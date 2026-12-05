@@ -59,9 +59,21 @@ def test_training_context_binds_only_grounded_arguments_as_the_runtime_router_do
     assert context["allowed_arguments"] == {"node": ["pve1"]}
 
 
-def test_every_reviewed_example_gives_a_context_the_runtime_intent_parser_accepts():
+def test_every_reviewed_example_gives_a_context_the_runtime_intent_parser_accepts(tmp_path, monkeypatch):
+    from config import Settings
+    from services import git_repositories
     from subagents.core.orchestration.intent_contract import parse_semantic_intent
 
+    # The reviewed Git examples name three logical repositories. Declare that deployment here instead of reading
+    # this machine's .env (the ci-build VM has none: 35 examples were refused there on 5 Dec 2026, "repository
+    # contains value 'backend' that does not match", while every local run passed), as
+    # test_tool_acceptance_matrix.py does.
+    aliases = {name: tmp_path / name for name in ("ai", "backend", "frontend")}
+    for path in aliases.values():
+        path.mkdir()
+    settings = Settings(_env_file=None, git_repositories=aliases, git_default_repository="ai")
+    monkeypatch.setattr(git_repositories, "get_settings", lambda: settings)
+    monkeypatch.setattr(git_repositories, "workspace_root", lambda: tmp_path)
     contracts, agents = load_inventory()
     owner = {tool: name for name, agent in agents.items() for tool in agent.tools}
     rejected = []
