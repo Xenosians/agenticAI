@@ -398,3 +398,64 @@ def test_only_reads_beside_exactly_one_change_of_a_mutation_intent_are_dropped(r
     with pytest.raises(RoutingContractError):
         asyncio.run(router.route_with_repair(TICKET_REQUEST))
     assert len(inference.calls) == 2
+
+
+# Recorded 5 Dec 2026 (plan-only eval, cross-feature case cross-wifi-and-groups): the first plan was right except
+# that the access step listed two reads, of which only one takes the value it bound. The one-call contract refused
+# the whole plan, and the repair merged both parts into the networking step (wrong specialist, nothing ran).
+CROSS_REQUEST = "Who is on our wifi right now, and which groups is jdoe in?"
+CROSS_FIRST = json.dumps({"delegations": [
+    {"agent": "networking-specialist", "instructions": "List current wireless clients on the router's wireless "
+     "interfaces", "intent": {"summary": "Retrieve wireless clients and user group memberships", "effect": "read",
+     "allowed_tools": ["network_wireless_clients"], "forbidden_tools": [], "allowed_arguments": {},
+     "forbidden_arguments": {}, "max_tool_calls": 1, "clarification_required": False}},
+    {"agent": "access-specialist", "instructions": "Check user group memberships for jdoe", "intent": {
+     "summary": "Verify group memberships for jdoe", "effect": "read", "allowed_tools": ["user_groups",
+     "group_members"], "forbidden_tools": [], "allowed_arguments": {"user_id": ["jdoe"]}, "forbidden_arguments": {},
+     "max_tool_calls": 1, "clarification_required": False}}]})
+
+
+def cross_router(registry, *responses):
+    selection = CandidateSet((
+        Candidate("access-specialist", ("user_groups", "group_members")),
+        Candidate("networking-specialist", ("network_wireless_clients",)),
+    ), confidence=1)
+    return local_router(registry, selection, *responses)
+
+
+def test_a_read_step_keeps_the_one_listed_read_that_takes_every_value_it_bound(registry):
+    """Owner, 5 Dec 2026: "all features can interract with each other no matter the user request is". The plan's
+    two steps (networking, access) were right; the access step listed user_groups (takes user_id) and
+    group_members (takes group) and bound only user_id. Exactly one listed read accepts every bound argument, so
+    keeping it is the one possible narrowing: argument names and values are unchanged and still checked."""
+    router, inference = cross_router(registry, CROSS_FIRST)
+
+    async def scenario():
+        routes = await router.route_with_repair(CROSS_REQUEST)
+        return routes, consume_hub_routing_trace()
+
+    routes, trace = asyncio.run(scenario())
+    assert len(inference.calls) == 1  # no repair generation needed
+    assert [route.agent_name for route in routes] == ["networking-specialist", "access-specialist"]
+    assert [route.semantic_intent.allowed_tools for route in routes] == [["network_wireless_clients"], ["user_groups"]]
+    assert routes[1].semantic_intent.allowed_arguments == {"user_id": ["jdoe"]}
+    assert trace[-1].format_repairs == ["argument_fit"]
+
+
+@pytest.mark.parametrize("allowed, arguments, effect", [
+    (["user_groups", "group_members"], {}, "read"),  # nothing bound: no evidence which read was meant
+    (["user_groups", "account_status"], {"user_id": ["jdoe"]}, "read"),  # both take user_id: still ambiguous
+    (["user_groups", "group_members"], {"user_id": ["jdoe"]}, "mutation"),  # the effect is not a read
+])
+def test_argument_fit_narrows_only_when_exactly_one_read_takes_every_bound_argument(registry, allowed, arguments,
+                                                                                     effect):
+    plan = json.loads(CROSS_FIRST)
+    plan["delegations"][1]["intent"].update(allowed_tools=allowed, allowed_arguments=arguments, effect=effect)
+    parsed, repairs = parse_routing_plan(json.dumps(plan), registry_tool)
+    assert "argument_fit" not in repairs
+    assert parsed["delegations"][1]["intent"]["allowed_tools"] == allowed
+
+
+def registry_tool(name):
+    from tools.registry import get_tool
+    return get_tool(name)

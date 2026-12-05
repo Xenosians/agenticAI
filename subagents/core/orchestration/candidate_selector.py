@@ -227,7 +227,43 @@ class DeterministicCandidateSelector:
             outside = self._select(around, registry)
             if not outside.fallback_required:
                 return outside
+        if selection.fallback_required:
+            union = self._clause_union(around, registry)
+            if union is not None:
+                return union
         return selection
+
+    def _clause_union(self, user_request: str, registry: AgentRegistry) -> CandidateSet | None:
+        """One packet per part when the parts belong to different specialists (owner, 5 Dec 2026: "all features can
+        interract with each other no matter the user request is").
+
+        The whole-request reading fell back to the full catalog for such requests, where the local Hub dropped a
+        part or chose the wrong specialist (plan-only cross-feature baseline 2/8). Each part is selected on its own
+        with the same rules; the union is used only if every part matched, the parts disclose more than one
+        specialist, and the union fits the packet budget. Otherwise the full catalog stays, as before.
+        """
+        clauses = [clause for clause in re.split(r"\b(?:and|then|or)\b|[;\n]", user_request, flags=re.IGNORECASE)
+                   if _terms(clause)]
+        if len(clauses) < 2:
+            return None
+        merged: dict[str, list[str]] = {}
+        for clause in clauses:
+            part = self._select(clause, registry)
+            if part.fallback_required or not part.candidates:
+                return None
+            for candidate in part.candidates:
+                names = merged.setdefault(candidate.agent_name, [])
+                names.extend(name for name in candidate.capability_names if name not in names)
+        if len(merged) < 2:
+            return None
+        union = validate_candidate_set(CandidateSet(
+            tuple(Candidate(agent, tuple(names)) for agent, names in sorted(merged.items())),
+            confidence=1.0, reason="clause_union",
+        ), registry)
+        packet = render_router_catalog(build_candidate_agent_specs(union, registry))
+        if estimate_text_tokens(packet) > self.max_packet_tokens:
+            return None
+        return union
 
     def _select(self, user_request: str, registry: AgentRegistry) -> CandidateSet:
         query = _terms(user_request)

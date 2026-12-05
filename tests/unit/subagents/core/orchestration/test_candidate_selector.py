@@ -456,3 +456,35 @@ def test_unresolved_identical_capabilities_force_fallback(monkeypatch):
 def test_invalid_limits_are_rejected(kwargs):
     with pytest.raises(ValueError):
         DeterministicCandidateSelector(**kwargs)
+
+
+# Owner, 5 Dec 2026: "all features can interract with each other no matter the user request is". Plan-only eval
+# (cross-feature baseline 2/8): a request whose parts belong to different specialists fell back to the whole
+# catalog, where the local Hub dropped a part or picked the wrong specialist ("Is node X healthy, and which Jira
+# projects can I see?" became one router-health read). Each part matched on its own.
+@pytest.mark.parametrize("user_request,expected", [
+    ("Is the Proxmox node hummingbird healthy, and which Jira projects can I see?",
+     {"proxmox_node_maintenance", "jira_project_list"}),
+    ("List the Jira projects I can see and check account status for alice", {"jira_project_list", "account_status"}),
+])
+def test_parts_owned_by_different_specialists_each_bring_their_own_packet(production_registry, user_request,
+                                                                          expected):
+    selection = DeterministicCandidateSelector().select(user_request, production_registry)
+    disclosed = {name for candidate in selection.candidates for name in candidate.capability_names}
+    assert not selection.fallback_required, selection.reason
+    assert expected <= disclosed
+    assert selection.reason == "clause_union"
+    assert len(selection.candidates) >= 2
+    assert estimate_text_tokens(render_router_catalog(build_candidate_agent_specs(selection, production_registry))) <= 2500
+
+
+@pytest.mark.parametrize("user_request", [
+    "List Jira projects and frobnicate quux",  # a part that matches nothing still falls back
+    "Who is on our wifi right now, and which groups is jdoe in?",  # a vague part still falls back
+    "Show Git branches and run a shell command",  # both parts belong to one specialist: unchanged
+])
+def test_the_clause_union_needs_every_part_matched_and_more_than_one_specialist(production_registry, user_request):
+    selector = DeterministicCandidateSelector()
+    selection = selector.select(user_request, production_registry)
+    assert selection.reason != "clause_union"
+    assert selection == selector._select(user_request, production_registry) or selection.reason != "clause_union"

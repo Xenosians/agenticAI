@@ -11,6 +11,10 @@ One content narrowing also has exactly one result (`companion_reads`): an intent
 whose capabilities are exactly one approval-gated change plus reads keeps only the change. The effect says a change
 was asked for, the runtime runs one call, and the owner still approves the exact proposal; two changes, a read-effect
 intent or a change without approval are never narrowed.
+
+A second one (`argument_fit`): a read intent naming several reads keeps the one read whose trusted parameters take
+every argument the intent bound, when exactly one does. The bound names and values are unchanged and are still
+checked against the message; with nothing bound, or two reads that fit, nothing is narrowed.
 """
 from __future__ import annotations
 
@@ -140,13 +144,48 @@ def _companion_reads(plan: Any, tool_lookup: Callable[[str], dict | None] | None
     return narrowed
 
 
+def _argument_fit(plan: Any, tool_lookup: Callable[[str], dict | None] | None) -> list[str]:
+    """Keep the one listed read that takes every bound argument (cross-feature eval, 5 Dec 2026).
+
+    A two-specialist plan was right except that one read step listed two reads, of which only one accepts the
+    value it bound; the one-call contract refused the whole plan and the repair merged both parts into the wrong
+    specialist. Only trusted metadata decides: every listed capability is a read, and its declared parameters.
+    """
+    if tool_lookup is None:
+        return []
+    narrowed: list[str] = []
+    delegations = plan.get("delegations") if isinstance(plan, dict) else None
+    for delegation in delegations if isinstance(delegations, list) else ():
+        intent = delegation.get("intent") if isinstance(delegation, dict) else None
+        if not isinstance(intent, dict):
+            continue
+        tools, effect, bound = intent.get("allowed_tools"), intent.get("effect"), intent.get("allowed_arguments")
+        if (not isinstance(tools, list) or len(tools) < 2 or not isinstance(effect, str)
+                or effect.strip().lower() != "read" or intent.get("clarification_required") is True
+                or not isinstance(bound, dict) or not bound):
+            continue
+        if any(not isinstance(name, str) for name in tools) or len(set(tools)) != len(tools):
+            continue
+        records = [tool_lookup(name) for name in tools]
+        if any(not isinstance(record, dict) or not isinstance(record.get("risk"), str)
+               or record["risk"].strip().lower() != "read" or not isinstance(record.get("parameters"), dict)
+               for record in records):
+            continue
+        fitting = [name for name, record in zip(tools, records) if set(bound) <= set(record["parameters"])]
+        if len(fitting) != 1:
+            continue
+        intent["allowed_tools"] = fitting
+        narrowed.append("argument_fit")
+    return narrowed
+
+
 def parse_routing_plan(response: str, tool_lookup: Callable[[str], dict | None] | None = None,
                        ) -> tuple[Any, tuple[str, ...]]:
     """Parse a Hub routing response; return the plan and the format repairs made.
 
     Raises the original JSONDecodeError for anything the narrow repairs do not
     cover, so the trusted one-repair path and its feedback stay unchanged.
-    `tool_lookup` (trusted capability metadata) enables the `companion_reads` narrowing.
+    `tool_lookup` (trusted capability metadata) enables the `companion_reads` and `argument_fit` narrowings.
     """
     repairs: list[str] = []
     try:
@@ -163,4 +202,5 @@ def parse_routing_plan(response: str, tool_lookup: Callable[[str], dict | None] 
     repairs.extend(_intent_constants(plan))
     repairs.extend(_argument_lists(plan))
     repairs.extend(_companion_reads(plan, tool_lookup))
+    repairs.extend(_argument_fit(plan, tool_lookup))
     return plan, tuple(dict.fromkeys(repairs))
