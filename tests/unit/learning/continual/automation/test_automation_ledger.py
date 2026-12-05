@@ -604,3 +604,81 @@ def test_the_turn_survives_a_restart_from_the_ledger(tmp_path, monkeypatch):
     assert scans.targets[0] != 102  # not the target scanned last, wherever the turn counter starts
     assert scans.targets[0] == sorted(LAB["scans"]["targets"])[(sorted(LAB["scans"]["targets"]).index(102) + 1)
                                                                % len(LAB["scans"]["targets"])]
+
+
+class QaRunner:
+    def __init__(self):
+        self.passes = 0
+
+    async def run_pass(self, *, idle):
+        self.passes += 1
+        return {"outcome": "done", "cases": 2, "passed": 1, "failed": 1, "classes": {"invalid_json": 1}}
+
+    def findings(self, limit=200):
+        return [{"passed": False, "class": "invalid_json"}, {"passed": True}]
+
+
+def test_the_qa_user_exists_only_with_operator_automation_and_its_switch_file(tmp_path, monkeypatch):
+    """Owner, 5 Dec 2026: the QA user is the owner's automation, never the product's. Without the operator
+    automation block, or without ~/.config/janus-live/qa-user, it is never built."""
+    from types import SimpleNamespace
+
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    switch = tmp_path / "qa-user"
+    monkeypatch.setattr(service_module, "QA_USER_SWITCH", switch)
+    original = service_module.ContinualAutomationService.__init__
+
+    def with_hub(self, *, runtime, **kwargs):
+        # The live runtime's hub: its router and the agent registry the QA cases are checked against.
+        runtime.hub = SimpleNamespace(router=object(), runtime=SimpleNamespace(agent_registry=object()))
+        original(self, runtime=runtime, **kwargs)
+
+    monkeypatch.setattr(service_module.ContinualAutomationService, "__init__", with_hub)
+
+    def built(name):
+        folder = tmp_path / name
+        folder.mkdir()
+        return build(folder, monkeypatch)[0]
+
+    monkeypatch.setattr(service_module, "automation_policy", lambda: None)
+    assert built("a").qa_user is None
+    switch.write_text("on", encoding="utf-8")
+    assert built("b").qa_user is None  # the switch alone does not start it
+    monkeypatch.setattr(service_module, "automation_policy", lambda: LAB)
+    assert built("c").qa_user is not None
+    switch.unlink()
+    assert built("d").qa_user is None
+
+
+def test_qa_passes_run_only_when_idle_on_their_interval_and_show_in_the_status(tmp_path, monkeypatch):
+    import asyncio
+
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    monkeypatch.setattr(service_module, "automation_policy", lambda: LAB)
+    service, runtime, _specialists = build(tmp_path, monkeypatch)
+    monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: [])
+    service.ci_runner = None
+    service.lab_scanner = None
+    qa = QaRunner()
+    service.qa_user = qa
+    clock = [1000.0]
+    monkeypatch.setattr(service_module.time, "monotonic", lambda: clock[0])
+    service._last_activity = -10**6
+    asyncio.run(service.run_cycle())
+    assert qa.passes == 1
+    asyncio.run(service.run_cycle())  # not again before the interval
+    assert qa.passes == 1
+    clock[0] += service_module.QA_SECONDS + 1
+    runtime.active_jobs = {"job": object()}
+    asyncio.run(service.run_cycle())  # a user job runs: no QA pass
+    assert qa.passes == 1
+    runtime.active_jobs = {}
+    asyncio.run(service.run_cycle())
+    assert qa.passes == 2
+    status = service.status()["qa_user"]
+    assert status["enabled"] is True and status["latest"]["passed"] == 1
+    assert status["recent_failure_classes"] == {"invalid_json": 1}

@@ -137,6 +137,12 @@ SCAN_SECONDS = 8 * 3600.0
 # only"): off unless CONTINUAL_SELF_LEARNING=1 on the owner's own deployment.
 SELF_LEARNING_SECONDS = 1800.0
 KALI_KNOWN_HOSTS = CI_LIVE_DIRECTORY / "janus-pentest_known_hosts"
+# The QA user (owner, 5 Dec 2026: "the AI simulate user request like QA/QX/QC"): Janus routes requests it writes
+# itself, plan only, every QA_SECONDS while idle. Owner-only: built only with the operator automation block AND this
+# switch file; an enterprise deployment never constructs it (services/qa_user.py).
+QA_SECONDS = 1200.0
+QA_USER_SWITCH = CI_LIVE_DIRECTORY / "qa-user"
+QA_CASES_PER_PASS = 4
 # One pass starts no new file after this long, so training and other idle work get their turn.
 MODEL_SYNC_BUDGET_SECONDS = 600.0
 
@@ -284,6 +290,9 @@ class ContinualAutomationService:
         self.self_learner = self._build_self_learner()
         self._next_self_learning = 0.0
         self._latest_self_learning: dict | None = None
+        self.qa_user = self._build_qa_user()
+        self._next_qa = 0.0
+        self._latest_qa: dict | None = None
         self._latest_specialist_cycle: dict | None = None
         self._latest_remote_dispatch: dict | None = None
         # Every local model kept on Proxmox (owner, 2 Dec 2026): the last sync and when to look again.
@@ -448,6 +457,8 @@ class ContinualAutomationService:
                 "latest": self._latest_self_learning,
                 "vocabulary_terms": len(getattr(getattr(self.self_learner, "vocabulary", None), "counts", ()) or ()),
             },
+            # The QA user (owner, 5 Dec 2026): the latest plan-only pass and the failure classes of recent findings.
+            "qa_user": self._qa_status(),
             # What Janus did on its own, newest first, and whether the owner paused it.
             "automation": {
                 "paused": self.ledger.paused(),
@@ -1297,6 +1308,66 @@ class ContinualAutomationService:
             owner=owner,
         )
 
+    def _build_qa_user(
+        self,
+    ):
+        """The QA user, only on the owner's machine: the operator automation block and the switch file."""
+        if self.operator_automation is None or not QA_USER_SWITCH.exists():
+            return None
+        from services.qa_user import QaUser, catalog_cases, cross_feature_cases
+        from learning.continual.automation.specialists import SPECIALIST_CONFIG_DIRECTORY
+
+        registry = getattr(getattr(self.runtime, "hub", None), "runtime", None)
+        registry = getattr(registry, "agent_registry", None)
+        router = getattr(getattr(self.runtime, "hub", None), "router", None)
+        if registry is None or router is None:
+            return None
+        cached: list = []
+
+        def cases():
+            if not cached:
+                singles = catalog_cases(SPECIALIST_CONFIG_DIRECTORY, registry)
+                cached.extend(singles + cross_feature_cases(singles, registry, limit=24, seed="qa-user-v1"))
+            return cached
+
+        return QaUser(self.ledger.directory.parent / "qa", router=router, ledger=self.ledger, cases=cases,
+                      per_pass=QA_CASES_PER_PASS)
+
+    async def _scheduled_qa(
+        self,
+    ) -> dict | None:
+        """One plan-only QA pass every QA_SECONDS, only while no request runs; it yields to the first one."""
+        now = time.monotonic()
+        if self.qa_user is None or now < self._next_qa or self.runtime.active_jobs:
+            return None
+        self._next_qa = now + QA_SECONDS
+
+        def idle() -> bool:
+            scheduler = getattr(self.runtime, "gpu_scheduler", None)
+            return not self.runtime.active_jobs and not getattr(scheduler, "queue_depth", 0)
+
+        try:
+            result = await self.qa_user.run_pass(idle=idle)
+        except Exception as exc:
+            print(f"[CONTINUAL] QA pass failed error={type(exc).__name__}: {str(exc)[:200]}")
+            return None
+        self._latest_qa = {**result, "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        print(f"[CONTINUAL] QA pass outcome={result.get('outcome')} cases={result.get('cases', 0)} "
+              f"passed={result.get('passed', 0)} classes={result.get('classes', {})}")
+        return result
+
+    def _qa_status(self) -> dict:
+        if self.qa_user is None:
+            return {"enabled": False}
+        classes: dict[str, int] = {}
+        try:
+            for row in self.qa_user.findings(200):
+                if not row.get("passed") and row.get("class"):
+                    classes[row["class"]] = classes.get(row["class"], 0) + 1
+        except Exception:  # noqa: BLE001 - status never fails on the QA store
+            pass
+        return {"enabled": True, "latest": self._latest_qa, "recent_failure_classes": classes}
+
     async def _scheduled_self_learning(
         self,
     ) -> dict | None:
@@ -1500,6 +1571,7 @@ class ContinualAutomationService:
         await self._scheduled_ci()
         await self._scheduled_scan()
         await self._scheduled_self_learning()
+        await self._scheduled_qa()
 
         if not self.settings.auto_train:
             # Collection-only mode: evidence remains pending and no cycle
