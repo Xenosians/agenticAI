@@ -113,6 +113,10 @@ ln -sfn "$HOME/ci/src/agenticAI" "$root/agenticaiPersonal/itsm-agent"
 ln -sfn "$HOME/ci/src/agenticBackend" "$root/agenticBackend/itsm_backend"
 ln -sfn "$HOME/ci/src/agenticFrontend" "$root/agenticFrontend"
 export PROCESS_WORKSPACE_ROOT="$root" GIT_DEFAULT_REPOSITORY=ai
+# The acceptance scripts look for the backend and frontend beside the AI checkout's resolved path, which the VM
+# does not have (live 5 Dec 2026: 35 failures, "Cannot read canonical public contract"); name the checkouts.
+export ACCEPTANCE_BACKEND_REPO="$root/agenticBackend/itsm_backend"
+export ACCEPTANCE_FRONTEND_REPO="$root/agenticFrontend"
 export GIT_REPOSITORIES="{\\"ai\\": \\"$root/agenticaiPersonal/itsm-agent\\", \\"backend\\": \\"$root/agenticBackend/itsm_backend\\", \\"frontend\\": \\"$root/agenticFrontend\\"}"
 .venv/bin/python -m pytest -p no:cacheprovider -q -rfE tests/unit
 """,

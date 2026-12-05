@@ -291,3 +291,14 @@ def test_a_checkout_lands_where_its_suite_runs_whatever_the_repository_is_called
     script = ci_runner.checkout_script(repository, SHA)
     assert '"$HOME/ci/src/agenticBackend"' in script and "https://github.com/Example/janus-be.git" in script
     assert 'cd "$HOME/ci/src/agenticBackend"' in ci_runner.suite_script("backend")
+
+
+def test_the_ai_suite_reads_its_sibling_repositories_from_the_ci_workspace():
+    """Live 5 Dec 2026: every AI pass on the ci-build VM failed the same 35 tests (test_cross_repo_acceptance.py,
+    "Cannot read canonical public contract: /home/ubuntu/ci/agenticBackend/..."): the acceptance script looks for
+    the backend beside its own resolved path, where the VM has none. The suite names the workspace checkouts, as
+    the GitHub lane's layout provides them."""
+    script = ci_runner.suite_script("ai")
+    assert 'export ACCEPTANCE_BACKEND_REPO="$root/agenticBackend/itsm_backend"' in script
+    assert 'export ACCEPTANCE_FRONTEND_REPO="$root/agenticFrontend"' in script
+    assert script.index("ACCEPTANCE_BACKEND_REPO") < script.index("-m pytest")
