@@ -547,6 +547,19 @@ class Orchestrator:
         # completes (user text only); answers and the saved result keep the reply.
         grounding = grounding_request(user_request, conversation_context)
 
+        # Trusted calculators (owner decision 4 Dec 2026): a request that is
+        # entirely a calculation the code fully understands is answered exactly,
+        # with its figures, before routing (live: 132 s of routing for "15% of
+        # 64 GB", and 87 days for a 46-day span). Anything else returns None.
+        if workflow_contract is None and grounding == user_request:
+            from services.calculators import exact_calculation
+
+            calculation = exact_calculation(user_request)
+            if calculation is not None:
+                print(f"[CALCULATOR] kind={calculation.kind} answered before routing")
+                return HubResult(status="success", user_request=user_request, routes=[], results=[],
+                                 answer=calculation.answer)
+
         try:
             owners = None
             if workflow_contract is not None:

@@ -647,3 +647,28 @@ def test_orchestrator_preserves_governed_denial_as_denied():
         .synthesis_calls
         == []
     )
+
+
+def test_a_plain_calculation_is_answered_exactly_without_routing():
+    """Trusted calculators (owner decision 4 Dec 2026): live, "15% of 64 GB" spent 132 s routing and a date span
+    was answered wrongly (87 days instead of 46). A request that is entirely a calculation the code understands is
+    computed before routing; the router and the model are never asked."""
+    router = FakeRouter()
+    primary_assistant = FakePrimaryAssistant()
+    orchestrator, _router, runtime, _primary = build_orchestrator(router=router, primary_assistant=primary_assistant)
+
+    result = asyncio.run(orchestrator.run("How many days are there from 5 December 2026 to 20 January 2027?"))
+
+    assert result.status == "success"
+    assert result.answer == "From 5 December 2026 to 20 January 2027 is 46 days."
+    assert result.routes == [] and result.results == []
+    assert router.requests == [] and runtime.tasks == []
+
+
+def test_a_request_that_is_not_only_a_calculation_is_routed_as_before():
+    router = FakeRouter()
+    orchestrator, _router, runtime, _primary = build_orchestrator(router=router)
+
+    asyncio.run(orchestrator.run("Is jdoe locked? Also what is 2+2?"))
+
+    assert router.requests == ["Is jdoe locked? Also what is 2+2?"]
