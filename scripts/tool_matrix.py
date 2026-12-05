@@ -343,10 +343,17 @@ def discover_fixtures(context: dict, mint_keys: bool = True) -> None:
     ``mint_keys=False`` (proposals-only runs) mints no tailnet enrolment key: that would be a real change outside
     the approval path."""
     # --- Jira depth fixtures ---
+    # A named existing ticket (ACCEPTANCE_TICKET) gets what a created one gets from record_created: its next status.
+    if context.get("ticket") and "status" not in context:
+        status = available_status(context["ticket"])
+        if status:
+            context["status"] = status
     if "other_ticket" not in context or "ticket_priority" not in context:
+        # Never the case's own ticket: Jira refuses linking an issue to itself.
+        own = f' AND key != "{context["ticket"]}"' if context.get("ticket") else ""
         with jira_admin_client() as client:
             found = client.post("/rest/api/3/search/jql", json={
-                "jql": f'project = "{PROJECT}" ORDER BY created DESC', "maxResults": 1, "fields": ["priority"]})
+                "jql": f'project = "{PROJECT}"{own} ORDER BY created DESC', "maxResults": 1, "fields": ["priority"]})
             issues = found.json().get("issues", []) if found.status_code == 200 else []
             if issues:
                 context.setdefault("other_ticket", issues[0]["key"])

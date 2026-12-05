@@ -640,3 +640,41 @@ def test_an_existing_ticket_fixture_comes_from_the_environment(monkeypatch):
     assert matrix.environment_fixtures()["ticket"] == "SUP-27"
     monkeypatch.delenv("ACCEPTANCE_TICKET")
     assert matrix.environment_fixtures().get("ticket") is None
+
+
+def test_an_existing_ticket_reads_its_own_fixtures_and_never_links_to_itself(monkeypatch):
+    """Live, 5 Dec 2026, proposals-only with ACCEPTANCE_TICKET=SUP-27: "other_ticket" was the project's newest
+    issue, SUP-27 itself ("A Jira issue cannot be linked to itself"), and the transition/assign cases skipped
+    because only a ticket the run creates read its status. The named ticket now gets the same read-only lookups."""
+    calls = []
+
+    class Response:
+        def __init__(self, status, body):
+            self.status_code, self._body = status, body
+
+        def json(self):
+            return self._body
+
+    class Client:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def post(self, path, json):
+            calls.append(json["jql"])
+            keys = [] if "key !=" not in json["jql"] else [{"key": "SUP-26", "fields": {}}]
+            return Response(200, {"issues": [{"key": "SUP-27", "fields": {}}] if not keys else keys})
+
+        def get(self, path):
+            return Response(200, {"fields": {}})
+
+    monkeypatch.setattr(matrix, "jira_admin_client", Client)
+    monkeypatch.setattr(matrix, "available_status", lambda key: "In Progress" if key == "SUP-27" else None)
+    monkeypatch.setattr(matrix, "mint_tailnet_matrix_key", lambda: {})
+    context = {"ticket": "SUP-27", "service_desk": "SUP", "request_type": "Help"}
+    matrix.discover_fixtures(context, False)
+    assert context["other_ticket"] == "SUP-26"
+    assert any('key != "SUP-27"' in jql for jql in calls)
+    assert context["status"] == "In Progress"
