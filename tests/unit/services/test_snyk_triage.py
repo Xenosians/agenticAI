@@ -34,7 +34,7 @@ SUMMARIES = [
     ]},
     {"kind": "code", "target": ".", "counts": {}, "keys": [], "results": [
         finding("python/CommandInjection", "api/extensions.py", 6, flow=["api/extensions.py:3", "lib/run.py:4"]),
-        finding("python/PT", "services/upload.py", 5, key="pt-1"),
+        finding("python/PT", "services/upload.py", 6, key="pt-1"),
         finding("python/NoHardcodedPasswords/test", "tests/test_x.py", 3, level="note", test_file=True),
         finding("python/Weak", "lib/hash.py", 2, level="warning", test_file=True),
     ]},
@@ -46,6 +46,9 @@ SOURCES = {
     "lib/run.py": "def go():\n    pass\n\n\ndef split(model):\n    return model\n",
     "services/upload.py": "import re\n\ndef upload_root(identity):\n    if not re.fullmatch(r'[a-f0-9]{32}', identity):\n"
                           "        raise ValueError('bad')\n    return ROOT / identity\n",
+    "services/gate.py": "def handle(action, payload):\n    if action not in ACTIONS:\n        raise ValueError('unknown')\n"
+                        "    if not re.fullmatch(r'[a-z]+', payload['model']):\n        raise ValueError('bad model')\n"
+                        "    return run(payload['model'])\n",
 }
 
 
@@ -118,6 +121,49 @@ def test_a_false_positive_without_a_guard_on_its_cited_line_counts_as_unsure(tmp
     run, _ledger = triage(tmp_path, Model(reply, reply))
     result = asyncio.run(run.triage("ai", "a" * 40, SUMMARIES, idle=lambda: True))
     assert {item["verdict"] for item in result["code"]} == {"unsure"}
+
+
+@pytest.mark.parametrize("cited,verdict", [(2, "unsure"), (4, "false_positive")])
+def test_a_guard_counts_only_when_it_checks_the_value_that_reaches_the_sink(tmp_path, cited, verdict):
+    """Live 6 Dec 2026: the hub called both api/extensions.py errors false positives citing `if action not in
+    ACTIONS:`, a real guard on a different value than the model id that reaches create_subprocess_exec. A cited
+    guard must share a name with the sink line (the flow's last step)."""
+    reply = json.dumps({"verdict": "false_positive", "reason": "checked first", "evidence_line": cited})
+    run, _ledger = triage(tmp_path, Model(reply))
+    gate = finding("python/CommandInjection", "services/gate.py", 1, key="gate",
+                   flow=["services/gate.py:1", "services/gate.py:6"])
+    result = asyncio.run(run.triage("ai", "a" * 40, [{"kind": "code", "results": [gate]}], idle=lambda: True))
+    assert result["code"][0]["verdict"] == verdict
+
+
+def test_a_guard_on_a_value_derived_from_the_sinks_input_counts(tmp_path):
+    """Live 6 Dec 2026 (kaggle_worker.py:329, TarSlip): `target = (destination / member.filename).resolve()` then
+    `if root not in target.parents: raise`, then `bundle.extract(member, destination)`. The guard checks `target`,
+    built from the sink's own `member` a line above: a real guard, which the name check alone missed."""
+    sources = {"worker.py": ("def unpack(bundle, destination):\n    root = destination.resolve()\n"
+                             "    for member in bundle.infolist():\n"
+                             "        target = (destination / member.filename).resolve()\n"
+                             "        if root not in target.parents:\n            raise ValueError('outside')\n"
+                             "        bundle.extract(member, destination)\n")}
+    reply = json.dumps({"verdict": "false_positive", "reason": "target is checked", "evidence_line": 5})
+    model = Model(reply)
+    ledger = AutomationLedger(tmp_path / "automation")
+    run = SnykTriage(tmp_path / "t", model=model, source=lambda sha, path: sources.get(path), ledger=ledger)
+    result = asyncio.run(run.triage("ai", "a" * 40, [{"kind": "code", "results": [
+        finding("python/TarSlip", "worker.py", 7, key="tar")]}], idle=lambda: True))
+    assert result["code"][0]["verdict"] == "false_positive"
+
+
+def test_the_sinks_file_is_shown_even_when_the_flow_crosses_many_files(tmp_path):
+    sources = {f"m{index}.py": f"def f{index}(value):\n    return value\n" for index in range(6)}
+    sources["sink.py"] = "import subprocess\n\ndef go(value):\n    subprocess.run(value)\n"
+    model = Model(json.dumps({"verdict": "real", "reason": "reaches run", "evidence_line": 4}))
+    ledger = AutomationLedger(tmp_path / "automation")
+    run = SnykTriage(tmp_path / "t", model=model, source=lambda sha, path: sources.get(path), ledger=ledger)
+    flow = [f"m{index}.py:2" for index in range(6)] + ["sink.py:4"]
+    asyncio.run(run.triage("ai", "a" * 40, [{"kind": "code", "results": [
+        finding("python/CommandInjection", "m0.py", 1, flow=flow)]}], idle=lambda: True))
+    assert "--- sink.py" in model.prompts[0][-1]["content"]
 
 
 @pytest.mark.parametrize("reply", ["not json", "```json\n{\"verdict\": \"maybe\"}\n```", "[1, 2]",

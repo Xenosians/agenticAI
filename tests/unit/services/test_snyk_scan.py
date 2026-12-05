@@ -89,6 +89,17 @@ def test_code_results_keep_snyks_stable_identity_the_flow_and_the_report_link():
     assert summary["report_url"].endswith("/project/p1/history/s1")
 
 
+def test_a_long_flow_keeps_its_sink(tmp_path):
+    """Live 6 Dec 2026: the api/extensions.py flow had 16 steps; the sink (create_subprocess_exec) is the last one."""
+    steps = [{"location": location(f"f{index}.py", index + 1)} for index in range(20)]
+    data = {"runs": [{"results": [{"ruleId": "python/CommandInjection", "level": "error", "message": {"text": "m"},
+                                   "locations": [location("f0.py", 1)], "fingerprints": {"identity": "i"},
+                                   "codeFlows": [{"threadFlows": [{"locations": steps}]}]}]}]}
+    [result] = snyk_summary.code(data, target=".")["results"]
+    assert len(result["flow"]) == snyk_summary.MAX_FLOW
+    assert result["flow"][0] == "f0.py:1" and result["flow"][-1] == "f19.py:20"
+
+
 def test_a_monitored_snapshot_is_recorded_with_its_project_link():
     summary = snyk_summary.monitor(MONITOR, target="mix.exs")
     assert summary["monitored"] is True and summary["url"].endswith("/project/m1/history/h1")

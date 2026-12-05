@@ -107,6 +107,38 @@ def test_a_lone_argument_value_becomes_its_one_element_list_and_nothing_else_is_
         assert parsed["delegations"][0]["intent"]["allowed_arguments"] == {"node": value}
 
 
+# Recorded live by the QA user (5 Dec 2026, 20:59Z, four Proxmox cases in a row): the right capability, but each
+# argument written as a list INSIDE a string; wrapped as ["[hv-west]"], grounding refused it as not in the request.
+QA_LIST_IN_A_STRING = (
+    '{"delegations":[{"agent":"proxmox-specialist","instructions":"Start VM with ID 812 on node hv-west",'
+    '"intent":{"summary":"Start a Proxmox VM","effect":"mutation","allowed_tools":["proxmox_guest_start"],'
+    '"forbidden_tools":[],"allowed_arguments":{"node":"[\\"hv-west\\"]","vmid":"[\\"812\\"]"},'
+    '"forbidden_arguments":{},"max_tool_calls":1,"clarification_required":false}}]}')
+QA_BARE_LIST_IN_A_STRING = (
+    '{"delegations":[{"agent":"proxmox-specialist","instructions":"read non-secret config for VMID 812",'
+    '"intent":{"summary":"read Proxmox guest configuration","effect":"read","allowed_tools":["proxmox_guest_config"],'
+    '"forbidden_tools":[],"allowed_arguments":{"node":"[hv-west]","vmid":"[812]"},"forbidden_arguments":{},'
+    '"max_tool_calls":1,"clarification_required":false}}]}')
+
+
+@pytest.mark.parametrize("response", [QA_LIST_IN_A_STRING, QA_BARE_LIST_IN_A_STRING])
+def test_a_list_written_inside_a_string_becomes_that_list(response):
+    parsed, repairs = parse_routing_plan(response)
+    assert parsed["delegations"][0]["intent"]["allowed_arguments"] == {"node": ["hv-west"], "vmid": ["812"]}
+    assert "argument_list" in repairs
+
+
+@pytest.mark.parametrize("value", ["[a, b]", "[]", "[ ]", "[\"x\", 7]", "[[x]]", "[x", "x]", "[\"a\", \"b\"]"])
+def test_only_a_single_plain_value_in_brackets_is_unwrapped(value):
+    """A string that holds several values, nesting or broken brackets stays a single string: still checked against
+    the request, so a wrong value is refused there rather than guessed here."""
+    plan = json.dumps({"delegations": [{"agent": "a", "instructions": "b", "intent": {
+        "summary": "c", "effect": "read", "allowed_tools": ["x"], "max_tool_calls": 1,
+        "clarification_required": False, "allowed_arguments": {"node": value}}}]})
+    parsed, _repairs = parse_routing_plan(plan)
+    assert parsed["delegations"][0]["intent"]["allowed_arguments"] == {"node": [value]}
+
+
 def test_an_empty_object_binding_is_absence_like_null_and_an_empty_list(registry):
     # Recorded (17 Nov, account-then-ticket): the follow-up ticket bound "summary":{}.
     from subagents.core.orchestration.intent_contract import parse_semantic_intent

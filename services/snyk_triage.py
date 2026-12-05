@@ -38,6 +38,14 @@ _GUARD = re.compile(r"fullmatch|\bmatch\(|escape|quote\(|isinstance|\bnot in\b|\
 # A line that looks like it holds a secret value never reaches the model.
 _SECRET_LINE = re.compile(r"(?i)(token|secret|password|passwd|api[_-]?key|private[_-]?key)\s*[:=]\s*['\"][^'\"]{6,}")
 _VERSION_PART = re.compile(r"\d+")
+_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# Names too common to tie a guard to a sink.
+_COMMON = frozenset({"self", "return", "if", "not", "in", "is", "and", "or", "raise", "await", "async", "def", "for",
+                     "str", "int", "dict", "list", "None", "True", "False", "ValueError", "re", "os", "path", "args"})
+
+
+def _names(line: str) -> set[str]:
+    return {name for name in _NAME.findall(line) if name not in _COMMON and len(name) > 1}
 
 
 def _version(text: str) -> tuple:
@@ -135,7 +143,8 @@ class SnykTriage:
     # ---- one finding -----------------------------------------------------------------------------------------
 
     def _evidence(self, sha: str, finding: dict) -> tuple[str, dict[str, range]] | None:
-        """The flagged file's lines around the finding, then the flow's other files; None without the source."""
+        """The flagged file's lines around the finding, the sink's file (the flow's last step), then the flow's other
+        files; None without the source."""
         main = self.source(sha, finding.get("file", ""))
         if not main:
             return None
@@ -143,7 +152,8 @@ class SnykTriage:
         text, lines = _numbered(main, finding.get("line"))
         parts.append(f"--- {finding['file']} (flagged line {finding.get('line')})\n{text}")
         shown[finding["file"]] = lines
-        for point in finding.get("flow") or []:
+        flow = list(finding.get("flow") or [])
+        for point in flow[-1:] + flow[:-1]:
             path, line = _point(point)
             if path in shown or len(shown) > MAX_FLOW_FILES:
                 continue
@@ -168,7 +178,27 @@ class SnykTriage:
                 f"Snyk says: {finding.get('message')}\nFlow: {flow}\n\n{evidence}")},
         ]
 
-    def _checked(self, reply: str, shown: dict[str, range], sources: dict[str, str]) -> dict:
+    @staticmethod
+    def _sink_names(finding: dict, sources: dict[str, str]) -> set[str]:
+        """The names the sink uses (the flow's last step, else the flagged line), widened by every name assigned
+        from them in the CONTEXT_LINES above the sink: `target = (destination / member.filename).resolve()` makes
+        a guard on `target` a guard on the sink's `member`."""
+        flow = finding.get("flow") or []
+        path, line = _point(flow[-1]) if flow else (finding.get("file"), finding.get("line"))
+        lines = (sources.get(path) or "").splitlines()
+        if not (isinstance(line, int) and 0 < line <= len(lines)):
+            return set()
+        names = _names(lines[line - 1])
+        for above in reversed(lines[max(0, line - 1 - CONTEXT_LINES):line - 1]):
+            assigned, equals, value = above.partition("=")
+            if equals and not value.startswith("=") and not assigned.rstrip().endswith(("!", "<", ">", "=")):
+                targets = _names(assigned)
+                if targets and _names(value) & names:
+                    names |= targets
+        return names
+
+    def _checked(self, reply: str, shown: dict[str, range], sources: dict[str, str],
+                 sink: set[str] | None = None) -> dict:
         data = _parse(reply) or {}
         verdict = data.get("verdict") if data.get("verdict") in VERDICTS else "unsure"
         reason = " ".join(str(data.get("reason") or "").split())[:MAX_REASON] or "no reason given"
@@ -181,6 +211,11 @@ class SnykTriage:
                     evidence = f"{line}: {text[:160]}"
                     if verdict == "false_positive" and not _GUARD.search(text):
                         verdict, reason = "unsure", f"cited line {line} holds no guard; model said: {reason}"[:MAX_REASON]
+                    elif verdict == "false_positive" and sink and not (_names(text) & sink):
+                        # Live 6 Dec 2026: a real guard on a different value (`action`) was cited for the model id
+                        # that reaches the subprocess. The guard must name something the sink uses.
+                        verdict, reason = "unsure", (f"cited guard on line {line} checks none of the values used at "
+                                                     f"the sink; model said: {reason}")[:MAX_REASON]
                     break
         if verdict == "false_positive" and evidence is None:
             verdict, reason = "unsure", f"no cited line inside the shown source; model said: {reason}"[:MAX_REASON]
@@ -214,13 +249,17 @@ class SnykTriage:
                 continue
             text, shown = evidence
             sources = {path: self.source(sha, path) or "" for path in shown}
+            for point in (finding.get("flow") or [])[-1:]:
+                path, _ = _point(point)
+                if path not in sources:
+                    sources[path] = self.source(sha, path) or ""
             try:
                 reply = await self.model(self._messages(finding, text))
             except Exception as exc:  # noqa: BLE001 - a model failure leaves the finding unjudged
                 code.append({**base, "verdict": "not_judged", "reason": f"the model failed: {type(exc).__name__}",
                              "evidence": None})
                 continue
-            code.append({**base, **self._checked(reply, shown, sources)})
+            code.append({**base, **self._checked(reply, shown, sources, self._sink_names(finding, sources))})
             # Keep every verdict at once, so a pass that yields later does not ask it again.
             self._save(repository, {**previous, "sha": sha, "code": code + [item for key, item in judged.items()
                                                                             if key not in {c["key"] for c in code}]})

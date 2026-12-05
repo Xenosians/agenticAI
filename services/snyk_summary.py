@@ -106,7 +106,8 @@ def code(data, *, target: str) -> dict:
             "file": uri, "line": line if isinstance(line, int) else None,
             "message": _text((result.get("message") or {}).get("text"), 240),
             "cwe": [_text(cwe, 20) for cwe in ((rule.get("properties") or {}).get("cwe") or [])[:3]],
-            "test_file": _is_test_file(uri), "flow": flow[:MAX_FLOW],
+            # A long flow keeps its source and its sink (the last step: the call the rule is about).
+            "test_file": _is_test_file(uri), "flow": flow if len(flow) <= MAX_FLOW else flow[:MAX_FLOW - 1] + flow[-1:],
         })
     results.sort(key=lambda result: (LEVELS.index(result["level"]), result["test_file"], result["file"]))
     counts = {level: sum(1 for result in results if result["level"] == level) for level in LEVELS}

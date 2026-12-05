@@ -19,6 +19,7 @@ checked against the message; with nothing bound, or two reads that fit, nothing 
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Callable
 
 _CLOSER = {"{": "}", "[": "]"}
@@ -86,6 +87,10 @@ def _intent_constants(plan: Any) -> list[str]:
     return filled
 
 
+# One plain value written as a list inside a string: '["hv-west"]' or '[hv-west]' (no comma, quote mix or nesting).
+_ONE_VALUE_IN_BRACKETS = re.compile(r'\[\s*(?:"([^"\[\],]+)"|([^"\[\],\s][^"\[\],]*?))\s*\]')
+
+
 def _argument_lists(plan: Any) -> list[str]:
     """Wrap a lone non-empty string argument value in its one-element list.
 
@@ -93,6 +98,11 @@ def _argument_lists(plan: Any) -> list[str]:
     string has exactly one list form. The value itself is unchanged and is
     still checked against the user's message. Any other non-list value is left
     for the contract to reject.
+
+    A string that is itself ONE plain value in list brackets ('["hv-west"]',
+    '[812]') is that one value: the QA user recorded the local Hub writing every
+    argument so (5 Dec 2026), and the wrapped '["hv-west"]' could never ground.
+    Several values, nesting or broken brackets stay one string, refused later.
     """
     wrapped: list[str] = []
     delegations = plan.get("delegations") if isinstance(plan, dict) else None
@@ -106,7 +116,9 @@ def _argument_lists(plan: Any) -> list[str]:
                 continue
             for name, value in arguments.items():
                 if isinstance(value, str) and value.strip():
-                    arguments[name] = [value]
+                    single = _ONE_VALUE_IN_BRACKETS.fullmatch(value.strip())
+                    inner = (single.group(1) or single.group(2)).strip() if single else ""
+                    arguments[name] = [inner] if inner else [value]
                     wrapped.append("argument_list")
     return wrapped
 
