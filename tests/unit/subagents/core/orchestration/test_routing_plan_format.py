@@ -226,6 +226,32 @@ def test_an_intent_with_several_capabilities_is_rejected_and_the_repair_is_told_
     assert "Keep only the one capability that directly performs the requested operation" in feedback
 
 
+def test_a_capability_sent_to_the_wrong_specialist_gets_feedback_naming_its_owner(registry):
+    """Live 5 Dec 2026 (8 times): the hub sent account_status to access-specialist; the repair was told only that
+    the agent lacks it and repeated the mistake. The feedback names the trusted owner (registry text only)."""
+    request = "Is alice enabled or locked?"
+    selection = CandidateSet((Candidate("access-specialist", ("check_access", "access_explain")),
+                              Candidate("account-specialist", ("account_status",))), confidence=1)
+    wrong = json.dumps({"delegations": [{"agent": "access-specialist", "instructions": "Check alice's status",
+                                         "intent": {"summary": "account state", "effect": "read",
+                                                    "allowed_tools": ["account_status"], "forbidden_tools": [],
+                                                    "allowed_arguments": {"user_id": ["alice"]},
+                                                    "forbidden_arguments": {}, "max_tool_calls": 1,
+                                                    "clarification_required": False}}]})
+    right = json.dumps({"delegations": [{"agent": "account-specialist", "instructions": "Check alice's status",
+                                         "intent": {"summary": "account state", "effect": "read",
+                                                    "allowed_tools": ["account_status"], "forbidden_tools": [],
+                                                    "allowed_arguments": {"user_id": ["alice"]},
+                                                    "forbidden_arguments": {}, "max_tool_calls": 1,
+                                                    "clarification_required": False}}]})
+    router, inference = local_router(registry, selection, wrong, right)
+    routes = asyncio.run(router.route_with_repair(request))
+    assert [route.agent_name for route in routes] == ["account-specialist"]
+    feedback = next(message["content"] for message in inference.calls[1]["messages"]
+                    if message["role"] == "system" and "VALIDATION FEEDBACK" in message["content"])
+    assert "account_status belongs to account-specialist" in feedback
+
+
 # Recorded (17 Nov, compact): the right single capability, but the node the user named was not bound.
 MAINTENANCE_UNBOUND = (
     '{"delegations":[{"agent":"proxmox-specialist","instructions":"Check if Proxmox node hummingbird needs a '

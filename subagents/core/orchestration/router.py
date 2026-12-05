@@ -471,6 +471,28 @@ class LLMRouter:
             return plan
 
 
+    def _owner_hint(self, allowed, agent_name: str, disclosed: dict | None) -> str:
+        """Feedback naming the trusted owner of each listed capability the chosen agent lacks.
+
+        Live 5 Dec 2026 (8 times): the hub sent an account-state read to the access specialist and the one repair
+        repeated it, because the feedback named only the agent. Names come from the registry (and the disclosed
+        packet), never from model text: a capability name that no registered agent owns is not repeated.
+        """
+        if not isinstance(allowed, list):
+            return ""
+        hints = []
+        for name in allowed:
+            if not isinstance(name, str) or len(name) > 120:
+                continue
+            owners = sorted(
+                agent.name for agent in self.registry.list_agents()
+                if name in agent.tools and agent.name != agent_name
+                and (disclosed is None or name in disclosed.get(agent.name, ()))
+            )
+            if owners:
+                hints.append(f"{name} belongs to {' or '.join(owners)}")
+        return (" " + "; ".join(hints) + ": delegate each capability to the agent that owns it.") if hints else ""
+
     @staticmethod
     def _unasked_missing_values(plan: list[SpecialistRequest]) -> list[str]:
         """Trusted names of required values the last plan neither bound nor asked for."""
@@ -897,7 +919,8 @@ class LLMRouter:
                 allowed = raw_intent.get("allowed_tools") if isinstance(raw_intent, dict) else None
                 if (agent_name not in disclosed or not isinstance(allowed, list)
                         or any(not isinstance(name, str) or name not in disclosed[agent_name] for name in allowed)):
-                    self._contract_error("Hub router selected an undisclosed candidate capability.")
+                    self._contract_error("Hub router selected an undisclosed candidate capability."
+                                         + self._owner_hint(allowed, agent_name, disclosed))
                     continue
 
             try:
@@ -926,10 +949,13 @@ class LLMRouter:
                     f"error={exc}"
                 )
 
+                raw_allowed = (delegation.get("intent") or {}).get("allowed_tools") if isinstance(
+                    delegation.get("intent"), dict) else None
                 self._contract_error(
                     "Hub router produced an invalid semantic "
                     f"intent for specialist '{agent_name}': "
                     f"{exc}"
+                    + self._owner_hint(raw_allowed, agent_name, None)
                 )
 
                 continue

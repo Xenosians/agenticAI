@@ -58,11 +58,14 @@ def test_another_prefix_or_identity_is_a_cold_generation(tmp_path):
     assert cache.hits == 0 and cache.misses == 2
 
 
-def test_a_prompt_no_longer_than_the_prefix_is_a_cold_generation(tmp_path):
+def test_a_prompt_no_longer_than_the_prefix_reuses_all_but_its_last_token(tmp_path):
     cache = PrefixCache(tmp_path, min_tokens=100, max_bytes=50_000_000)
     cache.remember(MODEL, PREFIX, identity="hub-a")
     assert warm(cache, PREFIX.clone()) == cold(PREFIX.clone())
-    assert cache.hits == 0
+    assert warm(cache, PREFIX[:150].clone()) == cold(PREFIX[:150].clone())
+    assert cache.hits == 2
+    assert warm(cache, PREFIX[:50].clone()) == cold(PREFIX[:50].clone())   # shares fewer than min_tokens
+    assert cache.hits == 2
 
 
 def test_short_or_oversized_prefixes_are_not_kept(tmp_path):
@@ -164,3 +167,36 @@ def test_the_hub_backend_reuses_the_routing_prefix_only_when_configured(tmp_path
     assert backend._generate_output(second, 8).text == cold_second    # reuses it
     assert backend._prefix_cache.hits == 1 and backend._prefix_cache.stored == 1
     assert SimpleNamespace(**{"ok": True}).ok
+
+
+def test_a_related_prompt_reuses_the_shared_part_and_keeps_the_stored_prefix(tmp_path):
+    """Live 5 Dec: the router's repair prompt differs from the routing prompt only near the end of its system text
+    (20,176 shared of 20,347 tokens). It reuses the shared part (cut back) and must not evict the routing prefix."""
+    cache = PrefixCache(tmp_path, min_tokens=100, max_bytes=50_000_000, replace_margin=50)
+    cache.remember(MODEL, PREFIX, identity="hub-a")
+    related = torch.cat([PREFIX[:280], torch.randint(5, 500, (30,), generator=torch.Generator().manual_seed(31))])
+    assert warm(cache, related, stable_tokens=300) == cold(related)      # shares 280 tokens: reused, cut back
+    assert cache.hits == 1 and cache.stored == 1                         # only remember(): the routing prefix stays
+    routing = prompt(12, 32)
+    assert warm(cache, routing, stable_tokens=300) == cold(routing)
+    assert cache.hits == 2
+
+
+def test_a_prompt_whose_stable_part_moved_on_replaces_the_store(tmp_path):
+    """After a catalog change the shared part shrinks a lot: the newer stable prefix replaces the stored one."""
+    cache = PrefixCache(tmp_path, min_tokens=100, max_bytes=50_000_000, replace_margin=50)
+    cache.remember(MODEL, PREFIX, identity="hub-a")
+    changed = torch.cat([PREFIX[:150], torch.randint(5, 500, (200,), generator=torch.Generator().manual_seed(33))])
+    assert warm(cache, changed, stable_tokens=340) == cold(changed)      # reuses 150, then keeps the new 340
+    assert cache.hits == 1 and cache.stored == 2
+    again = torch.cat([changed[:340], torch.tensor([9, 8, 7, 6])])
+    assert warm(cache, again, stable_tokens=340) == cold(again)
+    assert cache.hits == 2
+
+
+def test_an_unrelated_long_prompt_replaces_the_store(tmp_path):
+    cache = PrefixCache(tmp_path, min_tokens=100, max_bytes=50_000_000, replace_margin=50)
+    cache.remember(MODEL, PREFIX, identity="hub-a")
+    unrelated = torch.randint(5, 500, (330,), generator=torch.Generator().manual_seed(34))
+    assert warm(cache, unrelated, stable_tokens=320) == cold(unrelated)
+    assert cache.hits == 0 and cache.stored == 2

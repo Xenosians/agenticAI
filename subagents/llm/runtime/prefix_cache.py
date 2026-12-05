@@ -37,10 +37,15 @@ def _digest(ids: torch.Tensor) -> str:
 class PrefixCache:
     """One remembered prefix per store directory, reused when a prompt starts with exactly those token ids."""
 
-    def __init__(self, root: Path | str, *, min_tokens: int = 4096, max_bytes: int = 3 * 2**30):
+    def __init__(self, root: Path | str, *, min_tokens: int = 4096, max_bytes: int = 3 * 2**30,
+                 replace_margin: int = 1024):
         self.root = Path(root)
         self.min_tokens = min_tokens
         self.max_bytes = max_bytes
+        # A prompt that shares all but at most this many of the stored tokens is a variant of the stored prompt (the
+        # router's repair prompt shares 20,176 of the routing prompt's 20,347): it reuses the shared part and leaves
+        # the store alone. One that shares less means the stored prefix is stale or another family: it is replaced.
+        self.replace_margin = replace_margin
         self.hits = 0
         self.misses = 0
         self.dropped = 0
@@ -58,12 +63,6 @@ class PrefixCache:
     def _drop(self) -> None:
         self.dropped += 1
         shutil.rmtree(self.root, ignore_errors=True)
-
-    def holds(self, ids: torch.Tensor, tokens: int, *, identity: str) -> bool:
-        """Whether the store already holds exactly these first ``tokens`` ids for this identity."""
-        manifest = self._manifest()
-        return (manifest is not None and manifest.get("identity") == identity and manifest.get("tokens") == tokens
-                and manifest.get("digest") == _digest(ids.reshape(-1)[:tokens]))
 
     def store(self, cache, ids: torch.Tensor, tokens: int, *, identity: str) -> bool:
         """Keep the first ``tokens`` positions of ``cache`` (a DynamicCache that has seen ``ids``), layer by layer.
@@ -99,34 +98,46 @@ class PrefixCache:
         self.stored += 1
         return True
 
-    def load(self, ids: torch.Tensor, *, identity: str, config, device) -> tuple[DynamicCache, int] | None:
-        """A DynamicCache on ``device`` holding the remembered prefix, when ``ids`` starts with it; else None."""
+    def load(self, ids: torch.Tensor, *, identity: str, config, device) -> tuple[DynamicCache, int, int] | None:
+        """(cache on ``device``, tokens reused, tokens stored) when ``ids`` shares at least ``min_tokens`` leading
+        token ids with the remembered prefix; else None. The cache holds exactly the shared positions."""
         ids = ids.reshape(-1)
         manifest = self._manifest()
-        tokens = (manifest or {}).get("tokens")
-        if (manifest is None or manifest.get("identity") != identity or not isinstance(tokens, int)
-                or tokens >= len(ids) or _digest(ids[:tokens]) != manifest.get("digest")):
+        stored_tokens = (manifest or {}).get("tokens")
+        if (manifest is None or manifest.get("identity") != identity or not isinstance(stored_tokens, int)
+                or stored_tokens < 1 or len(ids) < 2):
             self.misses += 1
             return None
         try:
             prefix_ids = torch.load(self.root / "prefix_ids.pt", map_location="cpu", weights_only=True)
-            if not torch.equal(prefix_ids, ids[:tokens].to(torch.int64).cpu()):
-                self.misses += 1
-                return None
+            if (not isinstance(prefix_ids, torch.Tensor) or len(prefix_ids) != stored_tokens
+                    or _digest(prefix_ids) != manifest.get("digest")):
+                raise ValueError("stored prefix ids do not match the manifest")
+        except Exception:  # noqa: BLE001 - a damaged store is dropped; the generation runs cold
+            self.misses += 1
+            self._drop()
+            return None
+        # At least one prompt token must be left for the model to read.
+        common = min(stable_prefix_length(ids.to(torch.int64).cpu(), prefix_ids), len(ids) - 1)
+        if common < self.min_tokens:
+            self.misses += 1
+            return None
+        try:
             cache = DynamicCache(config=config)
             for index in range(manifest["layers"]):
                 stored = torch.load(self.root / f"layer-{index:03d}.pt", map_location="cpu", weights_only=True)
                 keys, values = stored["keys"], stored["values"]
-                if keys.shape[-2] != tokens or values.shape[-2] != tokens:
+                if keys.shape[-2] != stored_tokens or values.shape[-2] != stored_tokens:
                     raise ValueError("cached layer length differs from the remembered prefix")
-                cache.update(keys.to(device), values.to(device), index)
+                cache.update(keys[..., :common, :].contiguous().to(device),
+                             values[..., :common, :].contiguous().to(device), index)
                 del stored, keys, values
         except Exception:  # noqa: BLE001 - a damaged store is dropped; the generation runs cold
             self.misses += 1
             self._drop()
             return None
         self.hits += 1
-        return cache, tokens
+        return cache, common, stored_tokens
 
     # ---- conveniences (tests, probes) -------------------------------------------------------------------------
 
@@ -146,27 +157,31 @@ class PrefixCache:
 
     def generate(self, model, input_ids: torch.Tensor, *, identity: str, stable_tokens: int = 0,
                  **generate_kwargs) -> torch.Tensor:
-        """model.generate over ``input_ids``, reusing the remembered prefix when the prompt starts with it.
+        """model.generate over ``input_ids``, reusing the remembered prefix's shared part when there is one.
 
-        On a miss with ``stable_tokens`` >= min_tokens, the cold generation's own cache keeps that prefix.
+        The generation's own cache keeps the prompt's first ``stable_tokens`` positions when nothing usable is
+        stored, or when the stored prefix diverges from this prompt by more than ``replace_margin`` tokens and this
+        prompt's stable part goes further than what it shares.
         """
         ids = input_ids.reshape(-1)
         attention = torch.ones(1, len(ids), dtype=torch.long, device=model.device)
-        loaded = self.load(ids, identity=identity, config=_text_config(model), device=model.device)
-        capture = None
-        if loaded is not None:
-            generate_kwargs["past_key_values"] = loaded[0]
-        elif stable_tokens >= self.min_tokens and stable_tokens < len(ids):
-            capture = DynamicCache(config=_text_config(model))
-            generate_kwargs["past_key_values"] = capture
+        config = _text_config(model)
+        loaded = self.load(ids, identity=identity, config=config, device=model.device)
+        cache, common, stored_tokens = loaded if loaded is not None else (None, 0, 0)
+        keep = (self.min_tokens <= stable_tokens < len(ids)
+                and (loaded is None or (stored_tokens - common > self.replace_margin and stable_tokens > common)))
+        if cache is None and keep:
+            cache = DynamicCache(config=config)
+        if cache is not None:
+            generate_kwargs["past_key_values"] = cache
         try:
             output = model.generate(input_ids=ids[None].to(model.device), attention_mask=attention, **generate_kwargs)
-            if capture is not None:
-                self.store(capture, ids, stable_tokens, identity=identity)
+            if keep:
+                self.store(cache, ids, stable_tokens, identity=identity)
             return output
         finally:
             generate_kwargs.pop("past_key_values", None)
-            del loaded, capture
+            del cache, loaded
 
 
 def _text_config(model):
