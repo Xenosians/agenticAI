@@ -391,15 +391,16 @@ def _single_spelling_in_request(
     user_request: str,
 ) -> str | None:
     """
-    The user's own spelling of a value the model lower-cased ("VPN" for a
-    model's "vpn"), when the request contains it as a whole identifier in
-    exactly one spelling; otherwise None.
+    The user's own spelling of a value the model re-cased the way prose
+    does ("VPN" for a model's "vpn", "alice" for "Alice"), when the request
+    contains it as a whole identifier in exactly one spelling; otherwise
+    None.
 
     The returned text is copied from the request, so authority still
     originates in what the user wrote. Two spellings (``VPN`` and ``vpn``)
-    are ambiguous and bind nothing. Only lower-casing is recovered: a model
-    that upper-cases a prose word ("internal meeting" -> ``INTERNAL``) is
-    inventing an identifier, and that value stays refused.
+    are ambiguous and bind nothing. All capitals made from a lower-case
+    prose word ("internal meeting" -> ``INTERNAL``) is the model inventing
+    an identifier, and that value stays refused.
     """
 
     if (
@@ -431,7 +432,14 @@ def _single_spelling_in_request(
 
     spelling = next(iter(spellings))
 
-    if value != spelling.lower():
+    # Lower-cased ("vpn" for "VPN") or only its first letter capitalised
+    # ("Alice" for "alice", the way a name is written in prose). Never all
+    # capitals made from a lower-case word ("INTERNAL" from "internal"):
+    # that is the model inventing an identifier, and it stays refused.
+    if value not in {
+        spelling.lower(),
+        spelling[:1].upper() + spelling[1:],
+    }:
         return None
 
     return spelling
@@ -2007,10 +2015,11 @@ def parse_semantic_intent(
                         )
                         continue
 
-                    # The model lower-cased the user's value ("vpn" for
-                    # "VPN", recorded 5 Dec 2026). Bind the user's own
-                    # spelling, never the model's, and only when the
-                    # request spells it exactly one way.
+                    # The model re-cased the user's value the way prose
+                    # does ("vpn" for "VPN", "Alice" for "alice"; recorded
+                    # 5 Dec 2026). Bind the user's own spelling, never the
+                    # model's, and only when the request spells it exactly
+                    # one way.
                     if not allow_casefold_match and not upper_case:
                         spelling = _single_spelling_in_request(
                             item,

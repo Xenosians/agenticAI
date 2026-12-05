@@ -544,3 +544,33 @@ def test_a_question_about_a_value_the_user_never_gave_is_still_asked_at_once(reg
     assert len(inference.calls) == 1
     assert route.semantic_intent.clarification_required
     assert route.semantic_intent.missing_required_arguments == ["resource"]
+
+
+def account_router(registry, *responses):
+    selection = CandidateSet((Candidate("account-specialist", ("reset_password", "account_status")),), confidence=1)
+    return local_router(registry, selection, *responses)
+
+
+def reset_plan(value):
+    return json.dumps({"delegations": [{"agent": "account-specialist", "instructions": "reset the password",
+                                        "intent": {"summary": "reset", "effect": "mutation",
+                                                   "allowed_tools": ["reset_password"], "forbidden_tools": [],
+                                                   "allowed_arguments": {"user_id": [value]},
+                                                   "forbidden_arguments": {}, "max_tool_calls": 1,
+                                                   "clarification_required": False}}]})
+
+
+def test_a_name_the_model_capitalised_binds_the_users_own_spelling(registry):
+    # Recorded 5 Dec 2026 by the QA user: "Reset alice's password" bound user_id "Alice" and became a question.
+    router, inference = account_router(registry, reset_plan("Alice"))
+    [route] = asyncio.run(router.route_with_repair("Reset alice's password"))
+    assert len(inference.calls) == 1
+    assert not route.semantic_intent.clarification_required
+    assert route.semantic_intent.allowed_arguments == {"user_id": ["alice"]}
+
+
+def test_an_all_capitals_value_made_from_the_users_word_stays_refused(registry):
+    router, _ = account_router(registry, reset_plan("ALICE"))
+    [route] = asyncio.run(router.route_with_repair("Reset alice's password"))
+    assert route.semantic_intent.clarification_required
+    assert route.semantic_intent.allowed_arguments == {}
