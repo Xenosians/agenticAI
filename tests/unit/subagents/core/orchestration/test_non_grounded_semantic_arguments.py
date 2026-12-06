@@ -63,6 +63,19 @@ def test_non_grounded_capability_rejects_untrusted_argument_binding(knowledge_ag
         )
 
 
+def test_an_unknown_argument_is_refused_with_the_trusted_argument_roles_and_no_value(knowledge_agent):
+    """Live 6 Dec 2026: the hub bound a CLI run's JSON under an invented name ("input") in both generations; the
+    refusal named only that name, so the one repair repeated it. It now lists the listed capabilities' trusted
+    argument roles: names only, never a value."""
+    with pytest.raises(ValueError) as refused:
+        parse_semantic_intent(search_intent({"unrecognized_target": ["VPN troubleshooting"]}), agent=knowledge_agent)
+    message = str(refused.value)
+    assert "untrusted or irrelevant grounded argument 'unrecognized_target'" in message
+    assert "grounded, bound from the user's own words: none" in message
+    assert "derived, composed by the specialist and never listed in allowed_arguments: query" in message
+    assert "VPN troubleshooting" not in message
+
+
 def test_derived_search_phrase_is_not_promoted_to_authority(knowledge_agent):
     intent = parse_semantic_intent(
         search_intent({"query": ["VPN troubleshooting"]}),

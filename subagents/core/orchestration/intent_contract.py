@@ -1792,10 +1792,20 @@ def parse_semantic_intent(
             not in grounded_argument_names
         ):
 
+            # The trusted roles of the listed capabilities' arguments go with
+            # the refusal (names only, never a value). Live 6 Dec 2026: the hub
+            # bound a CLI run's JSON under an invented name in both
+            # generations, because the refusal named only that name.
             raise ValueError(
                 "Semantic intent references untrusted "
                 "or irrelevant grounded argument "
-                f"'{argument_name}'."
+                f"'{argument_name}'. Arguments of the listed "
+                "capabilities: grounded, bound from the user's own words: "
+                + (", ".join(sorted(grounded_argument_names)) or "none")
+                + "; derived, composed by the specialist and never listed "
+                "in allowed_arguments: "
+                + (", ".join(sorted(derived_argument_names)) or "none")
+                + "."
             )
 
     # ========================================================

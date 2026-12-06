@@ -221,6 +221,34 @@ def test_effect_mismatch_repair_gets_trusted_effect_without_rewriting_intent(reg
     assert "do not change the effect to fit a capability" in feedback
 
 
+def _cli_plan(arguments):
+    return json.dumps({"delegations": [{"agent": "cli-specialist", "instructions": "extract the name field", "intent": {
+        "summary": "Extract the name field with jq", "effect": "mutation", "allowed_tools": ["cli_run"],
+        "forbidden_tools": [], "allowed_arguments": arguments, "forbidden_arguments": {}, "max_tool_calls": 1,
+        "clarification_required": False}}]})
+
+
+def test_an_invented_argument_name_gets_the_trusted_argument_roles_in_its_one_repair(registry, selected):
+    """Live 6 Dec 2026 (chat and the plan-only cycle): "Use jq to get the name field from ..." reached the run
+    capability, but the hub bound the JSON under "input" and never bound the program, in both generations. The
+    feedback now names the capability's trusted argument roles (names only), and a repair binding the program
+    routes."""
+    request = 'Use jq to get the name field from {"name": "alpha"}'
+    router, inference = router_for(
+        registry, _cli_plan({"input": ['{"name": "alpha"}']}), _cli_plan({"program": ["jq"]}),
+        selection=CandidateSet((Candidate("cli-specialist", ("cli_run",)),), confidence=1),
+    )
+    routes = asyncio.run(router.route_with_repair(request))
+    assert routes[0].semantic_intent.allowed_arguments == {"program": ["jq"]}
+    feedback = next(
+        message["content"] for message in inference.calls[1]["messages"]
+        if message["role"] == "system" and "VALIDATION FEEDBACK" in message["content"]
+    )
+    assert "grounded, bound from the user's own words: program" in feedback
+    assert "never listed in allowed_arguments: args, stdin" in feedback
+    assert "alpha" not in feedback
+
+
 def test_rejected_repair_is_not_retried_again(registry, selected):
     router, inference = router_for(registry, "invalid JSON", "invalid JSON", selection=account_selection())
     with pytest.raises(RoutingContractError):
