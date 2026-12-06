@@ -18,8 +18,8 @@ safetensors==0.8.0
 lupa==2.8
 peft==0.20.0
 datasets==5.0.1
-pyarrow==25.0.1
-pypdf==6.21.4
+pyarrow==26.0.0
+pypdf==7.1.1
 python-docx==1.2.0
 fastapi==0.141.1
 uvicorn==0.52.4

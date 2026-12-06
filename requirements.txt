@@ -31,9 +31,11 @@ lupa>=2.8,<3
 peft
 
 # Bounded text extraction for owner-uploaded RAG references (never training).
-pypdf>=6.9.1,<7
+# 7.1.1 fixes 9 advisories (Snyk, 6 Dec 2026); the full suite passed with it on the CI VM at d62421d.
+pypdf>=7.1.1,<8
 python-docx>=1.2,<2
 
 # Streaming external continual-learning corpora
 datasets>=2.20,<6
-pyarrow>=25.0.1,<26
+# 26.0.0: Snyk's fixed version; the full suite passed with it on the CI VM at 431da17.
+pyarrow>=26.0.0,<27
