@@ -3,7 +3,7 @@ import json
 
 from subagents.core.definitions.types import AgentResult
 from subagents.core.orchestration.primary_assistant import (
-    PrimaryAssistant, plain_summary, states_an_unknown, synthesis_evidence, unknown_subjects,
+    PrimaryAssistant, changes_a_figure, plain_summary, states_an_unknown, synthesis_evidence, unknown_subjects,
 )
 
 
@@ -306,3 +306,50 @@ def test_a_synthesized_answer_that_guesses_an_unknown_falls_back_to_the_exact_re
     honest = PrimaryAssistant(SummaryInference(honest_text), "hub-main", response_max_new_tokens=64,
                               synthesis_max_new_tokens=500)
     assert asyncio.run(honest.synthesize("Is HA healthy?", [ha_result(answer=reading)])) == honest_text
+
+
+# The live disk reading of 6 Dec 2026 (hummingbird), verbatim, and the synthesized answer that inverted it.
+DISK_READING = (
+    "1 physical disk(s) on hummingbird: none failing or worn out.\n"
+    "/dev/nvme0n1 (nvme, INTEL SSDPEKNW512G8, 476.9 GiB, used by BIOS boot): SMART passed; 12% of rated life used."
+)
+INVERTED = ("The Proxmox node **hummingbird** shows **one physical disk** with no immediate failure signs. The "
+            "`/dev/nvme0n1` drive (476.9 GiB) has a **SMART status \"passed\"** and **12% of its rated life "
+            "remaining**.")
+
+
+def disk_result():
+    return worker_result(agent_name="proxmox-specialist", proposed_tool="proxmox_node_disks",
+                         proposed_arguments={"node": "hummingbird"}, tool_result={"ok": True, "data": {}},
+                         answer=DISK_READING, presentation=None, execution_provenance=None, task_instructions=None)
+
+
+def test_a_synthesized_answer_that_inverts_a_reading_figure_falls_back_to_the_exact_reading():
+    """Live 6 Dec 2026, the demo question "Is the Proxmox node hummingbird healthy right now?": the reading says
+    12% of rated life USED, the synthesized answer said 12% REMAINING (an 88-point error on a demo). When an answer
+    pairs a reading's figure with the opposite quantity word, the exact reading is shown instead."""
+    inverted = PrimaryAssistant(SummaryInference(INVERTED), "hub-main", response_max_new_tokens=64,
+                                synthesis_max_new_tokens=500)
+    assert asyncio.run(inverted.synthesize("Is the node healthy?", [disk_result()])) == DISK_READING
+    faithful_text = ("Node hummingbird has one disk with no failure signs: /dev/nvme0n1 (476.9 GiB) passed SMART and "
+                     "has used 12% of its rated life.")
+    faithful = PrimaryAssistant(SummaryInference(faithful_text), "hub-main", response_max_new_tokens=64,
+                                synthesis_max_new_tokens=500)
+    assert asyncio.run(faithful.synthesize("Is the node healthy?", [disk_result()])) == faithful_text
+
+
+def test_a_figure_paired_with_the_opposite_quantity_word_is_a_changed_figure():
+    cases = [
+        ("12% of rated life used.", "12% of its rated life remaining", True),
+        ("12% of rated life used.", "has used 12% of its rated life", False),
+        ("Memory: 3.2 GiB used of 16 GiB.", "3.2 GiB of memory free", True),
+        ("Memory: 3.2 GiB free of 16 GiB.", "3.2 GiB available", False),
+        ("Disk 40% full.", "40% full", False),
+        ("Disk 40% full.", "40% empty", True),
+        ("Storage local: 120 GiB available.", "120 GiB used on local", True),
+        ("2 of 3 nodes online.", "2 nodes offline", True),
+        ("2 of 3 nodes online.", "two nodes are online", False),
+        ("Load peaked at 85% CPU.", "the node used 85% CPU at its peak", False),
+    ]
+    for reading, answer, changed in cases:
+        assert changes_a_figure(answer, reading) is changed, (reading, answer)

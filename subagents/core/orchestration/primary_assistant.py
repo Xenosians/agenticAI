@@ -214,6 +214,67 @@ def states_an_unknown(text: str, subjects: list[str]) -> bool:
     return False
 
 
+# Quantity words that put one figure on opposite sides. Live (6 Dec 2026), the disk reading said "12% of rated life
+# used" and the synthesized demo answer said "12% of its rated life remaining".
+_OPPOSITE_QUANTITIES = (
+    (frozenset({"used", "use", "uses", "consumed", "full", "occupied"}),
+     frozenset({"remaining", "remain", "remains", "left", "free", "available", "unused", "empty"})),
+    (frozenset({"online", "running", "up", "reachable"}),
+     frozenset({"offline", "stopped", "down", "unreachable"})),
+)
+# A unit written after a figure is part of it: 12% and 12 GiB are different figures.
+_FIGURE_UNITS = frozenset({
+    "b", "kb", "mb", "gb", "tb", "pb", "kib", "mib", "gib", "tib", "pib", "byte", "bytes", "kbps", "mbps", "gbps",
+    "mhz", "ghz", "ms", "s", "sec", "second", "seconds", "min", "minute", "minutes", "h", "hour", "hours", "day",
+    "days", "week", "weeks", "month", "months", "year", "years",
+})
+# Clauses end at sentence marks, brackets and commas, but not inside a number (476.9, 1,024).
+_CLAUSE_BREAK = re.compile(r"[;!?\n()]|(?<!\d)[.,]|[.,](?!\d)")
+# A figure is a number not glued to a name (nvme0n1 and SSDPEKNW512G8 are names); words are letters only.
+_QUANTITY_TOKEN = re.compile(r"(?<![a-z0-9_])\d+(?:[.,:]\d+)*%?(?![a-z0-9_])|[a-z]+")
+FIGURE_WORD_WINDOW = 6
+
+
+def _figure_sides(text: str) -> dict[tuple[str, int], set[int]]:
+    """For each figure (with its unit), the side of each opposite pair its nearest quantity word states."""
+    sides: dict[tuple[str, int], set[int]] = {}
+    for clause in _CLAUSE_BREAK.split((text or "").lower()):
+        tokens = _QUANTITY_TOKEN.findall(clause)
+        for index, token in enumerate(tokens):
+            if not token[0].isdigit():
+                continue
+            unit = tokens[index + 1] if index + 1 < len(tokens) and tokens[index + 1] in _FIGURE_UNITS else ""
+            key = f"{token} {unit}".strip()
+            for family, pair in enumerate(_OPPOSITE_QUANTITIES):
+                nearest = None
+                for distance in range(1, FIGURE_WORD_WINDOW + 1):
+                    for position in (index + distance, index - distance):
+                        if 0 <= position < len(tokens):
+                            for side, words in enumerate(pair):
+                                if tokens[position] in words:
+                                    nearest = side
+                                    break
+                        if nearest is not None:
+                            break
+                    if nearest is not None:
+                        break
+                if nearest is not None:
+                    sides.setdefault((key, family), set()).add(nearest)
+    return sides
+
+
+def changes_a_figure(text: str, reading: str) -> bool:
+    """Whether the text pairs one of the reading's figures with the opposite quantity word (used/remaining,
+    online/offline). A word check, so it fails safe: a false alarm only replaces an answer with the exact reading.
+    A figure the reading states without such a word, or the text without one, is not judged."""
+    known = _figure_sides(reading)
+    for figure, sides in _figure_sides(text).items():
+        stated = known.get(figure)
+        if stated and not sides & stated:
+            return True
+    return False
+
+
 def exact_readings(results: list[AgentResult]) -> str | None:
     """Every result's complete reading, when each result is a successful read that declares one."""
     readings = []
@@ -547,6 +608,10 @@ class PrimaryAssistant:
         readings = exact_readings(results)
         if readings is not None and states_an_unknown(answer, unknown_subjects(readings)):
             print("[HUB] Synthesized answer not used (it states what a reading does not know); "
+                  "the exact readings stand")
+            return readings
+        if readings is not None and changes_a_figure(answer, readings):
+            print("[HUB] Synthesized answer not used (it gives a reading's figure the opposite meaning); "
                   "the exact readings stand")
             return readings
         return answer
