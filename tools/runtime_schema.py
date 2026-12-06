@@ -99,6 +99,47 @@ def clear_runtime_schemas() -> None:
         _SCHEMAS.clear()
 
 
+def _text_only(annotation) -> bool:
+    """True for ``str`` and an optional ``str`` (``str | None``): text, with no list or object form."""
+    import types
+    import typing
+
+    if annotation is str:
+        return True
+    if typing.get_origin(annotation) not in (typing.Union, types.UnionType):
+        return False
+    members = set(typing.get_args(annotation))
+    return str in members and members <= {str, type(None)}
+
+
+def _keep_text_arguments(server, fn) -> None:
+    """Text given to a text parameter reaches the tool as written (live 6 Dec 2026).
+
+    The MCP SDK JSON-decodes a string argument whenever the parameter's annotation is not exactly ``str``, so text
+    that happens to be JSON ('{"name": "alpha"}' as a CLI run's stdin) given to a ``str | None`` parameter became a
+    dict and failed validation: the live jq run ended "The MCP tool outcome could not be confirmed". Here a text-only
+    parameter keeps its string; a list or object parameter still accepts a JSON-encoded string.
+    """
+    manager = getattr(server, "_tool_manager", None)
+    tool = manager.get_tool(getattr(fn, "__name__", "")) if manager is not None else None
+    metadata = getattr(tool, "fn_metadata", None)
+    if metadata is None:
+        return
+    text = {name for name, field in metadata.arg_model.model_fields.items() if _text_only(field.annotation)}
+    text |= {field.alias for name, field in metadata.arg_model.model_fields.items()
+             if field.alias and name in text}
+    if not text:
+        return
+    decode = metadata.pre_parse_json
+
+    def pre_parse_json(data):
+        parsed = decode(data)
+        return {key: data[key] if key in text and isinstance(data[key], str) else value
+                for key, value in parsed.items()}
+
+    object.__setattr__(metadata, "pre_parse_json", pre_parse_json)
+
+
 class ContractAwareMCPServer(MCPServer):
     """
     MCPServer wrapper that captures executable Python signatures.
@@ -113,7 +154,9 @@ class ContractAwareMCPServer(MCPServer):
         def decorator(fn):
             register_tool_callable(fn)
             from services.lua_adapters.host_boundaries import adapt_tool_callable
-            return parent_decorator(adapt_tool_callable(fn))
+            registered = parent_decorator(adapt_tool_callable(fn))
+            _keep_text_arguments(self, fn)
+            return registered
 
         return decorator
 
