@@ -44,6 +44,27 @@ VALID_EFFECTS = {
 }
 
 
+def _bound_argument_hint(owned: list[str], allowed_arguments: dict) -> str:
+    """Which of the listed capabilities take every bound argument, from trusted parameters only (names, never values).
+
+    Live 6 Dec 2026: "Is the Proxmox node hummingbird healthy?" listed three node reads with node bound; told only to
+    keep one, the repair kept the one that takes no argument, with node still bound, and was refused again.
+    """
+    bound = sorted(name for name in allowed_arguments if isinstance(name, str))
+    if not bound or len(owned) < 2:
+        return ""
+    taking = []
+    for name in owned:
+        tool = get_tool(name)
+        parameters = tool.get("parameters") if isinstance(tool, dict) else None
+        if isinstance(parameters, dict) and set(bound) <= set(parameters):
+            taking.append(name)
+    if not taking or len(taking) == len(owned):
+        return ""
+    return (f" The bound arguments ({', '.join(bound)}) are taken only by: {', '.join(taking)}; a capability "
+            "without them must not keep them.")
+
+
 def trusted_tool_effect(
     tool: dict,
 ) -> str:
@@ -1581,6 +1602,7 @@ def parse_semantic_intent(
                 + ". Keep only the one capability that directly performs "
                 "the requested operation; trusted code runs one call per "
                 "delegation."
+                + _bound_argument_hint(owned, allowed_arguments)
             )
 
         raise ValueError(

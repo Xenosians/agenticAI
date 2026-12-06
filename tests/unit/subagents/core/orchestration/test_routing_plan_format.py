@@ -326,6 +326,33 @@ def test_an_intent_with_several_capabilities_is_rejected_and_the_repair_is_told_
     assert "Keep only the one capability that directly performs the requested operation" in feedback
 
 
+def test_a_multi_read_intent_with_a_bound_value_is_told_which_listed_reads_take_it(registry):
+    """Live 6 Dec 2026, the demo question "Is the Proxmox node hummingbird healthy?": the hub listed three node reads
+    with node bound (two take node), was told only to keep one, and the repair kept proxmox_nodes, which takes no
+    argument, with node still bound: refused again. The refusal now names, from trusted parameters only, which of
+    the listed capabilities take the bound arguments."""
+    request = "Is the Proxmox node hummingbird healthy?"
+    reads = ["proxmox_nodes", "proxmox_node_disks", "proxmox_node_maintenance"]
+    selection = CandidateSet((Candidate("proxmox-specialist", tuple(reads)),), confidence=1)
+
+    def plan(tools):
+        return json.dumps({"delegations": [{"agent": "proxmox-specialist", "instructions": "Check node health",
+                                            "intent": {"summary": "node health", "effect": "read",
+                                                       "allowed_tools": tools, "forbidden_tools": [],
+                                                       "allowed_arguments": {"node": ["hummingbird"]},
+                                                       "forbidden_arguments": {}, "max_tool_calls": 1,
+                                                       "clarification_required": False}}]})
+
+    router, inference = local_router(registry, selection, plan(reads), plan(["proxmox_node_maintenance"]))
+    routes = asyncio.run(router.route_with_repair(request))
+    assert [route.semantic_intent.allowed_tools for route in routes] == [["proxmox_node_maintenance"]]
+    feedback = next(message["content"] for message in inference.calls[1]["messages"]
+                    if message["role"] == "system" and "VALIDATION FEEDBACK" in message["content"])
+    assert "it listed 3: proxmox_nodes, proxmox_node_disks, proxmox_node_maintenance" in feedback
+    assert "The bound arguments (node) are taken only by: proxmox_node_disks, proxmox_node_maintenance" in feedback
+    assert "hummingbird" not in feedback.split("VALIDATION FEEDBACK")[1].split("original request")[0]
+
+
 def test_a_capability_sent_to_the_wrong_specialist_gets_feedback_naming_its_owner(registry):
     """Live 5 Dec 2026 (8 times): the hub sent account_status to access-specialist; the repair was told only that
     the agent lacks it and repeated the mistake. The feedback names the trusted owner (registry text only)."""
