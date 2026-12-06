@@ -517,3 +517,39 @@ def test_on_the_owners_machine_cli_requests_reach_the_cli_specialist(owner_regis
     disclosed = {name for candidate in selection.candidates for name in candidate.capability_names}
     assert not selection.fallback_required, selection.reason
     assert expected in disclosed
+
+
+@pytest.mark.parametrize("user_request", [
+    # Live 6 Dec 2026 (routing eval and chat): the request names a program and nothing in the catalog named one, so
+    # the selector fell back (jq: the hub returned no step) or disclosed workspace/Jira reads instead of cli_run.
+    'Use jq to get the name field from {"name": "alpha"}',
+    "Use base64 to encode the text janus",
+    "Use gzip to compress the text hello janus",
+    "Compute 12*12 with bc",
+])
+def test_a_request_naming_an_installed_program_discloses_cli_run(owner_registry, user_request):
+    selection = DeterministicCandidateSelector().select(user_request, owner_registry)
+    disclosed = {name for candidate in selection.candidates for name in candidate.capability_names}
+    assert not selection.fallback_required, selection.reason
+    assert "cli_run" in disclosed
+
+
+def test_without_the_owners_switch_a_program_name_discloses_no_cli_capability(production_registry):
+    selection = DeterministicCandidateSelector().select("Use base64 to encode the text janus", production_registry)
+    disclosed = {name for candidate in selection.candidates for name in candidate.capability_names}
+    assert not disclosed & {"cli_run", "cli_lookup", "cli_usage"}
+
+
+@pytest.mark.parametrize("text,program,named", [
+    ("Use jq to get the name field", "jq", True),
+    ("Compute 12*12 with bc", "bc", True),
+    ("pipe it through `jq` please", "jq", True),
+    ("jq -r .name on this", "jq", True),
+    ("Show tickets sorted by date", "date", False),
+    ("Which file changed last?", "file", False),
+    ("Use jquery to build the page", "jq", False),
+])
+def test_a_program_counts_only_where_a_request_names_a_program(text, program, named):
+    from subagents.core.orchestration.candidate_selector import _names_program
+
+    assert _names_program(text, program) is named

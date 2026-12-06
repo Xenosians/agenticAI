@@ -180,6 +180,13 @@ def _without_quoted_values(text: str) -> str:
     return _QUOTED_VALUE.sub(" ", text)
 
 
+def _names_program(text: str, program: str) -> bool:
+    """True when ``text`` names ``program`` where a request names a program (see ``_named_program``)."""
+    name = re.escape(program)
+    return re.search(rf"(?i)\b(?:use|using|with|via|run|runs|running|through)\s+{name}(?![\w.+-])"
+                     rf"|`{name}(?:`|\s)|(?<![\w.+-]){name}\s+--?[A-Za-z0-9]", text) is not None
+
+
 def _terms(text: str) -> set[str]:
     # Acronym plurals ("VMs", "SSDs", "CPUs") are their singular; the general
     # rule below skips words this short. An all-capital word ("DNS") is not.
@@ -231,6 +238,39 @@ class DeterministicCandidateSelector:
             union = self._clause_union(around, registry)
             if union is not None:
                 return union
+            named = self._named_program(around, registry)
+            if named is not None:
+                return named
+        return selection
+
+    def _named_program(self, user_request: str, registry: AgentRegistry) -> CandidateSet | None:
+        """The specialist of the one capability whose trusted search terms the request names in a program position.
+
+        Live 6 Dec 2026: "Use jq to get the name field from ..." and "Use base64 to encode ..." name a program and no
+        other catalog word. One rare word is weak evidence, so routing fell back to the whole catalog, where the local
+        hub returned no step for jq. A program counts only where a request names a program: after use, using, with,
+        via, run or through, in backticks, or followed by an option ("jq -r"). Ordinary words that are also program
+        names ("sort by date") do not count. Only when the whole-request reading would fall back; several
+        capabilities named, or a packet over budget, keep the fallback.
+        """
+        named: list[str] = []
+        for agent in sorted(registry.list_agents(), key=lambda agent: agent.name):
+            for name in sorted(set(agent.tools)):
+                tool = get_tool(name) or {}
+                terms = [term for term in tool.get("search_terms") or () if isinstance(term, str) and term]
+                if name not in named and any(_names_program(user_request, term) for term in terms):
+                    named.append(name)
+        if len(named) != 1:
+            return None
+        owners = sorted((agent for agent in registry.list_agents() if named[0] in agent.tools),
+                        key=lambda agent: agent.name)
+        selection = validate_candidate_set(CandidateSet(
+            tuple(Candidate(agent.name, tuple(sorted(set(agent.tools)))) for agent in owners),
+            confidence=1.0, reason="named_program",
+        ), registry)
+        packet = render_router_catalog(build_candidate_agent_specs(selection, registry))
+        if estimate_text_tokens(packet) > self.max_packet_tokens:
+            return None
         return selection
 
     def _clause_union(self, user_request: str, registry: AgentRegistry) -> CandidateSet | None:

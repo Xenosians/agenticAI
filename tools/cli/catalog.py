@@ -4,7 +4,7 @@ Three standard MCP capabilities: find an installed program for a job (or a CLI-H
 read a program's own help, and run one program with structured arguments in the sandbox. Every call refuses with
 ``not_configured`` unless the owner's machine turned the agent on.
 """
-from services.cli_agent import evaluate_run_policy
+from services.cli_agent import TRUSTED_READS, evaluate_run_policy
 from tools.cli.presentation import (
     format_cli_lookup_result,
     format_cli_usage_result,
@@ -93,6 +93,14 @@ CLI_TOOLS = {
         # waits for the owner's approval; a refused call never reaches an approval card.
         "policy_resolver":
             evaluate_run_policy,
+
+        # Selector evidence only, read where a request names a program ("use jq", "with bc"; candidate_selector
+        # _named_program): live 6 Dec 2026, "Use jq to ..." named no catalog word and routing fell back. The trusted
+        # read list's program names plus common archive and conversion programs; a name here grants nothing, every
+        # run is still checked by the policy above.
+        "search_terms":
+            tuple(sorted(TRUSTED_READS)) + ("gzip", "gunzip", "xz", "bzip2", "zstd", "tar", "zip", "unzip",
+                                             "hexdump", "sha512sum", "jo", "yq", "csvlook", "pandoc"),
 
         "grounded_arguments": [
             "program",
