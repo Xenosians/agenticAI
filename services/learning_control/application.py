@@ -36,6 +36,20 @@ def model_weights(row: dict) -> Path | None:
         return None
     if row.get("backend") == "local":
         from config.settings import get_settings
+        source = row.get("source") or "profile"
+        if source == "store":
+            # The fetched, checked copy in the server's model cache (fetched when the model first loads).
+            name = str(row.get("model", ""))
+            path = Path(get_settings().model_store_cache_path(name)) if name else None
+            return path if path is not None and (path / "config.json").is_file() else None
+        if source == "folder":
+            from services.extensions.local_sources import declared_roots
+            raw = row.get("model_path")
+            if not isinstance(raw, str) or not raw:
+                return None
+            path = Path(raw).resolve()
+            inside = any(path != root and path.is_relative_to(root) for root in declared_roots())
+            return path if inside and (path / "config.json").is_file() else None
         profile = get_settings().model_profiles.get(str(row.get("model", "")))
         if profile is None or not profile.enabled or profile.adapter_path is not None or profile.model_path is None:
             return None

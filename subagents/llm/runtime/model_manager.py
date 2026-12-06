@@ -171,8 +171,47 @@ class ModelManager:
     # ========================================================
 
     def register_user_model(self, profile: dict) -> str:
-        key = "user-upload-" + profile["id"]
+        """Register an account's own model connection under its own key and return the key.
+
+        An upload (``uploaded``) loads from its sealed folder. A ``local`` connection whose source is the model store
+        names the store artifact and version, so the checked fetch into the server's model cache runs before it
+        loads; one whose source is an allowed folder loads from that folder (owner direction 6 Dec 2026). All are
+        Transformers causal models in 4-bit with the compact worker prompt.
+        """
+        source = profile.get("source") if profile.get("backend") == "local" else None
+        if source == "store":
+            name, version = profile["model"], int(profile["store_version"])
+            key = f"user-store-{profile['id']}"
+            settings = ModelProfileSettings(
+                backend="hf-causal", model_store_name=name, model_store_version=version, quantization="bnb4",
+                worker_prompt_profile="compact")
+        elif source == "folder":
+            from services.extensions.local_sources import LocalSourceError, resolve_folder_model
+
+            # Checked again at every registration: the operator may have withdrawn the folder since it was saved.
+            try:
+                folder = resolve_folder_model(profile.get("model_path"))["model_path"]
+            except LocalSourceError:
+                raise ValueError("That model folder is no longer allowed on this server.") from None
+            key = f"user-folder-{profile['id']}"
+            settings = ModelProfileSettings(backend="hf-causal", model_path=folder,
+                                            quantization="bnb4", worker_prompt_profile="compact")
+        else:
+            key = "user-upload-" + profile["id"]
+            settings = None
         with self._residency_lock:
+            if settings is not None:
+                current = self.settings.model_profiles.get(key)
+                if current is not None and current != settings:
+                    # The connection was re-pinned (another version or folder): unload the old one first.
+                    if self.registry.exists(key) and self.is_loaded(key):
+                        self.unload(key)
+                    self.settings.model_profiles[key] = settings
+                elif current is None:
+                    self.settings.model_profiles[key] = settings
+                if not self.registry.exists(key):
+                    self.registry.register_lazy(key, lambda: self._build_backend(key))
+                return key
             if key not in self.settings.model_profiles:
                 self.settings.model_profiles[key] = ModelProfileSettings(backend="hf-causal", model_path=profile["model_path"], quantization="bnb4", worker_prompt_profile="compact")
                 self.registry.register_lazy(key, lambda: self._build_backend(key))

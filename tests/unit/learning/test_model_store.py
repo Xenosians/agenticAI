@@ -69,10 +69,31 @@ class FakeS3:
         self.requests: list[tuple[str, str]] = []
         self.overwritten: list[str] = []
 
+    page_size = 1000
+
+    def _list(self, request: httpx.Request) -> httpx.Response:
+        params = request.url.params
+        assert params.get("list-type") == "2"
+        prefix = params.get("prefix", "")
+        bucket = request.url.path
+        keys = sorted(key[len(bucket) + 1:] for key in self.objects if key.startswith(bucket + "/"))
+        keys = [key for key in keys if key.startswith(prefix)]
+        start = int(params.get("continuation-token", "0"))
+        page = keys[start:start + self.page_size]
+        more = start + self.page_size < len(keys)
+        contents = "".join(f"<Contents><Key>{key}</Key><Size>1</Size></Contents>" for key in page)
+        token = f"<NextContinuationToken>{start + self.page_size}</NextContinuationToken>" if more else ""
+        body = (f'<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/'
+                f'2006-03-01/"><Name>janus-models</Name><Prefix>{prefix}</Prefix><KeyCount>{len(page)}</KeyCount>'
+                f'<IsTruncated>{"true" if more else "false"}</IsTruncated>{contents}{token}</ListBucketResult>')
+        return httpx.Response(200, content=body.encode(), headers={"content-type": "application/xml"})
+
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append((request.method, request.url.path))
         assert request.headers["authorization"].startswith("AWS4-HMAC-SHA256 Credential=")
         key = request.url.path
+        if request.method == "GET" and request.url.params.get("list-type"):
+            return self._list(request)
         if request.method == "PUT":
             body = request.read()
             assert sha(body) == request.headers["x-amz-content-sha256"]
@@ -509,3 +530,43 @@ def test_a_fetch_needs_the_model_plus_one_gib_free_and_writes_nothing_otherwise(
     with pytest.raises(ModelStoreRefused, match="needs 1073741894 free bytes"):
         s3.fetch_model("Qwen3-0.6B", target)
     assert not target.exists() and list(target.parent.iterdir()) == []
+
+
+def test_the_store_lists_the_models_it_holds_from_their_current_manifests(tmp_path):
+    """The model-source picker offers what the store holds: each model with a current manifest, by name."""
+    fake = FakeS3()
+    s3 = store(fake)
+    s3.put_model(model_folder(tmp_path, "Qwen3-0.6B", {"config.json": b"{}", "model.safetensors": b"w" * 10}))
+    s3.put_model(model_folder(tmp_path / "p", "jira-func-trained", {"config.json": b"{}",
+                                                                     "model.safetensors": b"v" * 8}),
+                 name="profiles/jira-func-trained")
+    s3.put_model(model_folder(tmp_path / "a", "x-adapter", {"adapter_config.json": b"{}",
+                                                             "adapter_model.safetensors": b"a"}),
+                 name="profiles/x-adapter")
+    names = s3.list_models()
+    assert names == ["Qwen3-0.6B", "profiles/jira-func-trained", "profiles/x-adapter"]
+    # Kept manifest versions and content blobs are not models.
+    assert all("history" not in name and not name.startswith("blobs") for name in names)
+    # Every listing request is signed and names the models prefix only.
+    lists = [path for method, path in fake.requests if method == "GET" and path == "/janus-models"]
+    assert lists
+
+
+def test_a_listing_that_spans_pages_is_read_to_the_end(tmp_path):
+    fake = FakeS3()
+    fake.page_size = 2
+    s3 = store(fake)
+    for index in range(5):
+        s3.put_model(model_folder(tmp_path / str(index), f"m{index}", {"config.json": b"{}"}))
+    assert s3.list_models() == [f"m{index}" for index in range(5)]
+
+
+def test_a_listing_with_a_document_type_is_refused_before_parsing(tmp_path):
+    """S3 listings never declare a DTD; one that does (an entity expansion or external entity) is not parsed."""
+    def answer(request):
+        body = (b'<?xml version="1.0"?><!DOCTYPE r [<!ENTITY a "aaaaaaaaaa"><!ENTITY b "&a;&a;&a;&a;">]>'
+                b'<ListBucketResult><Contents><Key>models/&b;/manifest.json</Key></Contents></ListBucketResult>')
+        return httpx.Response(200, content=body)
+    s3 = ModelStore(CONFIG, http=httpx.Client(transport=httpx.MockTransport(answer)))
+    with pytest.raises(ModelStoreRefused, match="not S3 XML"):
+        s3.list_models()

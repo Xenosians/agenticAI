@@ -274,3 +274,33 @@ def test_weights_are_only_sealed_uploads_and_enabled_full_local_checkpoints(tmp_
                 {"backend": "local", "model": "no-path"}, {"backend": "local", "model": "unknown"},
                 {"backend": "http", "model": "full", "model_path": str(sealed)}):
         assert model_weights(row) is None, row
+
+
+def test_a_store_or_folder_model_trains_from_the_weights_the_server_holds(tmp_path, monkeypatch):
+    """A local model from the model store trains from its fetched cache folder; one from an allowed folder trains
+    from that folder while it is still inside a declared root (owner direction 6 Dec 2026)."""
+    from types import SimpleNamespace
+
+    import config.settings
+    from services.learning_control.application import model_weights
+
+    cache = tmp_path / "cache"
+    fetched = cache / "Qwen3-0.6B"
+    fetched.mkdir(parents=True)
+    (fetched / "config.json").write_text("{}")
+    root = tmp_path / "declared"
+    folder = root / "mine"
+    folder.mkdir(parents=True)
+    (folder / "config.json").write_text("{}")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "config.json").write_text("{}")
+    monkeypatch.setenv("LOCAL_MODEL_ROOTS", str(root))
+    monkeypatch.setattr(config.settings, "get_settings", lambda: SimpleNamespace(
+        model_profiles={}, model_store_cache_path=lambda name: cache / name))
+
+    assert model_weights({"backend": "local", "source": "store", "model": "Qwen3-0.6B", "store_version": 2}) == fetched
+    assert model_weights({"backend": "local", "source": "folder", "model": "mine", "model_path": str(folder)}) == folder
+    # Not fetched yet, or a folder no longer inside a declared root: nothing to train from.
+    assert model_weights({"backend": "local", "source": "store", "model": "Other-1B", "store_version": 1}) is None
+    assert model_weights({"backend": "local", "source": "folder", "model": "x", "model_path": str(outside)}) is None

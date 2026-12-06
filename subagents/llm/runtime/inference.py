@@ -259,7 +259,7 @@ class InferenceCoordinator:
                     result = await model_response(result, binding=lua_binding)
                     outcome = "success"
                     return result
-                if backend == "local":
+                if backend == "local" and profile.get("source") in {None, "", "profile"}:
                     model_key = profile["model"]
                 else:
                     model_key = self.model_manager.register_user_model(profile)

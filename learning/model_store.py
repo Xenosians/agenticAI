@@ -33,6 +33,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Callable, Iterable, Mapping
 from urllib.parse import quote, urlsplit
+from xml.etree import ElementTree
 
 import httpx
 
@@ -249,6 +250,51 @@ class ModelStore:
 
     def _url(self, key: str) -> str:
         return f"{self.config.endpoint}/{self.config.bucket}/{quote(key, safe='/-_.~')}"
+
+    def list_models(self) -> list[str]:
+        """The name of every model with a current manifest, sorted (S3 ListObjectsV2, every page read).
+
+        Kept manifest versions (``history/``) and content blobs are not models. The listing is signed like every
+        other request; its query is part of the signature.
+        """
+        names: set[str] = set()
+        token = ""
+        for _ in range(10_000):
+            query = f"list-type=2&prefix={quote(PREFIX + '/', safe='')}"
+            if token:
+                query += f"&continuation-token={quote(token, safe='')}"
+            url = f"{self.config.endpoint}/{self.config.bucket}?{query}"
+            headers = sign_request(method="GET", url=url, headers={},
+                                   payload_sha256=hashlib.sha256(b"").hexdigest(),
+                                   access_key=self.config.access_key, secret_key=self.config.secret_key,
+                                   region=self.config.region)
+            try:
+                response = self.http.request("GET", url, headers=headers)
+            except httpx.TransportError as error:
+                raise ModelStoreUnavailable(
+                    f"the model store could not be reached ({type(error).__name__})"
+                ) from None
+            self._expect(response, "listing the stored models")
+            # An S3 listing never declares a document type: one that does (entity expansion, an external entity)
+            # is refused before the standard-library parser sees it.
+            if b"<!DOCTYPE" in response.content.upper() or b"<!ENTITY" in response.content.upper():
+                raise ModelStoreRefused("the model store answered a listing that is not S3 XML")
+            try:
+                root = ElementTree.fromstring(response.content)
+            except ElementTree.ParseError:
+                raise ModelStoreRefused("the model store answered a listing that is not S3 XML") from None
+            space = root.tag[: root.tag.index("}") + 1] if root.tag.startswith("{") else ""
+            for element in root.iter(f"{space}Key"):
+                key = element.text or ""
+                if key.startswith(PREFIX + "/") and key.endswith("/" + MANIFEST):
+                    name = key[len(PREFIX) + 1: -len(MANIFEST) - 1]
+                    if NAME.match(name) and "/history/" not in f"/{name}/":
+                        names.add(name)
+            truncated = (root.findtext(f"{space}IsTruncated") or "").strip().lower() == "true"
+            token = (root.findtext(f"{space}NextContinuationToken") or "").strip()
+            if not truncated or not token:
+                return sorted(names)
+        raise ModelStoreRefused("the model store listing did not end")
 
     def _send(self, method: str, key: str, *, body: bytes | None = None, payload_sha256: str | None = None,
               stream=None, length: int | None = None) -> httpx.Response:

@@ -404,7 +404,9 @@ async def _command(owner: str, action: str, payload: dict, settings) -> dict:
         from services.extensions.links import OwnerLinks
         from services.knowledge.sites import CrawlSites
         from services.lua_adapters.plugins import plugin_catalog
+        from services.extensions.local_sources import catalog as local_source_catalog
         sites = CrawlSites(store)
+        local_sources, store_models = await asyncio.to_thread(local_source_catalog, settings)
         return {"schema": "extension-catalog.v1", "resources": [public_resource(r) for r in store.list(owner)],
                 "skills": skills.list(owner),
                 "capabilities_schema": "mcp-tool-catalog.v1",
@@ -416,6 +418,8 @@ async def _command(owner: str, action: str, payload: dict, settings) -> dict:
                 "inference_option_support": inference_option_support(),
                 "networking_inference_options": networking_inference_options(),
                 "local_profiles": [{"id": key, "backend": profile.backend} for key, profile in settings.model_profiles.items() if profile.enabled and not key.startswith("user-upload-")],
+                "local_sources": local_sources,
+                "store_models": store_models,
                 "capabilities": owner_capabilities(owner, workflow_capabilities(settings), store),
                 "tool_packages": tool_packages(settings),
                 "plugin_catalog": plugin_catalog(),
@@ -528,7 +532,31 @@ async def _command(owner: str, action: str, payload: dict, settings) -> dict:
             profile.update(validate_model_options(profile))
 
             if backend == "local":
-                if (
+                # Where the weights come from (owner direction 6 Dec 2026): an installed profile, the operator's
+                # model store, or a folder the operator allows. A model server is an http connection instead.
+                from services.extensions.local_sources import (
+                    SOURCES,
+                    LocalSourceError,
+                    resolve_folder_model,
+                    resolve_store_model,
+                )
+
+                source = payload.get("source") or "profile"
+                if source not in SOURCES:
+                    raise ModelConnectionError(
+                        "model_source", "source",
+                        "Choose where the model comes from: an installed model, the model store or a folder.")
+                try:
+                    if source == "store":
+                        profile.update(await asyncio.to_thread(
+                            resolve_store_model, settings, model, payload.get("store_version")))
+                        profile["source"] = "store"
+                    elif source == "folder":
+                        profile.update(await asyncio.to_thread(resolve_folder_model, model))
+                        profile["source"] = "folder"
+                except LocalSourceError as refused:
+                    raise ModelConnectionError(refused.code, refused.field, refused.message) from None
+                if source == "profile" and (
                     model
                     not in settings.model_profiles
                     or model.startswith(
@@ -653,6 +681,26 @@ async def _command(owner: str, action: str, payload: dict, settings) -> dict:
                 profile,
                 max_tokens=256,
             )
+
+        if profile["backend"] == "local" and profile.get("source") in {"store", "folder"}:
+            # A store or folder model loads on the GPU at its first chat; the check asks its source whether it
+            # still holds that model (owner direction 6 Dec 2026), never claiming a model it cannot find.
+            from services.extensions.local_sources import LocalSourceError, resolve_folder_model, resolve_store_model
+
+            try:
+                if profile["source"] == "store":
+                    found = await asyncio.to_thread(
+                        resolve_store_model, settings, profile.get("model"), profile.get("store_version"))
+                    message = (f"The model store holds {found['model']} version {found['store_version']}. "
+                               "It loads on the GPU at its first chat.")
+                else:
+                    await asyncio.to_thread(resolve_folder_model, profile.get("model_path"))
+                    message = "The model folder is allowed and loadable. It loads on the GPU at its first chat."
+            except LocalSourceError as refused:
+                return {"schema": "provider-probe.v1", "state": "unavailable", "probe_complete": True,
+                        "message": refused.message}
+            return {"schema": "provider-probe.v1", "state": "configured", "probe_complete": False,
+                    "message": message}
 
         if profile["backend"] in {
             "opencode",
