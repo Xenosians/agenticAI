@@ -136,6 +136,7 @@ def resolve_folder_model(path) -> dict:
 # The store's whole models, read at most once per CATALOG_TTL seconds per store (the settings page lists the catalog
 # often; a save always reads the store's current manifest instead).
 CATALOG_TTL = 300.0
+UNAVAILABLE_TTL = 30.0          # an unreachable store (its guest may be yielding to CI) is asked again soon
 MAX_LISTED = 200
 _catalog_lock = threading.Lock()
 _catalog_cache: dict[object, tuple[float, str, list[dict]]] = {}
@@ -156,7 +157,7 @@ def _store_models(store) -> tuple[str, list[dict]]:
     now = time.monotonic()
     with _catalog_lock:
         cached = _catalog_cache.get(key)
-        if cached is not None and now - cached[0] < CATALOG_TTL:
+        if cached is not None and now - cached[0] < (CATALOG_TTL if cached[1] == "ready" else UNAVAILABLE_TTL):
             return cached[1], list(cached[2])
     models: list[dict] = []
     state = "ready"

@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Callable, Iterable, Mapping
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 from xml.etree import ElementTree
 
 import httpx
@@ -122,7 +122,9 @@ def sign_request(*, method: str, url: str, headers: Mapping[str, str], payload_s
     signed = {name.lower(): " ".join(str(value).split()) for name, value in headers.items()}
     signed.update({"host": host, "x-amz-content-sha256": payload_sha256, "x-amz-date": stamp})
     names = sorted(signed)
-    query = "&".join(sorted(f"{quote(k, safe='-_.~')}={quote(v, safe='-_.~')}"
+    # The canonical query encodes each key and value exactly once: a value sent percent-encoded is decoded first, so
+    # "prefix=models%2F" and "prefix=models/" sign the same (a double-encoded signature is refused with 403).
+    query = "&".join(sorted(f"{quote(unquote(k), safe='-_.~')}={quote(unquote(v), safe='-_.~')}"
                             for k, _, v in (item.partition("=") for item in parts.query.split("&") if item)))
     canonical = "\n".join([method, parts.path or "/", query, "".join(f"{name}:{signed[name]}\n" for name in names),
                            ";".join(names), payload_sha256])
@@ -260,7 +262,9 @@ class ModelStore:
         names: set[str] = set()
         token = ""
         for _ in range(10_000):
-            query = f"list-type=2&prefix={quote(PREFIX + '/', safe='')}"
+            # The query travels as the server decodes it (the prefix's '/' unencoded): sign_request encodes each
+            # key and value exactly once for the signature, so a pre-encoded value would be signed twice (403).
+            query = f"list-type=2&prefix={PREFIX}/"
             if token:
                 query += f"&continuation-token={quote(token, safe='')}"
             url = f"{self.config.endpoint}/{self.config.bucket}?{query}"

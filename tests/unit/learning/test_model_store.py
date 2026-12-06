@@ -570,3 +570,31 @@ def test_a_listing_with_a_document_type_is_refused_before_parsing(tmp_path):
     s3 = ModelStore(CONFIG, http=httpx.Client(transport=httpx.MockTransport(answer)))
     with pytest.raises(ModelStoreRefused, match="not S3 XML"):
         s3.list_models()
+
+
+def test_the_listing_query_is_signed_as_sent():
+    """S3 signs the query as the server decodes it: the prefix travels unencoded ('models/'), so the signature's
+    canonical query encodes it exactly once (seen live 6 Dec 2026: a pre-encoded prefix was encoded twice in the
+    signature and the store answered 403 AccessDenied)."""
+    seen = []
+
+    def answer(request):
+        seen.append(request.url)
+        body = (b'<?xml version="1.0"?><ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>')
+        return httpx.Response(200, content=body)
+
+    s3 = ModelStore(CONFIG, http=httpx.Client(transport=httpx.MockTransport(answer)))
+    assert s3.list_models() == []
+    raw_query = seen[0].query.decode()
+    assert "prefix=models/" in raw_query and "%2F" not in raw_query
+    # A query value signs the same whether it was sent encoded or not: each value is encoded exactly once.
+    from datetime import datetime, timezone
+
+    from learning.model_store import sign_request
+
+    moment = datetime(2026, 12, 6, tzinfo=timezone.utc)
+    signatures = {sign_request(method="GET", url=f"https://store.example/b?list-type=2&prefix={prefix}", headers={},
+                               payload_sha256=hashlib.sha256(b"").hexdigest(), access_key=CONFIG.access_key,
+                               secret_key=CONFIG.secret_key, region=CONFIG.region, now=moment)["authorization"]
+                  for prefix in ("models/", "models%2F")}
+    assert len(signatures) == 1

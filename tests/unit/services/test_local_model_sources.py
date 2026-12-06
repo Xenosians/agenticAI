@@ -229,3 +229,27 @@ def test_the_store_listing_is_read_once_per_five_minutes(model_store, monkeypatc
     before = model_store.reads
     save({"name": "Qwen3", "backend": "local", "source": "store", "model": "Qwen3-0.6B"})
     assert model_store.reads == before + 1
+
+
+def test_an_unreachable_store_is_asked_again_soon(model_store, monkeypatch):
+    """The store's guest may be stopped for a while (it yields its memory to CI): an unreachable answer is kept
+    only briefly, so the form offers the store's models soon after the store is back (seen live 6 Dec 2026)."""
+    from services.extensions import local_sources
+
+    clock = [5000.0]
+    monkeypatch.setattr(local_sources.time, "monotonic", lambda: clock[0])
+    down = {"on": True}
+    real_list = model_store.list_models
+
+    def flaky():
+        if down["on"]:
+            raise OSError("store down")
+        return real_list()
+
+    model_store.list_models = flaky
+    sources, models = local_sources.catalog(SETTINGS)
+    assert models == [] and {row["id"]: row for row in sources}["store"]["state"] == "unavailable"
+    down["on"] = False
+    clock[0] += 31
+    sources, models = local_sources.catalog(SETTINGS)
+    assert ("Qwen3-0.6B", 2) in {(row["name"], row["version"]) for row in models}
