@@ -180,6 +180,11 @@ def _without_quoted_values(text: str) -> str:
     return _QUOTED_VALUE.sub(" ", text)
 
 
+# A request about a program itself rather than a job for it.
+_ABOUT_PROGRAM = re.compile(r"(?i)\b(?:how (?:do|can|should|would) (?:i|we|you)|how to|usage|help|options?|flags?|"
+                            r"manual|man page|syntax|what does|what is)\b")
+
+
 def _names_program(text: str, program: str) -> bool:
     """True when ``text`` names ``program`` where a request names a program (see ``_named_program``)."""
     name = re.escape(program)
@@ -264,8 +269,13 @@ class DeterministicCandidateSelector:
             return None
         owners = sorted((agent for agent in registry.list_agents() if named[0] in agent.tools),
                         key=lambda agent: agent.name)
+        # Naming a program and a job asks to run it: only that capability is disclosed (live 6 Dec 2026: with the
+        # specialist's find, help and run disclosed, the hub listed find and run in one step and the repair kept
+        # find). A request about the program itself (its usage, help, options) keeps the specialist's capabilities.
+        about_program = _ABOUT_PROGRAM.search(user_request) is not None
         selection = validate_candidate_set(CandidateSet(
-            tuple(Candidate(agent.name, tuple(sorted(set(agent.tools)))) for agent in owners),
+            tuple(Candidate(agent.name, tuple(sorted(set(agent.tools))) if about_program else (named[0],))
+                  for agent in owners),
             confidence=1.0, reason="named_program",
         ), registry)
         packet = render_router_catalog(build_candidate_agent_specs(selection, registry))

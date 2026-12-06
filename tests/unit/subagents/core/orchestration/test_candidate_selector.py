@@ -531,7 +531,15 @@ def test_a_request_naming_an_installed_program_discloses_cli_run(owner_registry,
     selection = DeterministicCandidateSelector().select(user_request, owner_registry)
     disclosed = {name for candidate in selection.candidates for name in candidate.capability_names}
     assert not selection.fallback_required, selection.reason
-    assert "cli_run" in disclosed
+    # Only the run: live 6 Dec 2026, with find, help and run disclosed the hub listed find and run in one step.
+    assert disclosed == {"cli_run"}
+
+
+def test_a_request_about_a_named_program_keeps_its_help_and_find(owner_registry):
+    selection = DeterministicCandidateSelector().select("How do I use jq?", owner_registry)
+    disclosed = {name for candidate in selection.candidates for name in candidate.capability_names}
+    assert not selection.fallback_required, selection.reason
+    assert {"cli_usage", "cli_run"} <= disclosed
 
 
 def test_without_the_owners_switch_a_program_name_discloses_no_cli_capability(production_registry):
