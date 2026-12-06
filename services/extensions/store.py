@@ -374,7 +374,13 @@ class ExtensionStore:
         previous = self._replaced_version(owner, replaces, purpose) if replaces else None
         digest = hashlib.sha256(text.encode()).hexdigest()
         metadata = {"name": name[:120], "source": source[:500], "license": license[:200]}
-        if previous and previous["sha256"] == digest and all(previous[key] == value for key, value in metadata.items()):
+        from services.extensions.retrieval import PASSAGE_CHUNKING, WINDOW_CHUNKING
+        # The same reference text cut into newer passages is a new version (its citations differ); anything else
+        # identical to the version it replaces is refused.
+        rechunked = purpose == "rag" and previous is not None and \
+            previous.get("chunking", WINDOW_CHUNKING) != PASSAGE_CHUNKING
+        if previous and previous["sha256"] == digest and not rechunked \
+                and all(previous[key] == value for key, value in metadata.items()):
             raise ValueError("This version is identical to the one it replaces")
         retired = {}
         if purpose == "training":
@@ -406,7 +412,6 @@ class ExtensionStore:
         if purpose == "rag":
             # New reference text is cut at paragraph and sentence boundaries; the
             # recorded chunking keeps every citation of this version stable.
-            from services.extensions.retrieval import PASSAGE_CHUNKING
             metadata["chunking"] = PASSAGE_CHUNKING
         record = {**metadata, "purpose": purpose, "sha256": digest, "state": "ready", "content": content,
                   "version": previous["version"] + 1 if previous else 1,
@@ -560,12 +565,13 @@ class ExtensionStore:
         Returns the dataset's rowid range: its passages take the next free block.
         """
         from services.retrieval.fts import PASSAGE_COLUMNS, FtsRecord, passage_row, passage_table_sql
-        from services.extensions.retrieval import passage_titles
+        from services.extensions.retrieval import WINDOW_CHUNKING, chunk_titles
         db.execute(passage_table_sql(table, "dataset_id UNINDEXED", "chunk UNINDEXED"))
         first = db.execute(f'SELECT COALESCE(MAX(rowid), 0) + 1 FROM "{table}"').fetchone()[0]
         chunks = _chunks(resource)
         # A passage is also found by the title of the page or section it came from.
-        for index, (text, title) in enumerate(zip(chunks, passage_titles(chunks)), 1):
+        titles = chunk_titles(resource["content"]["text"], chunks, resource.get("chunking", WINDOW_CHUNKING))
+        for index, (text, title) in enumerate(zip(chunks, titles), 1):
             db.execute(f'INSERT INTO "{table}"(rowid, dataset_id, chunk, {PASSAGE_COLUMNS}) '
                        "VALUES (?,?,?,?,?,?,?,?)",
                        (first + index - 1, resource["id"], index,

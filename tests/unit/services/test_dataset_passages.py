@@ -96,6 +96,100 @@ def test_a_section_of_a_crawled_page_is_found_by_the_page_title(tmp_path):
     assert [hit["content"] for hit in hits] == ["Handover\nThe weekly handover happens on Monday at 10:00."]
 
 
+GUARD_DOC = """===== docs/lua-plugins.md =====
+# Lua plugins
+
+Plugins are reviewed Lua files.
+
+## The change guard (`tool.change_guard`)
+
+Every change Janus proposes is judged by this one policy before it becomes an approval.
+
+The packaged policy's defaults:
+
+- deny by default: only the listed change tools; a new tool stays refused until it is listed;
+- at most 20 changes per account per hour;
+- a destructive change only with the owner's typed name;
+- Proxmox guests only in pool `janus` or tagged `janus-<role>`;
+
+## Codecs
+
+A codec turns a tool's output into text.
+"""
+
+
+def test_a_passage_carries_its_file_and_section_title_so_a_list_is_found_by_its_section(tmp_path):
+    """Live 6 Dec 2026: "what does the change guard check before a change runs?" missed the passage holding the
+    guard's rule list, because nothing in it named the guard; only "# Title" lines titled passages."""
+    from services.extensions.retrieval import chunk_titles
+
+    chunks = dataset_chunks(GUARD_DOC, PASSAGE_CHUNKING)
+    titles = dict(zip(chunks, chunk_titles(GUARD_DOC, chunks, PASSAGE_CHUNKING)))
+    # The rule list is one passage, with the lead-in that introduces it.
+    rules = next(chunk for chunk in chunks if "20 changes per account" in chunk)
+    assert rules.startswith("The packaged policy's defaults:") and "pool `janus`" in rules
+    assert titles[rules] == "Lua plugins: The change guard (`tool.change_guard`)"
+    codecs = next(chunk for chunk in chunks if "A codec turns" in chunk)
+    assert titles[codecs] == "Lua plugins: Codecs"
+    store = ExtensionStore(tmp_path)
+    row = store.dataset("alice", name="ai documentation", source="git:ai@abc", license="Owned", purpose="rag",
+                        reviewed=True, text=GUARD_DOC)
+    hits = store.search("alice", row["id"], "What rules does the change guard check?", limit=3)
+    assert any("20 changes per account" in hit["content"] for hit in hits)
+
+
+def test_a_new_file_starts_a_new_title_even_without_a_heading():
+    from services.extensions.retrieval import chunk_titles
+
+    text = "===== docs/a.md =====\n# Alpha\n\nAlpha body.\n\n===== docs/b.md =====\nBeta body without a heading.\n"
+    chunks = dataset_chunks(text, PASSAGE_CHUNKING)
+    assert chunk_titles(text, chunks, PASSAGE_CHUNKING) == ["Alpha", "docs/b.md"]
+
+
+def test_hard_wrapped_lines_a_lead_in_and_a_code_block_stay_together():
+    text = ("## Changing a rule\n\nTo change a rule, copy the plugin next to the machine profile, edit it, and\n"
+            "select it with its digest:\n\n```lua\nplugins = {\n\n  guard = \"x\"}\n```\n\n"
+            "The policy answers allowed, code\nand message, nothing else.\n")
+    chunks = dataset_chunks(text, PASSAGE_CHUNKING)
+    assert chunks == [
+        "## Changing a rule\n\nTo change a rule, copy the plugin next to the machine profile, edit it, and\n"
+        "select it with its digest:\n\n```lua\nplugins = {\n\n  guard = \"x\"}\n```",
+        "The policy answers allowed, code\nand message, nothing else.",
+    ]
+    assert "".join(chunks).replace("\n", "") == text.replace("\n", "")
+
+
+def test_a_short_line_after_a_finished_sentence_or_list_is_still_a_heading():
+    text = ("Restart the spooler when jobs stay pending.\nFirmware\nDownload the release.\n"
+            "- Clear stuck jobs\n- Check the queue\nWi-Fi network\nGuests use CORP-GUEST.")
+    assert dataset_chunks(text, PASSAGE_CHUNKING) == [
+        "Restart the spooler when jobs stay pending.", "Firmware\nDownload the release.\n- Clear stuck jobs\n"
+        "- Check the queue", "Wi-Fi network\nGuests use CORP-GUEST."]
+
+
+def test_a_dataset_admitted_with_passage_chunking_v1_keeps_its_passages(tmp_path):
+    """Citations of a dataset admitted before structured passages reopen exactly the text they named."""
+    from services.extensions.retrieval import PASSAGE_CHUNKING_V1
+
+    # A hard-wrapped list item: v1 took its short continuation line for a heading and cut the list there.
+    text = ("Defaults:\n\n- deny by default: only the listed change tools (every change tool Janus had on\n"
+            "  1 December 2026, including the image download added that\n  day); a new tool stays refused;\n"
+            "- at most 20 changes per account per hour;\n")
+    store = ExtensionStore(tmp_path)
+    row = store.dataset("alice", name="ai documentation", source="git:ai@abc", license="Owned", purpose="rag",
+                        reviewed=True, text=text)
+    assert len(dataset_chunks(text, PASSAGE_CHUNKING)) == 1
+    stored = store.get("alice", row["id"])
+    stored["chunking"] = PASSAGE_CHUNKING_V1
+    stored.pop("credential_configured")
+    with store.connect() as db:
+        import json
+        db.execute("UPDATE resource SET data=? WHERE owner=? AND id=?", (json.dumps(stored), "alice", row["id"]))
+    v1 = dataset_chunks(text, PASSAGE_CHUNKING_V1)
+    assert len(v1) == 2
+    assert store.resolve("alice", row["id"], 2, row["sha256"])["content"] == v1[1]
+
+
 def test_a_dataset_saved_before_passage_chunking_resolves_its_old_citations(tmp_path):
     store = ExtensionStore(tmp_path)
     text = "\n\n".join(SECTIONS)

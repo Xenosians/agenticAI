@@ -20,6 +20,7 @@ import re
 import subprocess
 
 from learning.evidence.sanitizer import sanitize_text
+from services.extensions.retrieval import PASSAGE_CHUNKING
 from services.extensions.store import sensitive_content
 
 MAX_FILE_BYTES = 200_000                # one document larger than this is left out
@@ -112,7 +113,10 @@ def refresh_repository_docs(repositories: dict[str, str], *, store, owner: str, 
             continue
         digest = hashlib.sha256(docs.text.encode()).hexdigest()
         previous = store.repository_docs_dataset(owner, key)
-        if previous is not None and previous.get("sha256") == digest:
+        # Unchanged docs already cut into the current passages are left alone; the same docs cut the older way are
+        # saved again so they are searched by their sections (structured passages, 6 Dec 2026).
+        if previous is not None and previous.get("sha256") == digest \
+                and previous.get("chunking", PASSAGE_CHUNKING) == PASSAGE_CHUNKING:
             outcomes[key] = "unchanged"
             continue
         try:

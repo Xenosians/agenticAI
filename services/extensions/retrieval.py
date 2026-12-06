@@ -159,7 +159,10 @@ def citation_locator(
 # How a dataset's text is cut into citable chunks. A dataset records the
 # chunking it was admitted with, so its citations always reopen the same text.
 WINDOW_CHUNKING = "window-2000.v1"
-PASSAGE_CHUNKING = "passage-1200.v1"
+# Datasets admitted between passage chunking and structured passages (before 6 Dec 2026) keep v1.
+PASSAGE_CHUNKING_V1 = "passage-1200.v1"
+# New datasets: structured passages (``_structured_passages``), found by their page and section titles.
+PASSAGE_CHUNKING = "passage-1200.v2"
 PASSAGE_CHARS = 1200
 # A heading is a short line that does not end a sentence: a title, a question
 # or a lead-in ending in a colon. It starts a passage and stays with the text
@@ -187,9 +190,23 @@ def dataset_chunks(
                 1800,
             )
         ]
-    if chunking == PASSAGE_CHUNKING:
+    if chunking == PASSAGE_CHUNKING_V1:
         return _passages(text)
+    if chunking == PASSAGE_CHUNKING:
+        return _structured_passages(text)[0]
     raise ValueError("Unknown dataset chunking")
+
+
+def chunk_titles(
+    text: str,
+    chunks: list[str],
+    chunking: str = WINDOW_CHUNKING,
+) -> list[str]:
+    """The title each chunk is also found by: for structured passages, its page and section headings (or its file);
+    for older chunkings, the nearest "# Title" line at or before it."""
+    if chunking == PASSAGE_CHUNKING:
+        return _structured_passages(text)[1]
+    return passage_titles(chunks)
 
 
 def _passages(text: str) -> list[str]:
@@ -241,6 +258,112 @@ def _passages(text: str) -> list[str]:
         has_body = has_body or not heading
     close()
     return passages
+
+
+# ---- structured passages (passage-1200.v2) ----------------------------------------------------------------------
+# Live 6 Dec 2026: v1 treated every short line without a closing full stop as a heading, so a hard-wrapped
+# Markdown paragraph or list ("...every change tool Janus had on" / "1 December 2026, including...") was cut
+# into fragments, and the change guard's rule list was spread over three passages none of which named the
+# guard. v2 keeps a block's wrapped lines together, keeps a lead-in ending in a colon with what it introduces
+# (a list, a code block), keeps a fenced code block whole, starts a new title at each repository file
+# ("===== path =====") and gives each passage its page and section headings as its title.
+MID_BLOCK_HEADING_CHARS = 60
+_SENTENCE_END = (".", "!", "?", ":")
+_FILE_MARK = re.compile(r"=====[ \t]+(.+?)[ \t]+=====")
+_MARKDOWN_HEADING = re.compile(r"(#{1,6})[ \t]+(.+)")
+_FENCE = ("```", "~~~")
+TITLE_CHARS = 200
+
+
+def _ends_sentence(line: str) -> bool:
+    return line.rstrip(")\"'*_`]").endswith(_SENTENCE_END)
+
+
+def _structured_passages(text: str) -> tuple[list[str], list[str]]:
+    """Passages (exact spans of the text, at most PASSAGE_CHARS each, nothing lost) and their titles.
+
+    A heading is a Markdown heading, a repository file marker, or a short line without a closing full stop at
+    the start of a block. Inside a block a short line is a heading only after a finished sentence or list
+    (hard-wrapped lines are continuations). A blank line ends a passage unless the text before it ends in a
+    colon; inside a fenced code block nothing is a heading and blank lines do not end the passage.
+    """
+    passages: list[str] = []
+    titles: list[str] = []
+    start = end = None
+    has_body = False
+    document = page = ""
+    sections: list[tuple[int, str]] = []
+    previous: tuple[str, str, bool] | None = None      # (heading|body, line, indented) earlier in this block
+    in_list = fenced = False
+
+    def close():
+        nonlocal start, end, has_body
+        if start is not None:
+            passages.append(text[start:end])
+            parts = [page or document, " / ".join(heading for _, heading in sections)]
+            titles.append(": ".join(part for part in parts if part)[:TITLE_CHARS])
+        start = end = None
+        has_body = False
+
+    position = 0
+    for line in text.split("\n"):
+        line_start, line_end = position, position + len(line)
+        position = line_end + 1
+        stripped = line.strip()
+        if not stripped:
+            lead_in = previous is not None and previous[0] == "body" and previous[1].endswith(":")
+            if has_body and not fenced and not lead_in:
+                close()
+            if not fenced:
+                previous, in_list = None, False
+            continue
+        indented = len(line) - len(line.lstrip()) >= 2
+        line_start += len(line) - len(line.lstrip())
+        line_end -= len(line) - len(line.rstrip())
+        file_mark = _FILE_MARK.fullmatch(stripped)
+        markdown = None if fenced else _MARKDOWN_HEADING.fullmatch(stripped)
+        listed = bool(_LIST_ITEM.match(stripped))
+        if file_mark:
+            heading, fenced = True, False
+        elif fenced or stripped.startswith(_FENCE):
+            heading = False
+        elif markdown:
+            heading = True
+        else:
+            heading = (len(stripped) <= HEADING_CHARS and not stripped.endswith(BODY_LINE_ENDINGS)
+                       and not listed)
+            if heading and previous is not None and previous[0] == "body":
+                ended_list = in_list and not indented
+                heading = len(stripped) <= MID_BLOCK_HEADING_CHARS and (_ends_sentence(previous[1]) or ended_list)
+        if heading and has_body:
+            close()
+        if file_mark:
+            document, page, sections = file_mark.group(1), "", []
+        elif markdown:
+            level, name = len(markdown.group(1)), markdown.group(2).strip().rstrip("#").strip()
+            if level == 1:
+                page, sections = name, []
+            else:
+                sections = [entry for entry in sections if entry[0] < level] + [(level, name)]
+        if start is not None and line_end - start > PASSAGE_CHARS:
+            close()
+        if line_end - line_start > PASSAGE_CHARS:
+            close()
+            for piece_start, piece_end in _bounded_spans(text, line_start, line_end):
+                start, end, has_body = piece_start, piece_end, True
+                close()
+            previous = ("body", stripped, indented)
+            continue
+        if not file_mark and stripped.startswith(_FENCE):
+            fenced = not fenced
+        if start is None:
+            start = line_start
+        end = line_end
+        has_body = has_body or not heading
+        previous = ("heading" if heading else "body", stripped, indented)
+        in_list = listed or (in_list and indented and not heading)
+    close()
+    return passages, titles
 
 
 _PAGE_TITLE = re.compile(r"\A#{1,6}[ 	]+(.+)")

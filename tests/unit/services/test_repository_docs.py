@@ -143,3 +143,26 @@ def test_the_real_store_keeps_one_current_dataset_per_repository_and_searches_it
     assert refresh_repository_docs({"ai": str(repo)}, store=store, owner="owner-1") == {"ai": "saved"}
     newest = store.repository_docs_dataset("owner-1", "ai")
     assert newest["version"] == 2 and newest["previous_id"] == current["id"]
+
+
+def test_unchanged_docs_cut_the_older_way_are_saved_again_as_structured_passages(repo, tmp_path):
+    """Live 6 Dec 2026: the docs were first saved with passage chunking v1, which cut hard-wrapped lists apart; the
+    next refresh re-saves the same text as a new version with the current chunking, once."""
+    import json
+
+    from services.extensions.retrieval import PASSAGE_CHUNKING, PASSAGE_CHUNKING_V1
+    from services.extensions.store import ExtensionStore
+
+    store = ExtensionStore(tmp_path / "store")
+    assert refresh_repository_docs({"ai": str(repo)}, store=store, owner="owner-1") == {"ai": "saved"}
+    first = store.repository_docs_dataset("owner-1", "ai")
+    stored = store.get("owner-1", first["id"])
+    stored["chunking"] = PASSAGE_CHUNKING_V1
+    stored.pop("credential_configured")
+    with store.connect() as db:
+        db.execute("UPDATE resource SET data=? WHERE owner=? AND id=?", (json.dumps(stored), "owner-1", first["id"]))
+    assert refresh_repository_docs({"ai": str(repo)}, store=store, owner="owner-1") == {"ai": "saved"}
+    newest = store.repository_docs_dataset("owner-1", "ai")
+    assert newest["chunking"] == PASSAGE_CHUNKING and newest["previous_id"] == first["id"]
+    assert newest["sha256"] == first["sha256"]
+    assert refresh_repository_docs({"ai": str(repo)}, store=store, owner="owner-1") == {"ai": "unchanged"}
