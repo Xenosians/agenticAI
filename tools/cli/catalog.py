@@ -94,6 +94,11 @@ CLI_TOOLS = {
         "policy_resolver":
             evaluate_run_policy,
 
+        # The policy above decides per call whether a run is a read: a plan that calls it a read takes "mutation",
+        # its only valid effect (subagents/core/orchestration/plan_format.py _per_call_effect).
+        "read_decided_per_call":
+            True,
+
         # Selector evidence only, read where a request names a program ("use jq", "with bc"; candidate_selector
         # _named_program): live 6 Dec 2026, "Use jq to ..." named no catalog word and routing fell back. The trusted
         # read list's program names plus common archive and conversion programs; a name here grants nothing, every

@@ -82,6 +82,33 @@ def test_any_other_unescaped_quote_stays_malformed(response):
         parse_routing_plan(response)
 
 
+def _one_step(agent, tools, effect):
+    return json.dumps({"delegations": [{"agent": agent, "instructions": "x", "intent": {
+        "summary": "x", "effect": effect, "allowed_tools": tools, "forbidden_tools": [], "allowed_arguments": {},
+        "forbidden_arguments": {}, "max_tool_calls": 1, "clarification_required": False}}]})
+
+
+def test_a_capability_whose_policy_decides_each_call_takes_its_only_valid_effect():
+    """Live 6 Dec 2026: "Use jq to get the name field from ..." reached cli_run alone, but the hub wrote effect
+    "read" (the job reads like a read); the contract refused and the repair returned broken JSON. cli_run's trusted
+    effect is "mutation" and its per-call policy decides approval (a trusted read runs without one), so "mutation"
+    is the only valid intent effect and the repair grants nothing."""
+    from tools.registry import get_tool
+
+    plan, repairs = parse_routing_plan(_one_step("cli-specialist", ["cli_run"], "read"), get_tool)
+    assert plan["delegations"][0]["intent"]["effect"] == "mutation"
+    assert "per_call_effect" in repairs
+
+
+@pytest.mark.parametrize("tools", [["ticket_create"], ["unlock_user"], ["cli_run", "cli_lookup"]])
+def test_any_other_effect_mismatch_is_left_to_the_contract(tools):
+    from tools.registry import get_tool
+
+    plan, repairs = parse_routing_plan(_one_step("x", tools, "read"), get_tool)
+    assert plan["delegations"][0]["intent"]["effect"] == "read"
+    assert "per_call_effect" not in repairs
+
+
 def test_a_valid_complete_plan_is_parsed_without_any_repair():
     plan = '{"delegations":[]}'
     assert parse_routing_plan(plan) == ({"delegations": []}, ())

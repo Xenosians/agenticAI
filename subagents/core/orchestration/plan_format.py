@@ -16,6 +16,9 @@ A second one (`argument_fit`): a read intent naming several reads keeps the one 
 every argument the intent bound, when exactly one does. The bound names and values are unchanged and are still
 checked against the message; with nothing bound, or two reads that fit, nothing is narrowed.
 
+A third (`per_call_effect`): a read intent naming only a capability whose own policy decides read or change per call
+(trusted `read_decided_per_call`, cli_run) takes "mutation", its only valid effect; the policy still decides.
+
 Recorded by the QA user (6 Dec 2026): the list of delegations closed before its last object ("}]}]"), and a
 one-value argument list written inside a string without escaping its quotes ('"group":"["vpn"]"'). Both have one
 possible result: the closers are put in the only valid order when there are enough of them, and the unescaped list
@@ -229,6 +232,36 @@ def _argument_fit(plan: Any, tool_lookup: Callable[[str], dict | None] | None) -
     return narrowed
 
 
+def _per_call_effect(plan: Any, tool_lookup: Callable[[str], dict | None] | None) -> list[str]:
+    """A read intent whose one capability decides read or change per call takes "mutation" (live 6 Dec 2026).
+
+    "Use jq to get the name field" reached cli_run alone, but the hub wrote effect "read": the job reads like a read.
+    cli_run's trusted effect is "mutation" and its own policy decides per call whether a run needs approval (a trusted
+    read runs without one). "mutation" is then the only valid intent effect, and the stricter one: nothing runs early
+    and the policy still decides. Only a capability declaring ``read_decided_per_call`` in trusted metadata, alone in
+    its intent, is changed; any other effect mismatch stays for the contract to refuse.
+    """
+    if tool_lookup is None:
+        return []
+    changed: list[str] = []
+    delegations = plan.get("delegations") if isinstance(plan, dict) else None
+    for delegation in delegations if isinstance(delegations, list) else ():
+        intent = delegation.get("intent") if isinstance(delegation, dict) else None
+        if not isinstance(intent, dict) or intent.get("clarification_required") is True:
+            continue
+        tools, effect = intent.get("allowed_tools"), intent.get("effect")
+        if (not isinstance(tools, list) or len(tools) != 1 or not isinstance(tools[0], str)
+                or not isinstance(effect, str) or effect.strip().lower() != "read"):
+            continue
+        record = tool_lookup(tools[0])
+        if (not isinstance(record, dict) or record.get("read_decided_per_call") is not True
+                or not isinstance(record.get("risk"), str) or record["risk"].strip().lower() == "read"):
+            continue
+        intent["effect"] = "mutation"
+        changed.append("per_call_effect")
+    return changed
+
+
 def parse_routing_plan(response: str, tool_lookup: Callable[[str], dict | None] | None = None,
                        ) -> tuple[Any, tuple[str, ...]]:
     """Parse a Hub routing response; return the plan and the format repairs made.
@@ -264,4 +297,5 @@ def parse_routing_plan(response: str, tool_lookup: Callable[[str], dict | None] 
     repairs.extend(_argument_lists(plan))
     repairs.extend(_companion_reads(plan, tool_lookup))
     repairs.extend(_argument_fit(plan, tool_lookup))
+    repairs.extend(_per_call_effect(plan, tool_lookup))
     return plan, tuple(dict.fromkeys(repairs))
