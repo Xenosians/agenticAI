@@ -2009,6 +2009,34 @@ def _approval_result_error(
     return None
 
 
+def _with_tool_answer(
+    approval: dict[str, object],
+    execution_result: dict[str, object] | None,
+) -> dict[str, object] | None:
+    """A succeeded change's result with its tool's own answer for the chat (6 Dec 2026).
+
+    Phoenix writes ``result.answer`` into the conversation; without it every
+    approved change read "Approved action executed successfully." whatever the
+    tool returned. The durable evidence is never changed: the answer is added
+    to a copy, and a tool without a formatter, or one that cannot read the
+    result, leaves the answer to Phoenix.
+    """
+    if not isinstance(execution_result, dict) or "answer" in execution_result:
+        return execution_result
+    from tools.registry import get_tool
+    tool = get_tool(str(approval.get("tool") or "")) or {}
+    formatter = tool.get("result_formatter")
+    if formatter is None:
+        return execution_result
+    try:
+        answer = formatter(execution_result)
+    except Exception:
+        return execution_result
+    if not isinstance(answer, str) or not answer.strip():
+        return execution_result
+    return {**execution_result, "answer": answer.strip()}
+
+
 def build_approval_protocol_payload(
     approval_id: str,
     approval_result: dict[str, object],
@@ -2050,6 +2078,8 @@ def build_approval_protocol_payload(
         raise ValueError(
             "Approval execution result must be an object or null."
         )
+    if execution_status == "succeeded":
+        execution_result = _with_tool_answer(approval, execution_result)
 
     error = _approval_result_error(approval_result)
     if execution_status == "failed" and error is None:

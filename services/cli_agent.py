@@ -195,16 +195,18 @@ def run(program: str, args: list[str] | None = None, stdin: str | None = None,
         return _refusal("error", "sandbox_unavailable", "bubblewrap is not installed; nothing was run.")
     started = time.monotonic()
     try:
-        completed = subprocess.run(_sandbox_command(path, args), input=stdin or "", capture_output=True, text=True,
-                                   errors="replace", timeout=timeout_seconds, shell=False, check=False,
+        completed = subprocess.run(_sandbox_command(path, args), input=(stdin or "").encode("utf-8"),
+                                   capture_output=True, timeout=timeout_seconds, shell=False, check=False,
                                    preexec_fn=_limits, env={"PATH": "/usr/bin:/bin"})
     except subprocess.TimeoutExpired:
         return {**_refusal("timeout", "timeout", f"'{program}' did not finish within {timeout_seconds} s."),
                 "program": program, "args": args}
     except OSError as error:
         return _refusal("error", "launch_failed", f"The sandbox could not start: {error.strerror or error}.")
-    stdout, cut_out = _bounded(completed.stdout)
-    stderr, cut_err = _bounded(completed.stderr)
+    # Binary output (an archive, an image) is reported by its size; as text it would only be garbled bytes.
+    binary = _is_binary(completed.stdout)
+    stdout, cut_out = _bounded("" if binary else completed.stdout.decode("utf-8", errors="replace"))
+    stderr, cut_err = _bounded(completed.stderr.decode("utf-8", errors="replace"))
     parsed = None
     if not cut_out and stdout.strip()[:1] in ("{", "["):
         try:
@@ -213,8 +215,23 @@ def run(program: str, args: list[str] | None = None, stdin: str | None = None,
             parsed = None
     return {"ok": completed.returncode == 0, "status": "success" if completed.returncode == 0 else "error",
             "program": program, "args": args, "exit_code": completed.returncode, "stdout": stdout, "stderr": stderr,
-            "json": parsed, "truncated": cut_out or cut_err, "sandbox": "bwrap",
+            "json": parsed, "truncated": cut_out or cut_err, "binary_output": binary,
+            "stdout_bytes": len(completed.stdout), "sandbox": "bwrap",
             "duration_ms": int((time.monotonic() - started) * 1000)}
+
+
+def _is_binary(data: bytes) -> bool:
+    """Output that is not UTF-8 text, or that carries NUL or other control bytes text does not use."""
+    if not data:
+        return False
+    if b"\x00" in data:
+        return True
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    controls = sum(1 for char in text if ord(char) < 32 and char not in "\n\r\t\f\b\x1b")
+    return controls > max(2, len(text) // 100)
 
 
 def _words(text: str) -> set[str]:

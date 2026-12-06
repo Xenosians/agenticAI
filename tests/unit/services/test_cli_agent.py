@@ -101,6 +101,24 @@ def test_a_run_that_writes_too_much_or_too_long_is_stopped(enabled):
 
 
 @needs_sandbox
+def test_binary_output_is_reported_by_size_instead_of_as_garbled_text(enabled):
+    result = cli_agent.run("gzip", ["-c"], stdin="hello world")
+    assert result["ok"] is True and result["exit_code"] == 0
+    assert result["binary_output"] is True and result["stdout"] == ""
+    assert 20 < result["stdout_bytes"] < 60
+    text = cli_agent.run("date", ["-u", "+%Y"])
+    assert text["binary_output"] is False and text["stdout_bytes"] == len(text["stdout"].encode())
+
+
+def test_a_binary_run_reads_back_as_its_size():
+    from tools.cli.presentation import format_cli_run_result
+
+    text = format_cli_run_result({"ok": True, "program": "gzip", "exit_code": 0, "stdout": "", "stderr": "",
+                                  "binary_output": True, "stdout_bytes": 31})
+    assert text == "gzip ran (exit code 0).\nIt wrote 31 bytes of binary output, not shown as text."
+
+
+@needs_sandbox
 def test_output_is_capped(enabled):
     result = cli_agent.run("python3", ["-c", "print('x' * 100000)"])
     assert result["ok"] is True and len(result["stdout"]) <= cli_agent.MAX_OUTPUT_CHARS + 40

@@ -40,6 +40,8 @@ class CliRunResult(BaseModel):
     stderr: str | None = None
     json_output: Any = None
     truncated: bool | None = None
+    binary_output: bool | None = None
+    stdout_bytes: int | None = None
     sandbox: str | None = None
     duration_ms: int | None = None
     error_code: str | None = None

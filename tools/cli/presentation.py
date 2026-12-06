@@ -36,11 +36,14 @@ def format_cli_run_result(result: dict[str, Any]) -> str:
     stdout = (result.get("stdout") or "").rstrip()
     stderr = (result.get("stderr") or "").rstrip()
     parts = [f"{program} exited with code {code}." if code not in (None, 0) else f"{program} ran (exit code 0)."]
+    binary = result.get("binary_output") is True
+    if binary:
+        parts.append(f"It wrote {result.get('stdout_bytes')} bytes of binary output, not shown as text.")
     if stdout:
         parts.append("Output:\n" + stdout)
     if stderr and (code not in (None, 0) or not stdout):
         parts.append("Error output:\n" + stderr)
-    if not stdout and not stderr:
+    if not stdout and not stderr and not binary:
         parts.append("It printed nothing.")
     if result.get("truncated"):
         parts.append("(Output was cut to the size limit.)")
