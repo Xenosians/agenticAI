@@ -15,6 +15,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from config import Settings
+from learning.evaluation.boundary import is_boundary_case
+from learning.evaluation.config_specialist_gate import score_case
 from learning.evaluation.specialist_model import (
     SpecialistModelCaseResult,
     finalize_specialist_model_report,
@@ -247,38 +249,7 @@ async def run(args) -> int:
                 - started
             )
 
-            observed_tool = None
-            observed_arguments = None
-            parse_error = None
-            passed = False
-
-            try:
-                calls = parse_tool_calls(raw)
-
-                if len(calls) != 1:
-                    parse_error = (
-                        "expected exactly one tool call; "
-                        f"got {len(calls)}"
-                    )
-
-                else:
-                    call = calls[0]
-                    observed_tool = call["name"]
-                    observed_arguments = call["arguments"]
-
-                    passed = (
-                        observed_tool == case.expected_tool
-                        and arguments_match(
-                            expected=case.expected_arguments,
-                            observed=observed_arguments,
-                            allowed_extra_arguments=(
-                                case.allowed_extra_arguments
-                            ),
-                        )
-                    )
-
-            except Exception as exc:
-                parse_error = str(exc)
+            passed, observed_tool, observed_arguments, parse_error = score_case(agent, case, raw)
 
             results.append(
                 SpecialistModelCaseResult(
@@ -293,6 +264,7 @@ async def run(args) -> int:
                     passed=passed,
                     duration_seconds=duration,
                     execution_provenance=provenance,
+                    boundary=is_boundary_case(case),
                 )
             )
 
