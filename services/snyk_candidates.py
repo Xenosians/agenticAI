@@ -8,7 +8,8 @@ Owner-only, inside the CI pass's existing lease, after a repository's own suite 
    package the repository pins directly, to a plain version newer than the installed one, worst severity first, not
    proven in the last week. The triage is usually of an earlier commit (it runs while idle, after the scan); the
    proof is of the commit the CI just tested;
-2. the VM installs exactly that version into the suite's own venv and runs the same chunked suite; on exit it puts
+2. the VM bumps the checkout's exact pins of the package (what the pin-bump commit would change), installs exactly
+   that version into the suite's own venv and runs the same chunked suite; on exit it puts the files back, puts
    the package back at its exact previous version, reruns the suite's own install lines and reports how many
    installed packages still differ from before (``candidate_script``). A venv already at or above the version
    needs no proof;
@@ -35,6 +36,10 @@ from services.snyk_summary import SEVERITIES
 CANDIDATE_TIMEOUT_SECONDS = 3600
 MAX_FAILURE_LINES = 30
 RETRY_SECONDS = 7 * 24 * 3600          # a proven (or failed) candidate is not run again within a week
+# 2: the checkout's exact pins of the package are bumped too, so the proof tests what would be committed (live 6 Dec
+# 2026: pydantic 2.14.2 failed only on a test comparing requirements-control.txt's exact pin with the installed one).
+# A failure recorded by an earlier proof is tried again; a pass stands.
+PROOF_VERSION = 2
 NOT_NEEDED_EXIT = 4                    # the venv already holds the version or a newer one
 INSTALL_FAILED_EXIT = 3
 _PACKAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}")
@@ -84,6 +89,31 @@ def choose_candidate(plan: list[dict], pins: dict[str, str], *, tested: set[tupl
     return min(choices, key=lambda item: item[:2])[2] if choices else None
 
 
+def _version_pattern(version: str) -> str:
+    return version.replace(".", "\\.")
+
+
+def pin_bump_script(candidate: dict) -> str:
+    """Bash, run in the checkout, that bumps every exact pin of the package at its installed version to the fixed
+    version in the requirement and constraint files, and prints which files changed. Extras and comments are kept;
+    ranges, other versions, other packages and longer names sharing the prefix stay. No value comes from a model."""
+    package, installed, target = candidate["package"], candidate["from"], candidate["to"]
+    if not (_PACKAGE.fullmatch(package) and _VERSION.fullmatch(installed) and _VERSION.fullmatch(target)):
+        raise ValueError("a candidate is one plain package name and plain versions")
+    name = re.sub(r"[-_.]", "[-_.]", package)          # pip names compare case-insensitively, - _ . alike
+    expression = (f"s/^([[:space:]]*{name}(\\[[^]]*\\])?[[:space:]]*)==[[:space:]]*{_version_pattern(installed)}"
+                  f"([[:space:]]*(#.*)?)$/\\1=={target}\\3/I")
+    return f"""janus_bumped=""
+for f in $(ls -1 requirements* 2>/dev/null | LC_ALL=C sort); do
+  case "$f" in *.txt|*.constraints) ;; *) continue ;; esac
+  cp "$f" "$f.janus-before" && sed -i -E '{expression}' "$f"
+  cmp -s "$f" "$f.janus-before" || janus_bumped="$janus_bumped $f"
+  rm -f "$f.janus-before"
+done
+echo "pins bumped:${{janus_bumped:- none}}"
+"""
+
+
 def candidate_script(repository, candidate: dict) -> str:
     """The fixed bash that proves one candidate in the suite's checkout; no value in it comes from a model."""
     requirements = _REQUIREMENTS.get(repository.suite)
@@ -111,13 +141,14 @@ echo "before: {package} $before"
 if .venv/bin/python -c {at_least} "$before" '{target}'; then echo "{package} $before is already at or above {target}"; rm -f "$frozen"; exit {NOT_NEEDED_EXIT}; fi
 restore() {{
   echo "{_RESTORE}"
+  git checkout -q -- 'requirements*' 2>/dev/null || true
   if [ "$before" = none ]; then {_INSTALL.replace(" install -q", " uninstall -q")} '{package}' >/dev/null 2>&1; else {_INSTALL} "{package}==$before" >/dev/null 2>&1; fi
   {reinstall}
   echo "venv differences after restore: $(uv pip freeze --python .venv/bin/python 2>/dev/null | diff - "$frozen" | grep -c '^[<>]')"
   rm -f "$frozen"
 }}
 trap restore EXIT
-{_INSTALL} '{package}=={target}' 2>&1 | tail -n 8 || {{ echo "the candidate {package}=={target} could not be installed"; exit {INSTALL_FAILED_EXIT}; }}
+{pin_bump_script(candidate)}{_INSTALL} '{package}=={target}' 2>&1 | tail -n 8 || {{ echo "the candidate {package}=={target} could not be installed"; exit {INSTALL_FAILED_EXIT}; }}
 echo "installed: $({version})"
 {ai_chunked_pytest(AI_CHUNK_FILES)}"""
 
@@ -187,7 +218,8 @@ class SnykCandidates:
         state = self._load(repository.key)
         now = self.clock()
         tested = {(run.get("package"), run.get("to")) for run in state.get("runs") or []
-                  if run.get("outcome") in {"passed", "failed", "not_needed"}
+                  if (run.get("outcome") in {"passed", "not_needed"}
+                      or (run.get("outcome") == "failed" and run.get("proof", 1) >= PROOF_VERSION))
                   and now - (_seconds(run.get("finished_at")) or 0) < RETRY_SECONDS}
         candidate = choose_candidate(plan, self.pins(repository), tested=tested)
         if candidate is None:
@@ -215,10 +247,13 @@ class SnykCandidates:
             return {**candidate, "sha": sha, "outcome": "error", "exit": code,
                     "failures": ["the ci-build VM stopped answering"] if code == 255 else lines[-5:]}
         differences = re.findall(r"venv differences after restore: (\d+)", text)
+        bumped = re.findall(r"^pins bumped:(.*)$", text, flags=re.MULTILINE)
         run = {**candidate, "sha": sha, "outcome": outcome, "failures": failures[-MAX_FAILURE_LINES:],
-               "finished_at": _stamp(now)}
+               "finished_at": _stamp(now), "proof": PROOF_VERSION}
         if differences:
             run["restore_differences"] = int(differences[-1])
+        if bumped:
+            run["pins_bumped"] = [name for name in bumped[-1].split() if name != "none"]
         runs = [item for item in state.get("runs") or []
                 if not (item.get("package") == candidate["package"] and item.get("to") == candidate["to"])]
         self._save(repository.key, {"runs": (runs + [run])[-50:]})
@@ -227,6 +262,8 @@ class SnykCandidates:
         subject = f"{repository.key} {candidate['package']} {candidate['from']} -> {candidate['to']}"
         restored = ("" if not run.get("restore_differences") else
                     f"; {run['restore_differences']} venv lines still differ after the restore")
+        if run.get("pins_bumped"):
+            restored = f" (exact pins in {', '.join(run['pins_bumped'])})" + restored
         self.ledger.record(f"snyk_candidate_{outcome}", subject=subject,
                            reason=(f"the full suite passed on the ci-build VM at {sha[:12]} with "
                                    f"{candidate['package']}=={candidate['to']}; ready for a pin bump{restored}"

@@ -9,7 +9,8 @@ import pytest
 
 from learning.continual.automation.ledger import AutomationLedger
 from services.ci_runner import CiRunner, Repository
-from services.snyk_candidates import SnykCandidates, candidate_script, choose_candidate, requirement_lines
+from services.snyk_candidates import (SnykCandidates, candidate_script, choose_candidate, pin_bump_script,
+                                      requirement_lines)
 
 AI = Repository(key="ai", name="Xenosians/agenticAI", suite="ai")
 BE = Repository(key="backend", name="Xenosians/agenticBackend", suite="backend")
@@ -97,6 +98,35 @@ def test_the_pins_are_the_packages_a_requirement_file_names_not_its_options_or_c
                                        "pydantic": "pydantic[email]==2.13.5"}
 
 
+def test_exact_pins_of_the_package_are_bumped_in_the_checkout_and_nothing_else(tmp_path):
+    """Live 6 Dec 2026: pydantic 2.14.2 failed its proof only because requirements-control.txt pins pydantic==2.13.5
+    exactly and a test checks that pin against the installed version. The proof now tests what would be committed:
+    every exact pin of the package bumped (extras kept); a range, a longer name sharing the prefix and other
+    packages stay as they are."""
+    import subprocess
+
+    (tmp_path / "requirements-control.txt").write_text("pydantic==2.13.5\nwebsockets==16.0\n", encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text("pydantic>=2\npydantic-settings==2.13.5\npydantic[email]==2.13.5  # x\n",
+                                               encoding="utf-8")
+    (tmp_path / "requirements-container.constraints").write_text("pydantic==2.13.5\n", encoding="utf-8")
+    script = pin_bump_script({"package": "pydantic", "from": "2.13.5", "to": "2.14.2"})
+    done = subprocess.run(["bash", "-c", script], cwd=tmp_path, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert (tmp_path / "requirements-control.txt").read_text() == "pydantic==2.14.2\nwebsockets==16.0\n"
+    assert (tmp_path / "requirements.txt").read_text() == (
+        "pydantic>=2\npydantic-settings==2.13.5\npydantic[email]==2.14.2  # x\n")
+    assert (tmp_path / "requirements-container.constraints").read_text() == "pydantic==2.14.2\n"
+    assert "pins bumped: requirements-container.constraints requirements-control.txt requirements.txt" in done.stdout
+
+
+def test_the_bumped_pins_are_put_back_when_the_run_ends():
+    script = candidate_script(AI, {"package": "pydantic", "from": "2.13.5", "to": "2.14.2"})
+    restore = script[script.index("restore() {"):script.index("trap restore EXIT")]
+    assert "git checkout -q -- 'requirements*'" in restore
+    assert restore.index("git checkout") < restore.index("pydantic==$before")       # files first, then the venv
+    assert script.index("trap restore EXIT") < script.index("pins bumped") < script.index("'pydantic==2.14.2'")
+
+
 # ---- one run: recorded, ledgered, never repeated -----------------------------------------------------------------
 
 class Vm:
@@ -137,6 +167,27 @@ def test_a_passing_candidate_is_recorded_as_ready_to_upgrade(candidates, clock):
     assert proof.run(Vm(), AI, "c" * 40) is None
     clock[0] += 8 * 24 * 3600
     assert proof.run(Vm(), AI, "d" * 40)["package"] == "pypdf"                # a week later: proven again
+
+
+def test_a_failure_from_the_earlier_proof_method_is_tried_again_and_a_pass_is_kept(tmp_path, clock):
+    """Runs recorded before exact pins were bumped (no "proof" field): their failures may be the method's, so they
+    are proven again; their passes stand."""
+    import json
+
+    ledger = AutomationLedger(tmp_path / "automation")
+    folder = triage_file(tmp_path)
+    (folder / "candidates").mkdir()
+    stamp = "2026-12-06T06:39:29Z"
+    (folder / "candidates" / "ai.json").write_text(json.dumps({"runs": [
+        {"package": "pypdf", "from": "6.21.4", "to": "7.1.1", "sha": SHA, "outcome": "passed", "finished_at": stamp},
+        {"package": "pydantic", "from": "2.13.5", "to": "2.14.2", "sha": SHA, "outcome": "failed",
+         "finished_at": stamp}]}), encoding="utf-8")
+    from datetime import datetime, timezone
+
+    clock[0] = datetime(2026, 12, 6, 8, 0, tzinfo=timezone.utc).timestamp()
+    proof = SnykCandidates(folder, ledger=ledger, pins=lambda r: PINS, clock=lambda: clock[0])
+    run = proof.run(Vm(), AI, "c" * 40)
+    assert run["package"] == "pydantic" and run["proof"] == 2
 
 
 def test_a_failing_candidate_keeps_its_failure_lines_and_is_not_ready(candidates):
