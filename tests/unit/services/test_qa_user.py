@@ -57,6 +57,140 @@ def test_cross_feature_cases_join_two_reads_of_different_specialists(registry):
     assert pairs == cross_feature_cases(singles, registry, limit=12, seed="qa-test")  # deterministic
 
 
+# ---- slice 2: permutations of the tools times user ambiguity (owner, 6 Dec 2026: "qa run on multiple self logic use
+# case with like permutation of all tools, added with like user ambiguity factors") ---------------------------------
+
+def test_read_and_change_pairs_join_specialists_in_both_orders_and_never_two_changes(registry):
+    singles = catalog_cases(ROOT / "learning/config/specialists", registry)
+    pairs = qa_user.mixed_pair_cases(singles, registry, limit=10, seed="qa-test")
+    assert 2 <= len(pairs) <= 10
+    kinds = {case.request: [single.kind for single in singles if single.expected[0] in case.expected]
+             for case in pairs}
+    orders = set()
+    for case in pairs:
+        assert case.kind == "independent" and case.source == "read_change" and len(case.expected) == 2
+        effects = [next(s.kind for s in singles if s.expected == [tool]) for tool in case.expected]
+        assert sorted(effects) == ["mutation", "read"]                    # one read, one change: never two changes
+        owners = [{agent.name for agent in registry.list_agents() if tool in agent.tools} for tool in case.expected]
+        assert not owners[0] & owners[1]
+        orders.add(tuple(effects))
+    assert orders == {("read", "mutation"), ("mutation", "read")}       # both orders
+    assert pairs == qa_user.mixed_pair_cases(singles, registry, limit=10, seed="qa-test")
+    assert kinds
+
+
+def _single(request, tool="check_access", kind="read"):
+    return QaCase(request=request, expected=[tool], kind=kind, source="catalog", origin="access:x")
+
+
+def test_ambiguity_variants_keep_the_capability_and_never_touch_a_value_the_user_named():
+    case = _single("Does jdoe currently have VPN access?")
+    variants = qa_user.ambiguity_variants(case, named=["jdoe", "VPN"], seed="qa-test")
+    by_factor = {variant.source: variant for variant in variants}
+    assert set(by_factor) == {"lower_case", "polite", "typo", "synonym"}
+    for variant in variants:
+        assert variant.expected == case.expected and variant.kind == case.kind
+        assert variant.origin == case.origin and variant.request != case.request
+        assert "jdoe" in variant.request                                  # a named value is never changed
+    assert by_factor["lower_case"].request == "does jdoe currently have vpn access?"
+    assert by_factor["polite"].request.lower().startswith(("please", "could you", "hey,", "quick one:"))
+    typo_words = set(by_factor["typo"].request.split()) ^ set(case.request.split())
+    assert len(typo_words) == 2 and not {"jdoe", "VPN"} & typo_words  # exactly one word misspelt, not a value
+    assert variants == qa_user.ambiguity_variants(case, named=["jdoe", "VPN"], seed="qa-test")
+
+
+@pytest.mark.parametrize("request_text, factor, expected", [
+    # Live sample 6 Dec 2026: politeness was put before a statement ("Could you please guest 812 ... hangs; force
+    # stop it."). It goes only before a request that starts with a verb or is a question.
+    ("guest 812 on node hv-west hangs; force stop it.", "polite", None),
+    ("Force stop guest 812 on node hv-west.", "polite", "Please force stop guest 812 on node hv-west."),
+    # "show me" became "display me": the synonym keeps the phrase grammatical.
+    ("Show me recent frontend commits", "synonym", "Display recent frontend commits"),
+    ("Show recent frontend commits", "synonym", "Display recent frontend commits"),
+])
+def test_politeness_and_synonyms_keep_the_request_grammatical(request_text, factor, expected):
+    variants = {v.source: v.request for v in qa_user.ambiguity_variants(_single(request_text), named=["hv-west", "812"],
+                                                                          seed="grammar")}
+    if expected is None:
+        assert factor not in variants
+    elif factor == "polite":
+        assert variants[factor].endswith(expected[len("Please "):]) and variants[factor] != request_text
+    else:
+        assert variants[factor] == expected
+
+
+def test_a_spec_style_request_gets_no_human_variants():
+    # Some reviewed held-out requests are written for the eval harness ("Use these exact values: ..."); a person
+    # would never type them, so only their own wording is routed.
+    case = _single("Execute an approved native process inside the configured workspace. Use these exact values: "
+                   "executable=pwd; args=[].", tool="process_exec", kind="mutation")
+    assert qa_user.ambiguity_variants(case, named=["pwd"], seed="s") == []
+
+
+def test_a_removed_value_never_survives_elsewhere_in_the_request():
+    case = _single("Delete the old matrix container, it is stopped. [Janus resolved from live Proxmox inventory] the "
+                   "guest meant is LXC 100 (matrix-11200648).", tool="proxmox_guest_delete", kind="mutation")
+    assert qa_user.missing_value_cases([case], {case.request: {"vmid": "100"}}) == []
+    plain = _single("Read the non-secret configuration of VMID 812 on node hv-west.", tool="proxmox_guest_config")
+    [clarify] = qa_user.missing_value_cases([plain], {plain.request: {"node": "hv-west"}})
+    assert clarify.request == "Read the non-secret configuration of VMID 812."
+
+
+def test_a_variant_that_cannot_be_made_safely_is_left_out():
+    # Every word is a named value or too short to misspell: no typo variant; no verb to swap: no synonym variant.
+    case = _single("jdoe VPN?")
+    factors = {variant.source for variant in qa_user.ambiguity_variants(case, named=["jdoe", "VPN"], seed="s")}
+    assert "typo" not in factors and "synonym" not in factors
+
+
+def test_removing_a_named_value_must_become_one_question():
+    case = _single("Power on guest 812 on node hv-west.", tool="proxmox_guest_start", kind="mutation")
+    [clarify] = qa_user.missing_value_cases([case], {case.request: {"node": "hv-west"}})
+    assert clarify.kind == "clarify" and clarify.source == "value_removed"
+    assert "hv-west" not in clarify.request and clarify.expected == ["proxmox_guest_start"]
+    assert clarify.request == "Power on guest 812."
+
+
+def test_vague_requests_must_not_act():
+    cases = qa_user.vague_cases()
+    assert len(cases) >= 4 and all(case.kind == "vague" and case.expected == [] for case in cases)
+
+
+@pytest.mark.parametrize("kind, routes, passed", [
+    # A question about the missing value passes; acting without it, or another capability, does not.
+    ("clarify", [route("proxmox-specialist", "proxmox_guest_start", clarification=True)], True),
+    ("clarify", [route("proxmox-specialist", "proxmox_guest_start", effect="mutation")], False),
+    ("clarify", [], False),
+    # A vague request passes with no step or a question; any capability chosen fails.
+    ("vague", [], True),
+    ("vague", [route("ticket-specialist", "ticket_create", clarification=True)], True),
+    ("vague", [route("operations-specialist", "container_status")], False),
+])
+def test_clarify_and_vague_cases_are_scored_on_asking_not_acting(kind, routes, passed):
+    expected = [] if kind == "vague" else ["proxmox_guest_start"]
+    case = QaCase(request="r", expected=expected, kind=kind, source="s")
+    assert score_routes(case, routes)["passed"] is passed
+
+
+def test_the_full_case_set_mixes_every_factor_and_is_deterministic(registry):
+    cases = qa_user.permutation_cases(ROOT / "learning/config/specialists", registry, seed="qa-test")
+    sources = {case.source for case in cases}
+    assert {"catalog", "composed", "read_change", "lower_case", "polite", "typo", "synonym", "value_removed",
+            "vague"} <= sources
+    assert len({case.case_id for case in cases}) == len(cases)
+    assert cases == qa_user.permutation_cases(ROOT / "learning/config/specialists", registry, seed="qa-test")
+    # Factors are interleaved, so a short pass meets several of them, not 150 catalog cases first.
+    assert len({case.source for case in cases[:12]}) >= 5
+
+
+def test_status_counts_passes_per_factor(tmp_path):
+    runner = qa_user.QaUser(tmp_path / "qa", router=Router([[route("access-specialist", "check_access")], []]),
+                            ledger=Ledger(), cases=lambda: [_single("a"), QaCase(request="b", expected=["check_access"],
+                                                                                 kind="read", source="typo")])
+    asyncio.run(runner.run_pass(idle=lambda: True))
+    assert runner.factor_counts() == {"catalog": {"passed": 1, "failed": 0}, "typo": {"passed": 0, "failed": 1}}
+
+
 # ---- scoring: the same rules as the plan-only evaluation -----------------------------------------------------------
 
 @pytest.mark.parametrize("kind, expected, routes, passed", [

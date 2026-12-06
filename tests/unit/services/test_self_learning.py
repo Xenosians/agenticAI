@@ -65,20 +65,123 @@ def test_the_vocabulary_survives_a_restart(tmp_path):
 
 def test_search_results_keep_https_pages_one_per_host_and_never_social_paste_or_short_links():
     payload = {"results": [
-        {"url": "https://docs.example.org/itil/incident"},
-        {"url": "https://docs.example.org/itil/problem"},          # same host: skipped
-        {"url": "http://plain.example.net/page"},                    # not HTTPS
+        {"url": "https://en.wikipedia.org/wiki/Incident_management"},
+        {"url": "https://en.wikipedia.org/wiki/Problem_management"},  # same host: skipped
+        {"url": "http://man7.org/linux/man-pages/man8/ip.8.html"},     # not HTTPS
         {"url": "https://www.reddit.com/r/sysadmin/x"},              # social
         {"url": "https://pastebin.com/abc"},                         # paste
         {"url": "https://bit.ly/xyz"},                               # short link
-        {"url": "https://user:pw@evil.example.com/"},                # credentials in the address
-        {"url": "https://wiki.example.com/page?id=4"},               # a query: not a stable page
-        {"url": "https://kb.example.io/dns/dnssec"},
-        {"url": "https://third.example.dev/a"},
-        {"url": "https://fourth.example.dev/b"},
+        {"url": "https://user:pw@cwe.mitre.org/"},                   # credentials in the address
+        {"url": "https://docs.python.org/3/library?id=4"},           # a query: not a stable page
+        {"url": "https://cheatsheetseries.owasp.org/cheatsheets/OS_Command_Injection_Defense_Cheat_Sheet.html"},
+        {"url": "https://cwe.mitre.org/data/definitions/78.html"},
+        {"url": "https://www.rfc-editor.org/rfc/rfc4033"},
     ]}
-    assert search_urls(payload, limit=3) == ["https://docs.example.org/itil/incident",
-                                             "https://kb.example.io/dns/dnssec", "https://third.example.dev/a"]
+    assert search_urls(payload, limit=3) == [
+        "https://en.wikipedia.org/wiki/Incident_management",
+        "https://cheatsheetseries.owasp.org/cheatsheets/OS_Command_Injection_Defense_Cheat_Sheet.html",
+        "https://cwe.mitre.org/data/definitions/78.html"]
+
+
+# ---- trusted sources only (owner, 6 Dec 2026: "safe and trusted source") ------------------------------------
+
+def test_only_documentation_standards_and_vulnerability_sites_are_read():
+    payload = {"results": [
+        {"url": "https://www.scribd.com/document/1/escalation-matrix"},     # a document dump
+        {"url": "https://www.brocent.com/blog/escalation-matrix"},          # a vendor blog
+        {"url": "https://evil-wikipedia.org/wiki/x"},                        # looks alike, is not
+        {"url": "https://wikipedia.org.attacker.example/wiki/x"},           # trusted name inside another host
+        {"url": "https://nvd.nist.gov/vuln/detail/CVE-2025-1"},
+        {"url": "https://ubuntu.com/security/notices/USN-1"},
+        {"url": "https://www.openssh.com/releasenotes.html"},
+    ]}
+    assert search_urls(payload, limit=5) == ["https://nvd.nist.gov/vuln/detail/CVE-2025-1",
+                                             "https://ubuntu.com/security/notices/USN-1",
+                                             "https://www.openssh.com/releasenotes.html"]
+    assert self_learning.trusted_host("en.wikipedia.org") and self_learning.trusted_host("wikipedia.org")
+    assert not self_learning.trusted_host("evil-wikipedia.org") and not self_learning.trusted_host("")
+
+
+# ---- needs first: what Janus's own records show it lacks (owner, 6 Dec 2026: "can the LLM actually like search for
+# what it needs itself") ----------------------------------------------------------------------------------------
+
+def _records(tmp_path, *, triage=None, scans=None):
+    state = tmp_path / "continual"
+    (state / "snyk/triage").mkdir(parents=True)
+    (state / "scans").mkdir(parents=True)
+    (state / "snyk/triage/ai.json").write_text(json.dumps(triage or {
+        "sha": "a" * 40, "complete": True,
+        "code": [
+            {"rule": "python/CommandInjection", "level": "error", "verdict": "unsure", "file": "api/x.py"},
+            {"rule": "python/CommandInjection", "level": "warning", "verdict": "unsure", "file": "api/y.py"},
+            {"rule": "python/TarSlip", "level": "warning", "verdict": "false_positive", "file": "api/z.py"},
+            {"rule": "python/PT", "level": "note", "verdict": "unsure", "file": "api/w.py"},
+            {"rule": "python/Ssrf", "level": "error", "verdict": "unsure", "file": "tests/unit/test_x.py"}],
+        "dependencies": [
+            {"package": "accelerate", "severity": "high", "title": "Deserialization of Untrusted Data",
+             "action": "no_fix", "version": "1.16.0"},
+            {"package": "pypdf", "severity": "medium", "title": "Infinite loop", "action": "upgrade",
+             "version": "6.21.4"}]}), encoding="utf-8")
+    (state / "scans/findings.json").write_text(json.dumps(scans or {
+        "f1": {"service": "ssh", "product": "OpenSSH 10.2p1 Ubuntu 2ubuntu3.8", "status": "open"},
+        "f2": {"service": "http", "product": "<script>alert(1)</script>", "status": "open"}}), encoding="utf-8")
+    return state
+
+
+def test_needs_come_from_janus_own_findings_and_trusted_code_writes_every_query(tmp_path):
+    needs = self_learning.needs_from_records(_records(tmp_path))
+    queries = [need.query for need in needs]
+    # A code finding judged real or unsure outside tests, by its rule; false positives, notes and test files are not.
+    assert "command injection python security" in queries
+    assert not any("tar" in query or "path traversal" in query or "ssrf" in query for query in queries)
+    # A high dependency advisory by package and title; a medium one waits.
+    assert "accelerate deserialization of untrusted data vulnerability" in queries
+    assert not any("pypdf" in query for query in queries)
+    # A product the lab scan saw, by name and version; markup is never a query.
+    assert "openssh 10.2p1 security advisories" in queries
+    assert not any("<" in query or "script" in query for query in queries)
+    assert len(queries) == len(set(queries))                           # each need once
+    assert all(need.domain == "pentest" for need in needs)
+    assert all(len(query) <= self_learning.MAX_QUERY_CHARS for query in queries)
+
+
+@pytest.mark.parametrize("rule, topic", [
+    ("python/CommandInjection", "command injection python"),
+    ("python/InsecureXmlParser", "insecure xml parser python"),
+    # Snyk Code abbreviates some rules; live 6 Dec 2026 "python/PT" searched "pt python" and read the page of an
+    # unrelated package (ptpython). Known abbreviations are spelled out; an unknown short one is no query at all.
+    ("python/PT", "path traversal python"),
+    ("python/ReDoS", "regular expression denial of service python"),
+    ("javascript/XSS", "cross site scripting javascript"),
+    ("python/Sqli", "sql injection python"),
+    ("python/Qz", ""),
+    ("", ""),
+])
+def test_a_snyk_rule_becomes_a_topic_in_plain_words(rule, topic):
+    assert self_learning._rule_topic(rule) == topic
+
+
+def test_missing_or_unreadable_records_mean_no_needs(tmp_path):
+    assert self_learning.needs_from_records(tmp_path / "nothing-here") == []
+    state = tmp_path / "broken"
+    (state / "snyk/triage").mkdir(parents=True)
+    (state / "snyk/triage/ai.json").write_text("{not json", encoding="utf-8")
+    assert self_learning.needs_from_records(state) == []
+
+
+def test_a_need_is_studied_before_the_curriculum_and_not_again_the_same_week(tmp_path):
+    vocabulary = Vocabulary(tmp_path / "vocabulary.json")
+    needs = self_learning.needs_from_records(_records(tmp_path))
+    first = vocabulary.next_gap(now=1000.0, needs=needs)
+    assert first.query == needs[0].query and first.source == "need"
+    vocabulary.mark_studied(first, now=1000.0)
+    second = vocabulary.next_gap(now=1001.0, needs=needs)
+    assert second.query == needs[1].query
+    for need in needs[1:]:
+        vocabulary.mark_studied(need, now=1001.0)
+    curriculum = vocabulary.next_gap(now=1002.0, needs=needs)
+    assert curriculum.source == "curriculum"                          # every need studied: back to the seeds
+    assert vocabulary.next_gap(now=1000.0 + 7 * 86400 + 1, needs=needs).query == needs[0].query
 
 
 # ---- one pass on the real path, with the search and the crawler stood in ------------------------------------
@@ -123,12 +226,12 @@ def learner(tmp_path, monkeypatch):
 
     def search(query):
         searched.append(query)
-        return {"results": [{"url": "https://docs.example.org/itsm/incident"},
-                            {"url": "https://kb.example.com/cmdb"}]}
+        return {"results": [{"url": "https://en.wikipedia.org/wiki/Incident_management"},
+                            {"url": "https://docs.python.org/3/library/logging.html"}]}
 
     async def crawl(url, access, limits=None):
         read.append((url, sorted(access.origins), limits.max_pages))
-        licensed = "kb.example.com" in url
+        licensed = "python.org" in url
         return Crawled([Page(url, "Incident management restores normal service operation quickly. "
                                   "A major incident gets its own procedure and a post-incident review.",
                              "CC-BY-4.0" if licensed else None)])
@@ -148,8 +251,8 @@ def test_one_pass_searches_a_gap_reads_pages_keeps_them_and_grows_the_vocabulary
     assert result["term"] in query and DOMAINS[result["domain"]]["context"] in query
     # Each page is read on its own site only, a few pages at most, through the crawler's access rules.
     assert [(url, origins) for url, origins, _ in read] == [
-        ("https://docs.example.org/itsm/incident", ["https://docs.example.org"]),
-        ("https://kb.example.com/cmdb", ["https://kb.example.com"])]
+        ("https://en.wikipedia.org/wiki/Incident_management", ["https://en.wikipedia.org"]),
+        ("https://docs.python.org/3/library/logging.html", ["https://docs.python.org"])]
     assert all(pages <= self_learning.PAGES_PER_SITE for _url, _origins, pages in read)
     # Reference knowledge for the machine, recorded with where each page came from.
     [(owner, fields)] = store.datasets
@@ -157,7 +260,7 @@ def test_one_pass_searches_a_gap_reads_pages_keeps_them_and_grows_the_vocabulary
     assert "self-learning" in fields["name"] and fields["crawl"]["automatic"] is True
     # Only the licensed page became training text.
     training = (tmp_path / "crawl-licensed.txt").read_text(encoding="utf-8")
-    assert "kb.example.com" in training and "docs.example.org" not in training
+    assert "python.org" in training and "wikipedia" not in training
     vocabulary = json.loads((tmp_path / "self-learning" / "vocabulary.json").read_text(encoding="utf-8"))
     assert vocabulary["counts"]["incident"] >= 2
     row = ledger.recent()[0]
@@ -189,7 +292,7 @@ def test_a_page_that_cannot_be_read_never_stops_the_pass(learner):
     real = learner.crawl
 
     async def flaky(url, access, limits=None):
-        if "docs.example.org" in url:
+        if "wikipedia" in url:
             raise self_learning.CrawlError("crawl_robots_unavailable", "robots.txt unreadable")
         return await real(url, access, limits)
 
@@ -218,7 +321,7 @@ def test_a_page_with_a_credential_is_withheld(learner):
 
     async def leaky(url, access, limits=None):
         crawled = await real(url, access, limits)
-        if "docs.example.org" in url:
+        if "wikipedia" in url:
             crawled.pages[0].text += " password=hunter2"
         return crawled
 
@@ -226,3 +329,25 @@ def test_a_page_with_a_credential_is_withheld(learner):
     result = asyncio.run(learner.learn_once())
     assert result["pages"] == 1 and result["skipped"] == 1
     assert "hunter2" not in store.datasets[0][1]["text"]
+
+
+def test_with_no_trusted_result_one_more_search_asks_the_domains_reference_site(learner):
+    learner, store, ledger, searched, read, _ = learner
+    answers = iter([{"results": [{"url": "https://www.scribd.com/doc/1"}]},
+                    {"results": [{"url": "https://en.wikipedia.org/wiki/Incident_management"}]}])
+    learner.search = lambda query: (searched.append(query), next(answers))[1]
+    result = asyncio.run(learner.learn_once())
+    assert result["outcome"] == "learned" and result["pages"] == 1
+    assert len(searched) == 2 and searched[1].startswith(searched[0]) and searched[1].endswith("site:wikipedia.org")
+    assert [url for url, _origins, _pages in read] == ["https://en.wikipedia.org/wiki/Incident_management"]
+
+
+def test_a_pass_studies_janus_own_need_first_and_records_where_it_came_from(learner, tmp_path):
+    learner, store, ledger, searched, read, _ = learner
+    learner.records = _records(tmp_path / "records")
+    result = asyncio.run(learner.learn_once())
+    assert result["outcome"] == "learned" and result["source"] == "need"
+    assert searched[0] == "command injection python security"
+    [(owner, fields)] = store.datasets
+    assert fields["crawl"]["need"] is True and fields["crawl"]["term"] == result["term"]
+    assert ledger.recent()[0]["reason"].startswith("need: ")

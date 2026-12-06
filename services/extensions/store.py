@@ -339,6 +339,16 @@ class ExtensionStore:
                 "ORDER BY json_extract(data, '$.version') DESC, rowid DESC LIMIT 1", (owner, origin)).fetchone()
         return self.get(owner, row["id"]) if row else None
 
+    def repository_docs_dataset(self, owner: str, repository: str) -> dict | None:
+        """The latest version of the reference dataset Janus keeps for one repository's committed documentation
+        (``services/knowledge/repository_docs.py``), if any."""
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT id FROM resource WHERE owner=? AND kind='dataset' "
+                "AND json_extract(data, '$.crawl.automatic')=1 AND json_extract(data, '$.crawl.repository')=? "
+                "ORDER BY json_extract(data, '$.version') DESC, rowid DESC LIMIT 1", (owner, repository)).fetchone()
+        return self.get(owner, row["id"]) if row else None
+
     def dataset(self, owner: str, *, name: str, text: str, source: str, license: str,
                 purpose: str, reviewed: bool, replaces: str | None = None,
                 provenance: dict | None = None, crawl: dict | None = None,

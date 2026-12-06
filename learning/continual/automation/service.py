@@ -147,6 +147,9 @@ SCAN_REST_SECONDS = 7 * 86400.0
 # pass every SELF_LEARNING_SECONDS when idle. Personal-machine automation (owner, 3 Dec: "the auto stuff is for me
 # only"): off unless CONTINUAL_SELF_LEARNING=1 on the owner's own deployment.
 SELF_LEARNING_SECONDS = 1800.0
+# The owner's repositories' committed docs are refreshed into reference knowledge at most this often (owner, 6 Dec
+# 2026: "RAG too can search like... non destructive files"; services/knowledge/repository_docs.py).
+REPOSITORY_DOCS_SECONDS = 24 * 3600.0
 KALI_KNOWN_HOSTS = CI_LIVE_DIRECTORY / "janus-pentest_known_hosts"
 # The QA user (owner, 5 Dec 2026: "the AI simulate user request like QA/QX/QC"): Janus routes requests it writes
 # itself, plan only, every QA_SECONDS while idle. Owner-only: built only with the operator automation block AND this
@@ -306,6 +309,11 @@ class ContinualAutomationService:
         self.self_learner = self._build_self_learner()
         self._next_self_learning = 0.0
         self._latest_self_learning: dict | None = None
+        # The owner's own documentation as reference knowledge: only where self-learning has its owner.
+        self.repository_docs_owner = getattr(self.self_learner, "owner", None)
+        self.repository_docs_store = getattr(self.self_learner, "store", None)
+        self._next_repository_docs = 0.0
+        self._latest_repository_docs: dict | None = None
         self.qa_user = self._build_qa_user()
         self._next_qa = 0.0
         self.snyk_triage = self._build_snyk_triage()
@@ -475,6 +483,9 @@ class ContinualAutomationService:
                 "latest": self._latest_self_learning,
                 "vocabulary_terms": len(getattr(getattr(self.self_learner, "vocabulary", None), "counts", ()) or ()),
             },
+            # The owner's repository docs as reference knowledge (owner, 6 Dec 2026): the latest refresh.
+            "repository_docs": ({"enabled": True, "latest": self._latest_repository_docs}
+                                if self.repository_docs_owner else {"enabled": False}),
             # The QA user (owner, 5 Dec 2026): the latest plan-only pass and the failure classes of recent findings.
             "qa_user": self._qa_status(),
             # Snyk in the lab CI (owner, 5 Dec 2026): per repository, the last scanned commit and its counts.
@@ -1407,6 +1418,8 @@ class ContinualAutomationService:
             store=extension_store(),
             ledger=self.ledger,
             owner=owner,
+            # What Janus needs comes from its own findings here (Snyk triage, lab scans; owner, 6 Dec 2026).
+            records=self.ledger.directory.parent,
         )
 
     def _build_qa_user(
@@ -1415,7 +1428,7 @@ class ContinualAutomationService:
         """The QA user, only on the owner's machine: the operator automation block and the switch file."""
         if self.operator_automation is None or not QA_USER_SWITCH.exists():
             return None
-        from services.qa_user import QaUser, catalog_cases, cross_feature_cases
+        from services.qa_user import QaUser, permutation_cases
         from learning.continual.automation.specialists import SPECIALIST_CONFIG_DIRECTORY
 
         registry = getattr(getattr(self.runtime, "hub", None), "runtime", None)
@@ -1426,9 +1439,9 @@ class ContinualAutomationService:
         cached: list = []
 
         def cases():
+            # Slice 2 (owner, 6 Dec 2026): the reviewed cases, their pairs and their ambiguity variants, interleaved.
             if not cached:
-                singles = catalog_cases(SPECIALIST_CONFIG_DIRECTORY, registry)
-                cached.extend(singles + cross_feature_cases(singles, registry, limit=24, seed="qa-user-v1"))
+                cached.extend(permutation_cases(SPECIALIST_CONFIG_DIRECTORY, registry, seed="qa-user-v2"))
             return cached
 
         return QaUser(self.ledger.directory.parent / "qa", router=router, ledger=self.ledger, cases=cases,
@@ -1467,7 +1480,11 @@ class ContinualAutomationService:
                     classes[row["class"]] = classes.get(row["class"], 0) + 1
         except Exception:  # noqa: BLE001 - status never fails on the QA store
             pass
-        return {"enabled": True, "latest": self._latest_qa, "recent_failure_classes": classes}
+        try:
+            factors = self.qa_user.factor_counts()
+        except Exception:  # noqa: BLE001 - status never fails on the QA store
+            factors = {}
+        return {"enabled": True, "latest": self._latest_qa, "recent_failure_classes": classes, "factors": factors}
 
     async def _scheduled_self_learning(
         self,
@@ -1486,6 +1503,34 @@ class ContinualAutomationService:
         print(f"[CONTINUAL] self-learning outcome={result.get('outcome')} domain={result.get('domain')} "
               f"pages={result.get('pages', 0)}")
         return result
+
+    def _scheduled_repository_docs(
+        self,
+    ) -> dict | None:
+        """Refresh the owner's repositories' committed docs into reference knowledge once a day, only when idle."""
+        now = time.monotonic()
+        if not self.repository_docs_owner or now < self._next_repository_docs or self.runtime.active_jobs:
+            return None
+        self._next_repository_docs = now + REPOSITORY_DOCS_SECONDS
+        # Only the repositories the machine names hold the owner's documentation (others, such as a test fixture
+        # repository, are not knowledge); unset means none.
+        named = {key.strip() for key in os.getenv("REPOSITORY_DOCS", "").split(",") if key.strip()}
+        configured = dict(getattr(getattr(self.runtime, "settings", None), "git_repositories", None) or {})
+        repositories = {key: path for key, path in configured.items() if key in named}
+        if not repositories:
+            return None
+        from services.knowledge import repository_docs
+
+        try:
+            outcomes = repository_docs.refresh_repository_docs(repositories, store=self.repository_docs_store,
+                                                               owner=self.repository_docs_owner, ledger=self.ledger)
+        except Exception as exc:
+            print(f"[CONTINUAL] repository docs failed error={type(exc).__name__}: {str(exc)[:200]}")
+            return None
+        self._latest_repository_docs = {"outcomes": outcomes,
+                                        "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        print(f"[CONTINUAL] repository docs outcomes={outcomes}")
+        return outcomes
 
     async def _scheduled_scan(
         self,
@@ -1736,6 +1781,7 @@ class ContinualAutomationService:
         await self._scheduled_ci()
         await self._scheduled_scan()
         await self._scheduled_self_learning()
+        self._scheduled_repository_docs()
         await self._scheduled_qa()
         await self._scheduled_snyk_triage()
 

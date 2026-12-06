@@ -652,6 +652,69 @@ def test_self_learning_runs_one_pass_per_interval_only_when_idle_and_never_while
     assert service.status()["self_learning"]["latest"]["term"] == "major incident"
 
 
+def test_the_owners_repository_docs_are_kept_as_reference_once_a_day_while_idle(tmp_path, monkeypatch):
+    """Owner, 6 Dec 2026: "RAG too can search like... non destructive files, safe and trusted source". Where
+    self-learning runs (the owner's machine), the configured repositories' committed docs are refreshed into the
+    owner's reference knowledge, at most once a day and only while no request runs."""
+    import asyncio
+
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    service, runtime, _specialists = build(tmp_path, monkeypatch)
+    monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: [])
+    service.ci_runner = None
+    service.lab_scanner = None
+    service.self_learner = None
+    calls = []
+
+    def refresh(repositories, *, store, owner, ledger=None):
+        calls.append((dict(repositories), owner))
+        return {key: "saved" for key in repositories}
+
+    monkeypatch.setattr("services.knowledge.repository_docs.refresh_repository_docs", refresh)
+    # Only the repositories the machine names (REPOSITORY_DOCS) are read: "mvp" is the tool matrix's scratch
+    # repository on the live machine (6 Dec 2026), not documentation.
+    runtime.settings.git_repositories = {"ai": "/repos/ai", "backend": "/repos/backend", "mvp": "/repos/mvp"}
+    monkeypatch.setenv("REPOSITORY_DOCS", "ai, backend, unknown")
+    service.repository_docs_owner = "owner-account-id"
+    service.repository_docs_store = object()
+    clock = [1000.0]
+    monkeypatch.setattr(service_module.time, "monotonic", lambda: clock[0])
+    asyncio.run(service.run_cycle())
+    assert calls == [({"ai": "/repos/ai", "backend": "/repos/backend"}, "owner-account-id")]
+    asyncio.run(service.run_cycle())
+    assert len(calls) == 1                                            # not again the same day
+    clock[0] += service_module.REPOSITORY_DOCS_SECONDS + 1
+    runtime.active_jobs = {"job": object()}
+    asyncio.run(service.run_cycle())
+    assert len(calls) == 1                                            # a request runs: wait
+    runtime.active_jobs = {}
+    asyncio.run(service.run_cycle())
+    assert len(calls) == 2
+    assert service.status()["repository_docs"]["latest"]["outcomes"] == {"ai": "saved", "backend": "saved"}
+    # Without the machine's list nothing is read.
+    monkeypatch.delenv("REPOSITORY_DOCS")
+    clock[0] += service_module.REPOSITORY_DOCS_SECONDS + 1
+    asyncio.run(service.run_cycle())
+    assert len(calls) == 2
+
+
+def test_repository_docs_are_read_only_where_self_learning_has_its_owner(tmp_path, monkeypatch):
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    monkeypatch.delenv("CONTINUAL_SELF_LEARNING", raising=False)
+    service, _runtime, _specialists = build(tmp_path, monkeypatch)
+    assert service.repository_docs_owner is None
+    assert service.status()["repository_docs"] == {"enabled": False}
+    monkeypatch.setenv("CONTINUAL_SELF_LEARNING", "1")
+    monkeypatch.setenv("CONTINUAL_SELF_LEARNING_OWNER", "owner-account-id")
+    monkeypatch.setattr("services.extensions.service.extension_store", lambda: object())
+    (tmp_path / "on").mkdir()
+    service, _runtime, _specialists = build(tmp_path / "on", monkeypatch)
+    assert service.repository_docs_owner == "owner-account-id"
+
+
 def test_self_learning_is_off_unless_the_owner_machine_turns_it_on(tmp_path, monkeypatch):
     from tests.unit.learning.continual.automation.test_service_specialists import build
 
@@ -671,6 +734,8 @@ def test_self_learning_needs_the_owners_account_to_file_its_knowledge_under(tmp_
     monkeypatch.setattr("services.extensions.service.extension_store", lambda: object())
     service, _runtime, _specialists = build(tmp_path, monkeypatch)
     assert service.self_learner is not None and service.self_learner.owner == "owner-account-id"
+    # It reads what Janus needs from the continual state's own findings (Snyk triage, lab scans).
+    assert service.self_learner.records == service.ledger.directory.parent
 
 
 def test_a_service_built_in_a_test_never_reaches_the_real_lab_or_github(tmp_path, monkeypatch):
@@ -748,6 +813,9 @@ class QaRunner:
     def findings(self, limit=200):
         return [{"passed": False, "class": "invalid_json"}, {"passed": True}]
 
+    def factor_counts(self, limit=400):
+        return {"catalog": {"passed": 1, "failed": 1}}
+
 
 def test_the_qa_user_exists_only_with_operator_automation_and_its_switch_file(tmp_path, monkeypatch):
     """Owner, 5 Dec 2026: the QA user is the owner's automation, never the product's. Without the operator
@@ -813,6 +881,39 @@ def test_qa_passes_run_only_when_idle_on_their_interval_and_show_in_the_status(t
     status = service.status()["qa_user"]
     assert status["enabled"] is True and status["latest"]["passed"] == 1
     assert status["recent_failure_classes"] == {"invalid_json": 1}
+    assert status["factors"] == {"catalog": {"passed": 1, "failed": 1}}
+
+
+def test_the_qa_user_routes_every_factor_of_slice_2(tmp_path, monkeypatch):
+    """Owner, 6 Dec 2026: "permutation of all tools, added with like user ambiguity factors". The live QA user's
+    cases are slice 2's full set (catalog, pairs, ambiguity variants, removed values, vague requests)."""
+    from types import SimpleNamespace
+
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    switch = tmp_path / "qa-user"
+    switch.write_text("on", encoding="utf-8")
+    monkeypatch.setattr(service_module, "QA_USER_SWITCH", switch)
+    monkeypatch.setattr(service_module, "automation_policy", lambda: LAB)
+    seen = {}
+
+    def permutation_cases(directory, registry, *, seed):
+        seen.update(directory=directory, registry=registry, seed=seed)
+        return ["case"]
+
+    monkeypatch.setattr("services.qa_user.permutation_cases", permutation_cases)
+    original = service_module.ContinualAutomationService.__init__
+    registry = object()
+
+    def with_hub(self, *, runtime, **kwargs):
+        runtime.hub = SimpleNamespace(router=object(), runtime=SimpleNamespace(agent_registry=registry))
+        original(self, runtime=runtime, **kwargs)
+
+    monkeypatch.setattr(service_module.ContinualAutomationService, "__init__", with_hub)
+    service = build(tmp_path, monkeypatch)[0]
+    assert service.qa_user.cases() == ["case"]
+    assert seen["registry"] is registry and seen["seed"] == "qa-user-v2"
 
 
 def _one_interval_later(monkeypatch, service_module):

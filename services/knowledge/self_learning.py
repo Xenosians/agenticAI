@@ -25,6 +25,15 @@ Nothing here trains a model directly: licensed text enters the existing hub corp
 16 records per cycle), whose training keeps its own held-out gate, stage gate and overfit/underfit guard
 (``learning/continual/automation/guard.py``). Answers stay flexible: retrieval only adds passages; nothing here
 changes routing words or tool triggers.
+
+Owner, 6 Dec 2026: "about the training can the LLM actually like search for what it needs itself ... RAG too can
+search like... non destructive files, safe and trusted source". Two rules since then:
+- **Needs first.** Before the seed curriculum, a pass studies what Janus's own records show it lacks: Snyk code
+  findings judged real or unsure (by rule), high or critical dependency advisories (package and title) and products
+  the lab scan saw (name and version). Trusted code writes each query from those records' fields, so no model text
+  and no page Janus read ever steers what it searches next.
+- **Trusted sources only.** A result is read only when its host is a documentation, standards or vulnerability
+  site (``TRUSTED_HOSTS``); with none among the results, one more search asks the domain's reference site.
 """
 from __future__ import annotations
 
@@ -82,6 +91,30 @@ DOMAINS: dict[str, dict] = {
                           "CIS benchmark", "network segmentation", "least privilege", "security baseline"]},
 }
 
+# The only hosts a self-learning pass reads (owner, 6 Dec 2026: "safe and trusted source"): reference works,
+# standards bodies, vulnerability databases and the official documentation of software Janus runs. A host matches
+# when it is one of these names or a subdomain of one (never a look-alike such as "evil-wikipedia.org").
+TRUSTED_HOSTS = frozenset({
+    # reference works and standards
+    "wikipedia.org", "rfc-editor.org", "ietf.org", "w3.org", "nist.gov", "iso.org", "axelos.com",
+    # vulnerability databases and advisories
+    "owasp.org", "mitre.org", "cve.org", "cisa.gov", "first.org", "snyk.io", "osv.dev",
+    # operating systems, kernels and manuals
+    "man7.org", "kernel.org", "ubuntu.com", "debian.org", "redhat.com", "archlinux.org", "freebsd.org",
+    "openbsd.org", "openssh.com", "openssh.org",
+    # languages and toolchains
+    "python.org", "pypi.org", "nodejs.org", "hexdocs.pm", "elixir-lang.org", "erlang.org", "nim-lang.org",
+    "rust-lang.org", "go.dev", "git-scm.com", "docker.com", "kubernetes.io", "gnu.org",
+    # infrastructure and services Janus works with
+    "proxmox.com", "openwrt.org", "samba.org", "tailscale.com", "wireguard.com", "postgresql.org", "mysql.com",
+    "mariadb.org", "sqlite.org", "surrealdb.com", "nginx.org", "apache.org", "isc.org", "nlnetlabs.nl",
+    "atlassian.com", "learn.microsoft.com", "docs.github.com", "cloud.google.com", "docs.aws.amazon.com",
+})
+# The reference site asked with ``site:`` when a search returned nothing trusted, per domain.
+FALLBACK_SITE = {"pentest": "owasp.org"}
+DEFAULT_FALLBACK_SITE = "wikipedia.org"
+NEED_RETRY_SECONDS = 7 * 86400
+
 # Hosts whose pages are not reference material (social, paste, short links, content farms that block reading).
 DENIED_HOSTS = re.compile(r"(^|\.)(facebook|instagram|tiktok|twitter|x|reddit|pinterest|linkedin|youtube|pastebin|"
                           r"bit|tinyurl|t|medium|quora)\.(com|ly|co|net|org)$")
@@ -99,7 +132,94 @@ class Gap:
     domain: str
     term: str
     query: str
+    source: str = "curriculum"          # "need": from Janus's own findings; "curriculum": a seed term
 
+
+def trusted_host(host: str) -> bool:
+    """True for a trusted name itself or any subdomain of it; never for a look-alike or an embedded name."""
+    host = (host or "").lower().rstrip(".")
+    return bool(host) and any(host == name or host.endswith("." + name) for name in TRUSTED_HOSTS)
+
+
+_RULE_WORD = re.compile(r"(?<=[a-z])(?=[A-Z])|[^A-Za-z0-9]+")
+_PRODUCT = re.compile(r"[A-Za-z][A-Za-z0-9._+-]{1,40}(?: [0-9][0-9A-Za-z._+-]{0,20})?")
+
+
+def _clean(text: str, limit: int = MAX_QUERY_CHARS) -> str:
+    """Letters, digits and a few separators only, lower-cased, one line: a query trusted code can stand behind."""
+    words = re.findall(r"[a-z0-9][a-z0-9.+-]*", (text or "").lower())
+    return " ".join(words)[:limit].strip()
+
+
+# Snyk Code rule names that are abbreviations, spelled out (live 6 Dec 2026: "python/PT" searched "pt python" and
+# read an unrelated package's page). A name of three letters or fewer that is not listed here makes no query.
+_RULE_ABBREVIATIONS = {
+    "pt": "path traversal", "xss": "cross site scripting", "sqli": "sql injection", "redos": "regular expression "
+    "denial of service", "ssrf": "server side request forgery", "xxe": "xml external entity", "csrf": "cross site "
+    "request forgery", "dos": "denial of service", "rce": "remote code execution", "idor": "insecure direct object "
+    "reference", "nosqli": "nosql injection", "lfi": "local file inclusion", "jwt": "json web token validation",
+}
+
+
+def _rule_topic(rule: str) -> str:
+    """``python/CommandInjection`` -> ``command injection python`` (a Snyk Code rule id, split into words)."""
+    language, _, name = str(rule or "").partition("/")
+    if not name:
+        return ""
+    spelled = _RULE_ABBREVIATIONS.get(name.lower())
+    if spelled is None and len(name) <= 3:
+        return ""
+    words = spelled.split() if spelled else [word for word in _RULE_WORD.split(name) if word]
+    return _clean(" ".join(words + [language]))
+
+
+def needs_from_records(state: Path) -> list[Gap]:
+    """What Janus's own findings show it lacks, as queries trusted code writes (most pressing first).
+
+    ``state`` is the continual state folder (``snyk/triage/*.json``, ``scans/findings.json``). Missing or
+    unreadable records mean no needs, never an error.
+    """
+    state = Path(state)
+    needs: list[Gap] = []
+    seen: set[str] = set()
+
+    def add(term: str, query: str) -> None:
+        query = _clean(query)
+        if term and query and query not in seen:
+            seen.add(query)
+            needs.append(Gap(domain="pentest", term=term[:80], query=query, source="need"))
+
+    for path in sorted((state / "snyk" / "triage").glob("*.json")):
+        try:
+            triage = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(triage, dict):
+            continue
+        for finding in triage.get("code") or []:
+            if not isinstance(finding, dict) or finding.get("verdict") not in {"real", "unsure"} \
+                    or finding.get("level") not in {"error", "warning"} \
+                    or re.search(r"(^|/)tests?/|(^|/)test_", str(finding.get("file") or "")):
+                continue
+            topic = _rule_topic(finding.get("rule"))
+            if topic:
+                add(topic, f"{topic} security")
+        for advisory in triage.get("dependencies") or []:
+            if not isinstance(advisory, dict) or advisory.get("severity") not in {"critical", "high"}:
+                continue
+            package, title = _clean(str(advisory.get("package") or ""), 40), _clean(str(advisory.get("title") or ""), 70)
+            if package and title:
+                add(f"{package}: {title}", f"{package} {title} vulnerability")
+    try:
+        scans = json.loads((state / "scans" / "findings.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        scans = {}
+    for finding in (scans.values() if isinstance(scans, dict) else []):
+        product = str((finding or {}).get("product") or "") if isinstance(finding, dict) else ""
+        match = _PRODUCT.match(product.strip())
+        if match and match.group(0) == product.strip()[:len(match.group(0))] and not re.search(r"[<>\"'`]", product):
+            add(match.group(0), f"{match.group(0)} security advisories")
+    return needs
 
 def _words(text: str) -> list[str]:
     words = [word.lower().strip("./-") for word in TERM.findall(text or "")]
@@ -157,8 +277,13 @@ class Vocabulary:
                                          "gaps_tried": self.gaps_tried}, sort_keys=True), encoding="utf-8")
         os.replace(temporary, self.path)
 
-    def next_gap(self, *, now: float, retry_after: float = 7 * 86400) -> Gap | None:
-        """The least recently studied domain's first term Janus does not know yet (not tried in the last week)."""
+    def next_gap(self, *, now: float, retry_after: float = 7 * 86400, needs: list[Gap] | None = None) -> Gap | None:
+        """Janus's own first need not studied this week, else the least recently studied domain's first term Janus
+        does not know yet (not tried in the last week)."""
+        for need in needs or []:
+            tried = self.gaps_tried.get(f"need:{need.query}")
+            if tried is None or now - tried >= NEED_RETRY_SECONDS:
+                return need
         for domain in sorted(DOMAINS, key=lambda name: (self.studied.get(name, 0.0), name)):
             spec = DOMAINS[domain]
             for term in spec["seeds"]:
@@ -170,6 +295,9 @@ class Vocabulary:
         return None
 
     def mark_studied(self, gap: Gap, *, now: float) -> None:
+        if gap.source == "need":
+            self.gaps_tried[f"need:{gap.query}"] = now
+            return
         self.studied[gap.domain] = now
         self.gaps_tried[f"{gap.domain}:{gap.term.lower()}"] = now
 
@@ -185,13 +313,17 @@ def search_urls(payload: dict, *, limit: int = PAGES_PER_PASS) -> list[str]:
             continue
         host = (parts.hostname or "").lower()
         if parts.scheme != "https" or not host or parts.username or parts.password or DENIED_HOSTS.search(host) \
-                or host in hosts or parts.query or len(url) > 500:
+                or not trusted_host(host) or host in hosts or parts.query or len(url) > 500:
             continue
         hosts.add(host)
         chosen.append(f"https://{host}{parts.path or '/'}")
         if len(chosen) >= limit:
             break
     return chosen
+
+
+def _payload(answer: Any) -> dict:
+    return answer if isinstance(answer, dict) else {}
 
 
 def search_private(query: str, *, timeout: float = 30.0) -> dict:
@@ -219,26 +351,36 @@ class SelfLearner:
     def __init__(self, directory: Path, *, store, ledger, owner: str,
                  search: Callable[[str], dict] = search_private,
                  crawl: Callable[..., Any] = crawl_site, training_text: Path = TRAINING_TEXT,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time, records: Path | None = None):
         self.directory = Path(directory)
         self.store, self.ledger, self.owner = store, ledger, owner
         self.search, self.crawl, self.training_text, self.clock = search, crawl, Path(training_text), clock
+        # The continual state folder whose findings say what Janus needs (None: the seed curriculum only).
+        self.records = Path(records) if records is not None else None
         self.vocabulary = Vocabulary(self.directory / "vocabulary.json")
+
+    def _trusted_urls(self, gap: Gap) -> list[str]:
+        """Trusted result pages for the gap: the plain query, then once more on the domain's reference site."""
+        urls = search_urls(_payload(self.search(gap.query)))
+        if urls:
+            return urls
+        site = FALLBACK_SITE.get(gap.domain, DEFAULT_FALLBACK_SITE)
+        return search_urls(_payload(self.search(f"{gap.query[:MAX_QUERY_CHARS - 6 - len(site)]} site:{site}")))
 
     async def learn_once(self) -> dict:
         if self.ledger.paused() is not None:
             return {"outcome": "paused"}
         now = self.clock()
-        gap = self.vocabulary.next_gap(now=now)
+        needs = needs_from_records(self.records) if self.records is not None else []
+        gap = self.vocabulary.next_gap(now=now, needs=needs)
         if gap is None:
             return {"outcome": "nothing_to_learn"}
-        base = {"domain": gap.domain, "term": gap.term}
+        base = {"domain": gap.domain, "term": gap.term, "source": gap.source}
         try:
-            payload = self.search(gap.query)
+            urls = self._trusted_urls(gap)
         except (OSError, ValueError) as error:
             # Not studied: the same gap is tried again when the search answers.
             return {**base, "outcome": "search_unavailable", "reason": str(error)[:200]}
-        urls = search_urls(payload if isinstance(payload, dict) else {})
         kept, skipped, texts = [], 0, []
         limits = CrawlLimits(max_pages=PAGES_PER_SITE, max_depth=1, max_page_bytes=600_000,
                              max_total_bytes=900_000, request_timeout=15.0, total_timeout=45.0)
@@ -261,10 +403,11 @@ class SelfLearner:
             kept.append((url, crawled))
             texts.append(crawled.corpus())
         self.vocabulary.mark_studied(gap, now=now)
+        origin = "need: " if gap.source == "need" else ""
         if not kept:
             self.vocabulary.save()
             self.ledger.record("self_learning_pass", subject=f"{gap.domain}: {gap.term}",
-                               reason=f"searched; no page could be read ({skipped} skipped)")
+                               reason=f"{origin}searched; no trusted page could be read ({skipped} skipped)")
             return {**base, "outcome": "nothing_read", "pages": 0, "skipped": skipped}
         text = "\n\n".join(texts)
         new_terms = self.vocabulary.learn(text)
@@ -275,9 +418,9 @@ class SelfLearner:
                                                        "each site's robots.txt",
                            purpose="rag", reviewed=True,
                            crawl={"automatic": True, "self_learning": True, "domain": gap.domain, "term": gap.term,
-                                  "pages": [url for url, _ in kept]})
+                                  "need": gap.source == "need", "pages": [url for url, _ in kept]})
         self.ledger.record("self_learning_pass", subject=f"{gap.domain}: {gap.term}",
-                           reason=f"{len(kept)} pages kept as reference, {trainable} licensed for training, "
+                           reason=f"{origin}{len(kept)} pages kept as reference, {trainable} licensed for training, "
                                   f"{new_terms} new terms, {skipped} skipped")
         return {**base, "outcome": "learned", "pages": len(kept), "skipped": skipped, "new_terms": new_terms,
                 "trainable": trainable}
