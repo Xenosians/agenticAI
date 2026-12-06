@@ -1293,6 +1293,12 @@ class ContinualAutomationService:
         credentials = load_credentials(SNYK_CREDENTIALS)
         security = None if credentials is None else SnykScanner(
             self.ledger.directory.parent / "snyk", credentials=credentials, ledger=self.ledger)
+        candidates = None
+        if security is not None:
+            # Snyk act-upon, slice 2: the triage's upgrade lines are proven on the same VM after a passing suite.
+            from services.snyk_candidates import SnykCandidates
+
+            candidates = SnykCandidates(security.directory, ledger=self.ledger, pins=self._committed_pins)
         return CiRunner(
             self.ledger.directory.parent / "ci",
             vmid=ci["vmid"],
@@ -1302,18 +1308,45 @@ class ContinualAutomationService:
             head=github_head,
             remote=ssh_remote(host=ci["host"], user=ci["user"], key=CI_KEY, known_hosts=CI_KNOWN_HOSTS),
             security=security,
+            candidates=candidates,
         )
+
+    def _committed_pins(
+        self,
+        repository,
+    ) -> dict[str, str]:
+        """The packages ``repository`` pins directly, from its committed requirement files on this machine (HEAD,
+        never the working tree); none when the repository is not checked out here."""
+        root = dict(getattr(getattr(self.runtime, "settings", None), "git_repositories", None) or {}).get(
+            repository.key)
+        if not root:
+            return {}
+        from services.snyk_candidates import requirement_lines
+
+        texts = []
+        for name in ("requirements.txt", "requirements-control.txt"):
+            try:
+                result = subprocess.run(["git", "-C", str(root), "show", f"HEAD:{name}"], capture_output=True,
+                                        text=True, timeout=30)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if result.returncode == 0:
+                texts.append(result.stdout)
+        return requirement_lines("\n".join(texts))
 
     def _snyk_status(self) -> dict:
         security = getattr(self.ci_runner, "security", None)
         if security is None:
             return {"enabled": False}
+        candidates = getattr(self.ci_runner, "candidates", None)
         try:
             latest = security.latest()
             triage = {key: self.snyk_triage.latest(key) for key in latest} if self.snyk_triage is not None else {}
+            ready = {key: candidates.ready(key) for key in latest} if candidates is not None else {}
         except Exception:  # noqa: BLE001 - status never fails on the scan store
-            latest, triage = {}, {}
-        return {"enabled": True, "latest": latest, "triage": {key: value for key, value in triage.items() if value}}
+            latest, triage, ready = {}, {}, {}
+        return {"enabled": True, "latest": latest, "triage": {key: value for key, value in triage.items() if value},
+                "ready_to_upgrade": {key: value for key, value in ready.items() if value}}
 
     def _build_snyk_triage(
         self,

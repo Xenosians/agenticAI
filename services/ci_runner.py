@@ -208,7 +208,7 @@ class CiRunner:
     def __init__(self, directory: Path, *, vmid: int, repositories, leases, ledger,
                  head: Callable[[str], str], remote: Callable[..., tuple[int, str, str]],
                  report: Callable[[dict], None] | None = None, sleep: Callable[[float], None] = time.sleep,
-                 security=None):
+                 security=None, candidates=None):
         self.directory = Path(directory)
         self.vmid = int(vmid)
         self.repositories = list(repositories)
@@ -216,6 +216,8 @@ class CiRunner:
         self.report = report or (lambda result: None)
         self.sleep = sleep
         self.security = security
+        # Snyk act-upon, slice 2 (services/snyk_candidates.py): one upgrade candidate proven per passing suite.
+        self.candidates = candidates
 
     # ---- state -----------------------------------------------------------------------------------------------
 
@@ -314,6 +316,14 @@ class CiRunner:
                     result["security"] = self.security.scan(self.remote, repository, sha)
             except Exception as exc:  # noqa: BLE001 - the scan is extra: it never changes the suite's outcome
                 print(f"[CI] security scan failed repository={repository.key} error={type(exc).__name__}")
+        if self.candidates is not None and result.get("outcome") == "passed":
+            try:
+                candidate = self.candidates.run(self.remote, repository, sha)
+            except Exception as exc:  # noqa: BLE001 - a candidate is extra: it never changes the suite's outcome
+                print(f"[CI] snyk candidate failed repository={repository.key} error={type(exc).__name__}")
+                candidate = None
+            if candidate is not None:
+                result["candidate"] = candidate
         result.pop("checked_out", None)
         return result
 

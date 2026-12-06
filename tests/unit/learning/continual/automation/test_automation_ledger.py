@@ -424,7 +424,8 @@ def test_snyk_scans_ride_the_owners_ci_only_with_its_private_credentials_file(tm
         return build(folder, monkeypatch)[0]
 
     monkeypatch.setattr(service_module, "automation_policy", lambda: LAB)
-    assert built("a").ci_runner.security is None                 # no credentials file: CI runs without Snyk
+    without = built("a")
+    assert without.ci_runner.security is None and without.ci_runner.candidates is None   # no credentials: no Snyk
     credentials.write_text(json.dumps({"token": "11111111-2222-4333-8444-555555555555",
                                        "org": "99999999-8888-4777-8666-555555555555"}), encoding="utf-8")
     os.chmod(credentials, 0o600)
@@ -432,6 +433,10 @@ def test_snyk_scans_ride_the_owners_ci_only_with_its_private_credentials_file(tm
     assert service.ci_runner.security is not None
     assert service.status()["snyk"]["enabled"] is True and service.status()["snyk"]["latest"] == {}
     assert "11111111-2222" not in json.dumps(service.status())
+    # Slice 2: the same scan's upgrade lines are proven on the CI VM; none proven yet, so none ready.
+    assert service.ci_runner.candidates is not None
+    assert service.ci_runner.candidates.directory == service.ci_runner.security.directory
+    assert service.status()["snyk"]["ready_to_upgrade"] == {}
     if os.name == "posix":
         os.chmod(credentials, 0o644)                              # readable by others: refused
         assert built("c").ci_runner.security is None
