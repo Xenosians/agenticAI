@@ -22,10 +22,28 @@ from tools.capability_contract import required_arguments_for
 from tools.registry import get_tool
 
 
+AGENTS = Path(__file__).resolve().parents[5] / "subagents/agents"
+
+
 @pytest.fixture
-def production_registry():
+def production_registry(monkeypatch):
+    # What the hub registers in a deployment without the owner's machine-only switches.
+    from subagents.hub import registered_agents
+
+    monkeypatch.delenv("CLI_AGENT_ENABLED", raising=False)
     registry = AgentRegistry()
-    registry.register_many(load_agent_directory(Path(__file__).resolve().parents[5] / "subagents/agents"))
+    registry.register_many(registered_agents(load_agent_directory(AGENTS)))
+    return registry
+
+
+@pytest.fixture
+def owner_registry(monkeypatch):
+    # The owner's machine with the local CLI agent turned on.
+    from subagents.hub import registered_agents
+
+    monkeypatch.setenv("CLI_AGENT_ENABLED", "1")
+    registry = AgentRegistry()
+    registry.register_many(registered_agents(load_agent_directory(AGENTS)))
     return registry
 
 
@@ -488,3 +506,14 @@ def test_the_clause_union_needs_every_part_matched_and_more_than_one_specialist(
     selection = selector.select(user_request, production_registry)
     assert selection.reason != "clause_union"
     assert selection == selector._select(user_request, production_registry) or selection.reason != "clause_union"
+
+
+@pytest.mark.parametrize("user_request,expected", [
+    ("Which installed program can query JSON?", "cli_lookup"),
+    ("Show the usage text of jq", "cli_usage"),
+])
+def test_on_the_owners_machine_cli_requests_reach_the_cli_specialist(owner_registry, user_request, expected):
+    selection = DeterministicCandidateSelector().select(user_request, owner_registry)
+    disclosed = {name for candidate in selection.candidates for name in candidate.capability_names}
+    assert not selection.fallback_required, selection.reason
+    assert expected in disclosed

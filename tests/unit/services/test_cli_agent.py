@@ -1,0 +1,203 @@
+"""The local CLI agent's sandboxed runner (owner, 6 Dec 2026: "if like user wanna do tool calling into like cli that
+aren't really available ... the hub can ask this ai to do the job"; owner machine only).
+
+Each run is one program with structured arguments, no shell, inside bubblewrap: no network, no /home or /mnt, a
+read-only /usr, a small writable work folder, a cleared environment, resource limits and a timeout. Tests that need
+the real sandbox are skipped where bubblewrap or user namespaces are missing (the CI VM, GitHub's runners).
+"""
+import shutil
+import subprocess
+
+import pytest
+
+from services import cli_agent
+
+
+def _sandbox_works() -> bool:
+    if shutil.which("bwrap") is None:
+        return False
+    try:
+        return subprocess.run(["bwrap", "--unshare-all", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+                               "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--", "/usr/bin/true"],
+                              capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+needs_sandbox = pytest.mark.skipif(not _sandbox_works(), reason="bubblewrap with user namespaces is not available")
+
+
+@pytest.fixture
+def enabled(monkeypatch):
+    monkeypatch.setenv("CLI_AGENT_ENABLED", "1")
+
+
+def test_without_the_owners_switch_nothing_runs(monkeypatch):
+    monkeypatch.delenv("CLI_AGENT_ENABLED", raising=False)
+    for result in (cli_agent.run("jq", ["-n", "1+1"]), cli_agent.find("json"), cli_agent.help_text("jq")):
+        assert result["ok"] is False and result["error_code"] == "not_configured"
+
+
+@pytest.mark.parametrize("program", ["/usr/bin/jq", "../jq", "jq;rm", "j q", "", "-jq", "a" * 65, "bash", "sh",
+                                     "sudo", "env", "bwrap", "nsenter", "su", "dd", "rm", "curl", "ssh", "git"])
+def test_a_program_must_be_a_plain_installed_name_that_is_not_a_shell_or_an_escalation(enabled, program):
+    result = cli_agent.run(program, [])
+    assert result["ok"] is False and result["status"] == "denied"
+
+
+def test_arguments_are_a_bounded_list_of_strings(enabled):
+    assert cli_agent.run("jq", "-n 1")["status"] == "denied"
+    assert cli_agent.run("jq", [1])["status"] == "denied"
+    assert cli_agent.run("jq", ["x"] * (cli_agent.MAX_ARGS + 1))["status"] == "denied"
+    assert cli_agent.run("jq", ["x" * (cli_agent.MAX_ARG_CHARS + 1)])["status"] == "denied"
+    assert cli_agent.run("jq", ["a\x00b"])["status"] == "denied"
+    assert cli_agent.run("jq", ["-n"], stdin="x" * (cli_agent.MAX_STDIN_CHARS + 1))["status"] == "denied"
+    assert cli_agent.run("jq", ["-n"], timeout_seconds=cli_agent.MAX_TIMEOUT_SECONDS + 1)["status"] == "denied"
+
+
+def test_a_program_that_is_not_installed_is_reported_not_guessed(enabled, monkeypatch):
+    monkeypatch.setattr(cli_agent, "_resolve", lambda program: None)
+    result = cli_agent.run("frobnicate", ["--version"])
+    assert result["ok"] is False and result["error_code"] == "not_installed"
+
+
+def test_approval_is_needed_unless_the_program_and_its_first_argument_are_on_the_trusted_read_list():
+    assert cli_agent.needs_approval("jq", ["-n", "1+1"]) is False
+    assert cli_agent.needs_approval("bc", []) is False
+    assert cli_agent.needs_approval("python3", ["-c", "print(1)"]) is False
+    assert cli_agent.needs_approval("python3", ["script.py"]) is True
+    assert cli_agent.needs_approval("java", ["-version"]) is False
+    assert cli_agent.needs_approval("java", ["-jar", "x.jar"]) is True
+    assert cli_agent.needs_approval("ffmpeg", ["-i", "a"]) is True
+
+
+@needs_sandbox
+def test_a_trusted_program_runs_in_the_sandbox_and_its_json_comes_back_structured(enabled):
+    result = cli_agent.run("jq", ["-c", "{sum: (.n | add)}"], stdin='{"n": [1, 2, 3]}')
+    assert result["ok"] is True and result["exit_code"] == 0
+    assert result["json"] == {"sum": 6}
+    assert result["program"] == "jq" and result["sandbox"] == "bwrap"
+
+
+@needs_sandbox
+def test_the_sandbox_has_no_network_no_home_and_a_read_only_system(enabled):
+    probe = ("import os, socket\n"
+             "print(os.path.exists('/home'), os.path.exists('/mnt'), os.access('/usr', os.W_OK))\n"
+             "s = socket.socket(); s.settimeout(2)\n"
+             "try:\n    s.connect(('1.1.1.1', 53)); print('net')\n"
+             "except OSError:\n    print('no-net')\n"
+             "print(sorted(k for k in os.environ if k not in ('PATH', 'HOME', 'LANG', 'TMPDIR', 'PWD')))\n")
+    result = cli_agent.run("python3", ["-c", probe])
+    assert result["ok"] is True, result
+    assert result["stdout"].split("\n")[:3] == ["False False False", "no-net", "[]"]
+
+
+@needs_sandbox
+def test_a_run_that_writes_too_much_or_too_long_is_stopped(enabled):
+    big = cli_agent.run("python3", ["-c", "open('big', 'wb').write(b'0' * (200 * 1024 * 1024))"])
+    assert big["ok"] is False
+    slow = cli_agent.run("python3", ["-c", "import time; time.sleep(30)"], timeout_seconds=2)
+    assert slow["ok"] is False and slow["status"] == "timeout"
+
+
+@needs_sandbox
+def test_output_is_capped(enabled):
+    result = cli_agent.run("python3", ["-c", "print('x' * 100000)"])
+    assert result["ok"] is True and len(result["stdout"]) <= cli_agent.MAX_OUTPUT_CHARS + 40
+    assert result["truncated"] is True
+
+
+def _programs(monkeypatch, tmp_path, names):
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    for name in names:
+        program = folder / name
+        program.write_text("#!/bin/sh\n", encoding="utf-8")
+        program.chmod(0o755)
+    monkeypatch.setattr(cli_agent, "PROGRAM_FOLDERS", (folder,))
+    return folder
+
+
+def test_find_matches_installed_programs_by_name_and_manual_summary(enabled, monkeypatch, tmp_path):
+    _programs(monkeypatch, tmp_path, ["jq", "ffmpeg", "convert", "bash"])
+    summaries = {"jq": "Command-line JSON processor", "ffmpeg": "video converter",
+                 "convert": "convert between image formats"}
+    monkeypatch.setattr(cli_agent, "_summaries", lambda names: {n: summaries[n] for n in names if n in summaries})
+    monkeypatch.setattr(cli_agent, "_registry", lambda: [])
+    result = cli_agent.find("convert a video")
+    assert result["ok"] is True and result["complete"] is True and result["unmatched"] == []
+    assert [item["program"] for item in result["installed"]] == ["ffmpeg"]     # the only one matching both words
+    assert all(item["program"] != "bash" for item in result["installed"])      # never offered
+    partial = cli_agent.find("convert a spreadsheet")
+    assert partial["complete"] is False and partial["unmatched"] == ["spreadsheet"]
+    assert {item["program"] for item in partial["installed"]} == {"ffmpeg", "convert"}
+    assert cli_agent.find("json")["installed"][0] == {"program": "jq", "summary": "Command-line JSON processor",
+                                                      "approval": "not_needed"}
+
+
+def test_find_also_lists_cli_hub_entries_that_are_not_installed(enabled, monkeypatch, tmp_path):
+    _programs(monkeypatch, tmp_path, [])
+    monkeypatch.setattr(cli_agent, "_summaries", lambda names: {})
+    monkeypatch.setattr(cli_agent, "_registry", lambda: [
+        {"name": "drawio", "description": "Diagram editing and export", "entry_point": "cli-anything-drawio",
+         "category": "design", "install_cmd": "pip install x"},
+        {"name": "gimp", "description": "Raster image editing", "entry_point": "cli-anything-gimp",
+         "category": "image", "install_cmd": "pip install y"}])
+    result = cli_agent.find("export a diagram")
+    assert result["installed"] == []
+    assert result["installable"] == [{"name": "drawio", "entry_point": "cli-anything-drawio",
+                                      "summary": "Diagram editing and export", "source": "CLI-Hub"}]
+
+
+def test_a_wanted_word_that_begins_a_program_name_finds_it(enabled, monkeypatch, tmp_path):
+    _programs(monkeypatch, tmp_path, ["sha256sum", "c_rehash"])
+    monkeypatch.setattr(cli_agent, "_summaries", lambda names: {"c_rehash": "create links named by hash values"})
+    monkeypatch.setattr(cli_agent, "_registry", lambda: [])
+    assert [item["program"] for item in cli_agent.find("sha256 of this text")["installed"]] == ["sha256sum"]
+
+
+def test_a_partial_match_on_a_common_word_alone_is_not_offered(enabled, monkeypatch, tmp_path):
+    names = [f"tool{index}" for index in range(12)] + ["vlc-cli"]
+    _programs(monkeypatch, tmp_path, names)
+    summaries = {name: "convert addresses" for name in names[:12]} | {"vlc-cli": "play a video stream"}
+    monkeypatch.setattr(cli_agent, "_summaries", lambda wanted: {n: summaries[n] for n in wanted if n in summaries})
+    monkeypatch.setattr(cli_agent, "_registry", lambda: [])
+    result = cli_agent.find("convert a video")
+    assert [item["program"] for item in result["installed"]] == ["vlc-cli"] and result["complete"] is False
+
+
+def test_find_needs_words_to_search_for(enabled):
+    assert cli_agent.find("")["status"] == "denied"
+    assert cli_agent.find("x" * (cli_agent.MAX_NEED_CHARS + 1))["status"] == "denied"
+
+
+@needs_sandbox
+def test_help_is_the_programs_own_help_text_read_in_the_sandbox(enabled):
+    result = cli_agent.help_text("jq")
+    assert result["ok"] is True and "jq" in result["text"].lower() and result["program"] == "jq"
+    assert cli_agent.help_text("bash")["status"] == "denied"
+
+
+def test_the_run_policy_lets_a_trusted_read_through_and_asks_approval_for_anything_else(enabled, monkeypatch):
+    monkeypatch.setattr(cli_agent, "_resolve", lambda program: f"/usr/bin/{program}")
+    read = cli_agent.evaluate_run_policy("jq", ["-n", "1+1"])
+    assert read == {"ok": True, "status": "allowed", "risk": "read", "requires_approval": False}
+    change = cli_agent.evaluate_run_policy("ffmpeg", ["-i", "a.mp4", "b.webm"])
+    assert change == {"ok": True, "status": "allowed", "risk": "low", "requires_approval": True}
+    # The policy hands back no execution arguments: the model's call runs exactly as proposed (or approved).
+    assert "execution_arguments" not in read and "execution_arguments" not in change
+
+
+def test_the_run_policy_refuses_before_any_approval_is_created(enabled, monkeypatch):
+    monkeypatch.setattr(cli_agent, "_resolve", lambda program: None)
+    assert cli_agent.evaluate_run_policy("frobnicate", [])["error_code"] == "not_installed"
+    assert cli_agent.evaluate_run_policy("bash", ["-c", "id"])["status"] == "denied"
+    monkeypatch.delenv("CLI_AGENT_ENABLED")
+    assert cli_agent.evaluate_run_policy("jq", [])["error_code"] == "not_configured"
+
+
+def test_the_run_policy_takes_only_the_arguments_a_user_would_name(enabled, monkeypatch):
+    """Gateway pitfall (skill): a policy gets exactly the call's arguments; omitted optionals must not break it."""
+    monkeypatch.setattr(cli_agent, "_resolve", lambda program: f"/usr/bin/{program}")
+    assert cli_agent.evaluate_run_policy(program="jq")["ok"] is True
+    assert cli_agent.evaluate_run_policy(program="jq", args=["."], stdin="{}")["ok"] is True

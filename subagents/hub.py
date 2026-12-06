@@ -57,6 +57,19 @@ def serving_promotions(settings: Settings):
     return overrides(settings)
 
 
+def registered_agents(agents: list) -> list:
+    """The specialists this deployment registers.
+
+    Some exist only on the owner's own machine (owner, 6 Dec 2026: the local CLI agent is "my machine only not the
+    actual janus platform"). Without the owner's switch the hub never registers them, so their tools never enter
+    routing; their MCP tools refuse with not_configured as well.
+    """
+    from services.cli_agent import enabled as cli_agent_enabled
+
+    owner_machine_only = {"cli-specialist": cli_agent_enabled}
+    return [agent for agent in agents if agent.name not in owner_machine_only or owner_machine_only[agent.name]()]
+
+
 def build_hub(
     *,
     settings: Settings,
@@ -126,7 +139,7 @@ def build_hub(
     enabled_agents = []
 
     for agent in (
-        configured_agents
+        registered_agents(configured_agents)
     ):
 
         profile = (

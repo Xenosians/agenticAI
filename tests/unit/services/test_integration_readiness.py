@@ -122,3 +122,13 @@ def test_operations_setup_follows_the_targets_its_tools_read():
     nothing = by_id(integration_readiness(settings(ai_host="", phoenix_base_url=None)))
     assert nothing["operations"]["state"] == "not_configured"
     assert nothing["operations"]["missing"] == ["OPERATIONS_CONTAINERS or OPERATIONS_HEALTH_URLS"]
+
+
+def test_the_local_cli_agent_is_set_up_only_where_the_owner_turned_it_on(monkeypatch):
+    """Owner machine only (6 Dec 2026): any other deployment shows the family as not configured, naming the switch."""
+    monkeypatch.delenv("CLI_AGENT_ENABLED", raising=False)
+    row = by_id(integration_readiness(settings()))["cli_agent"]
+    assert (row["state"], row["missing"], row["kind"]) == ("not_configured", ["CLI_AGENT_ENABLED"], "local")
+    assert row["capabilities"] == ["cli_lookup", "cli_run", "cli_usage"] and row["mode"] == "read_write"
+    monkeypatch.setenv("CLI_AGENT_ENABLED", "1")
+    assert by_id(integration_readiness(settings()))["cli_agent"]["state"] == "configured"

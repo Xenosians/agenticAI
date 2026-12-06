@@ -15,6 +15,8 @@ from tools.access.catalog import (
     ACCESS_TOOLS,
 )
 
+from tools.cli.catalog import CLI_TOOLS
+
 from tools.atlassian.catalog import (
     ATLASSIAN_TOOLS,
 )
@@ -522,7 +524,7 @@ def merge_capability_catalog(target: dict, catalog: dict):
 
 
 for catalog in (ACCOUNT_TOOLS, ACCESS_TOOLS, ATLASSIAN_TOOLS, ASSET_TOOLS,
-                DEVELOPER_TOOLS, DIRECTORY_TOOLS, GIT_TOOLS, KNOWLEDGE_TOOLS,
+                CLI_TOOLS, DEVELOPER_TOOLS, DIRECTORY_TOOLS, GIT_TOOLS, KNOWLEDGE_TOOLS,
                 JIRA_TOOLS, TICKETING_TOOLS, NETWORKING_TOOLS,
                 OPERATIONS_TOOLS, PROXMOX_TOOLS, SERVICE_DESK_TOOLS):
     merge_capability_catalog(TOOLS, catalog)

@@ -111,3 +111,32 @@ def test_the_hub_serves_a_specialist_janus_promoted_with_its_promoted_model(tmp_
     assert registry.get("proxmox-specialist").model == "proxmox-auto-1"
     assert registry.get("networking-specialist").model == "hub-main"
     assert agents[0].model == "hub-main"
+
+
+def _hub_with_agents(tmp_path, monkeypatch, agents):
+    import subagents.hub as hub_module
+    from subagents.hub import build_hub
+
+    monkeypatch.setattr(hub_module, "load_agent_directory", lambda _directory: list(agents))
+    settings = Settings(_env_file=None, asset_backend="mock", knowledge_backend="mock", agents_dir=tmp_path,
+                        model_profiles={"hub-main": ModelProfileSettings(backend="ministral", model_path=tmp_path)})
+
+    class Models:
+        def exists(self, _key):
+            return True
+
+        def model_profile(self, key):
+            return settings.require_model_profile(key)
+
+    hub = build_hub(settings=settings, model_manager=Models(), inference=object(), tool_gateway=object())
+    return {agent.name for agent in hub.runtime.agent_registry.list_agents()}
+
+
+def test_the_local_cli_specialist_is_routed_to_only_where_the_owner_turned_it_on(tmp_path, monkeypatch):
+    """Owner machine only (6 Dec 2026): elsewhere the hub never registers it, so its tools never enter routing."""
+    agents = [agent for agent in load_agent_directory(AGENTS_DIR) if agent.name in ("cli-specialist", "knowledge-specialist")]
+    assert {agent.name for agent in agents} == {"cli-specialist", "knowledge-specialist"}
+    monkeypatch.delenv("CLI_AGENT_ENABLED", raising=False)
+    assert _hub_with_agents(tmp_path, monkeypatch, agents) == {"knowledge-specialist"}
+    monkeypatch.setenv("CLI_AGENT_ENABLED", "1")
+    assert _hub_with_agents(tmp_path, monkeypatch, agents) == {"cli-specialist", "knowledge-specialist"}

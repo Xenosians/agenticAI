@@ -78,6 +78,9 @@ def compact_router_catalog(specialists: list[dict], *, factor_defaults: bool = F
         # grounded argument has exactly one description, its own or the shared one.
         shared = _shared_descriptions(capabilities)
         for capability in capabilities.values():
+            # The capabilities dictionary key IS the exact name; repeating it in
+            # every entry cost about 1,000 routing prompt tokens (6 Dec 2026).
+            capability.pop("name", None)
             metadata = capability["intent_metadata"]
             own = {argument: text for argument, text in (metadata.get(DESCRIPTIONS) or {}).items()
                    if shared.get(argument) != text}
@@ -97,7 +100,8 @@ def render_router_catalog(specialists: list[dict], *, factor_defaults: bool = Fa
                 if factor_defaults else "")
     return (
         "Catalog format: specialists[].capabilities lists exact names in the shared "
-        "capabilities dictionary. A specialist may only receive capabilities in its own list. "
+        "capabilities dictionary, whose keys are those exact capability names. "
+        "A specialist may only receive capabilities in its own list. "
         "Shared semantic fields occur once in intent_metadata; they retain their full meaning."
         + defaults + "\n"
         + json.dumps(compact_router_catalog(specialists, factor_defaults=factor_defaults),

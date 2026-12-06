@@ -68,6 +68,10 @@ def build_cases(run: str, project: str, pool: str | None = None) -> list[tuple[s
         ("service-status", "workspace_service_status", "Show the Docker Compose service status for projectOps/.runtime/mvp-workspace.", None),
         ("service-logs", "workspace_service_logs", "Show recent logs of the git service in projectOps/.runtime/mvp-workspace.", None),
         ("process-exec", "process_exec", "Run pwd in the workspace.", "auto"),
+        # --- local CLI agent (owner machine only; refuses with not_configured elsewhere) ---
+        ("cli-lookup", "cli_lookup", "Which installed program can query JSON?", None),
+        ("cli-usage", "cli_usage", "Show the usage text of jq.", None),
+        ("cli-run", "cli_run", 'Use jq to get the name field from {"name": "matrix"}.', "auto"),
         ("git-status", "workspace_git_status", "What's the current Git status of mvp?", None),
         ("git-branches", "workspace_git_branches", "Which local Git branches exist in mvp?", None),
         ("git-log", "workspace_git_log", "Show me recent mvp Git commits.", None),

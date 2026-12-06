@@ -15,10 +15,12 @@
 -- A file whose bytes do not match the pinned digest refuses every change.
 
 -- Every change tool Janus had on 1 December 2026 (the image download and profile VM create were added
--- the same day by the owner's "if mutation tools isn't available yet then create it"). A tool added later
--- stays refused until it is listed here.
+-- the same day by the owner's "if mutation tools isn't available yet then create it"), plus cli_run, the owner's
+-- local CLI agent (6 December 2026; a sandboxed program run that exists only on the owner's machine). A tool
+-- added later stays refused until it is listed here.
 local ALLOWED_TOOLS = {
-  "account_create", "asset_assign", "asset_unassign", "atlassian_user_invite", "disable_user", "enable_user",
+  "account_create", "asset_assign", "asset_unassign", "atlassian_user_invite", "cli_run", "disable_user",
+  "enable_user",
   "grant_access", "jira_project_archive", "jira_project_create", "jira_project_delete",
   "jira_project_update", "mailbox_create", "network_tailnet_device_remove", "network_tailnet_device_set",
   "network_tailnet_dns_set", "network_tailnet_grant_add", "network_tailnet_grant_remove",

@@ -61,3 +61,24 @@ def test_the_order_follows_the_catalog_and_is_stable():
     tool = {"required_arguments": ["name", "summary"], "grounded_arguments": [],
             "derived_arguments": ["summary", "name"], "parameters": {"name": {}, "summary": {}}}
     assert generated_arguments(tool, {"name": "lab-1", "summary": "s t"}, "please") == ["summary", "name"]
+
+
+RUN = {
+    "required_arguments": ["program"],
+    "grounded_arguments": ["program"],
+    "derived_arguments": ["args", "stdin"],
+    "parameters": {"program": {"type": "str"}, "args": {"type": "list[str]"}, "stdin": {"type": "str"}},
+}
+
+
+def test_a_list_of_arguments_janus_composed_is_generated():
+    """The CLI agent's cli_run (6 Dec 2026): arguments Janus wrote stay flagged for the owner's review."""
+    assert generated_arguments(RUN, {"program": "ffmpeg", "args": ["-i", "a.mp4", "-c:v", "libvpx", "b.webm"]},
+                               "convert a.mp4 to webm with ffmpeg") == ["args"]
+
+
+def test_a_list_whose_every_item_the_owner_wrote_is_not_generated():
+    """Every list value used to count as generated, even "-u +%F" typed by the owner, which flags exact commands
+    the owner wrote as if Janus made them up. An empty list is empty, like an empty string."""
+    assert generated_arguments(RUN, {"program": "date", "args": ["-u", "+%F"]}, "Run date -u +%F") == []
+    assert generated_arguments(RUN, {"program": "date", "args": []}, "Run date") == []

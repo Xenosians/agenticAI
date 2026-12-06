@@ -31,6 +31,9 @@ def _in_owner_words(value: Any, request: str) -> bool:
     if isinstance(value, str):
         plain = _plain(value)
         return bool(plain) and plain in _plain(request)
+    if isinstance(value, list):
+        # A list (a program's arguments) is the owner's words only when every item is.
+        return bool(value) and all(_in_owner_words(item, request) for item in value)
     return False
 
 
@@ -50,7 +53,7 @@ def generated_arguments(tool: dict, arguments: dict, request: str) -> list[str]:
         if name in grounded or name not in arguments:
             continue
         value = arguments[name]
-        if value is None or (isinstance(value, str) and not value.strip()):
+        if value is None or (isinstance(value, str) and not value.strip()) or value == []:
             continue
         if not _in_owner_words(value, request):
             listed.append(name)

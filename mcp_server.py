@@ -99,6 +99,8 @@ from tools.developer.mcp import (
     register_developer_tools,
 )
 
+from tools.cli.mcp import register_cli_tools
+
 from tools.git.mcp import (
     register_git_tools,
 )
@@ -773,6 +775,12 @@ def create_mcp_server(
     register_developer_tools(
         server
     )
+
+    # ============================================================
+    # LOCAL CLI AGENT (owner machine only; refuses unless enabled)
+    # ============================================================
+
+    register_cli_tools(server)
 
     # Fail closed if the model-facing catalog disagrees with the
     # actual executable function signatures.

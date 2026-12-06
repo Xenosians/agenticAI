@@ -56,8 +56,10 @@ def test_the_compact_catalog_states_shared_defaults_once_and_loses_no_constraint
     assert factored["capabilities"].keys() == full["capabilities"].keys()
     for name, capability in full["capabilities"].items():
         stored = factored["capabilities"][name]
+        # The dictionary key IS the name: the factored entry does not repeat it (about 1,000 prompt tokens).
+        assert "name" not in stored
         assert {key: value for key, value in stored.items() if key != "intent_metadata"} == \
-            {key: value for key, value in capability.items() if key != "intent_metadata"}
+            {key: value for key, value in capability.items() if key not in ("intent_metadata", "name")}
         shared = factored["argument_descriptions"]
         metadata = {**defaults, **stored["intent_metadata"]}
         own = metadata.get("grounded_argument_descriptions", {})

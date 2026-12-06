@@ -21,6 +21,7 @@ from tools.access.catalog import ACCESS_TOOLS
 from tools.account.catalog import ACCOUNT_TOOLS
 from tools.assets.catalog import ASSET_TOOLS
 from tools.atlassian.catalog import ATLASSIAN_TOOLS
+from tools.cli.catalog import CLI_TOOLS
 from tools.developer.catalog import DEVELOPER_TOOLS
 from tools.directory.catalog import DIRECTORY_TOOLS
 from tools.git.catalog import GIT_TOOLS
@@ -139,6 +140,14 @@ def _operations(settings):
     return "not_configured", ["OPERATIONS_CONTAINERS or OPERATIONS_HEALTH_URLS"]
 
 
+def _cli_agent(_settings):
+    # The owner's local CLI agent (owner machine only): the MCP server's environment carries the switch, which the
+    # owner's start script sets from ~/.config/janus-live/cli-agent. Nothing is probed or run here.
+    from services.cli_agent import ENABLE_VARIABLE, enabled
+
+    return ("configured", []) if enabled() else ("not_configured", [ENABLE_VARIABLE])
+
+
 def _workspace(_settings):
     # Repository and process work runs inside the configured workspace root.
     return "configured", []
@@ -177,6 +186,7 @@ PROVIDER_FAMILIES: tuple[ProviderFamily, ...] = (
     ProviderFamily("proxmox", "Proxmox VE", "provider", _proxmox, frozenset(PROXMOX_TOOLS)),
     ProviderFamily("dns_check", "DNS integrity check", "local", _dns_check, frozenset(DNS_CHECK_TOOLS)),
     ProviderFamily("operations", "Platform operations", "provider", _operations, frozenset(OPERATIONS_TOOLS)),
+    ProviderFamily("cli_agent", "Local CLI agent (owner machine)", "local", _cli_agent, frozenset(CLI_TOOLS)),
     ProviderFamily("workspace", "Workspace and Git", "local", _workspace, frozenset(
         set(DEVELOPER_TOOLS) | set(GIT_TOOLS) | _WORKSPACE_INLINE)),
 )
