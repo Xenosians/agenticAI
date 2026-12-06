@@ -55,6 +55,7 @@ from tools.operations.catalog import OPERATIONS_TOOLS
 from tools.servicedesk.catalog import SERVICE_DESK_TOOLS
 
 from tools.presentation import (
+    format_directory_created,
     format_access_check_result,
     format_account_status_result,
     format_generic_approval,
@@ -330,6 +331,9 @@ TOOLS = {
             ),
         },
     },
+
+    "result_formatter":
+        format_directory_created,
 
     "approval_formatter":
         format_generic_approval,

@@ -15,6 +15,11 @@ intent or a change without approval are never narrowed.
 A second one (`argument_fit`): a read intent naming several reads keeps the one read whose trusted parameters take
 every argument the intent bound, when exactly one does. The bound names and values are unchanged and are still
 checked against the message; with nothing bound, or two reads that fit, nothing is narrowed.
+
+Recorded by the QA user (6 Dec 2026): the list of delegations closed before its last object ("}]}]"), and a
+one-value argument list written inside a string without escaping its quotes ('"group":"["vpn"]"'). Both have one
+possible result: the closers are put in the only valid order when there are enough of them, and the unescaped list
+becomes that one value, kept only when it lands in an intent's arguments.
 """
 from __future__ import annotations
 
@@ -29,10 +34,12 @@ def _closing_order(text: str) -> str | None:
     """The text with its trailing closers in the only valid order, or None.
 
     Applies only when everything from the first unmatched closer on is closers
-    and there are at least as many of each kind as the open containers need:
-    every key and value was already written inside the container that was open
-    when it was written, so only one order of the final closers is valid. Fewer
-    closers could mean a cut-off plan; that is never completed here.
+    and there are at least as many of them as the open containers need: every
+    key and value was already written inside the container that was open when
+    it was written, so only one order (and kind) of the final closers is valid.
+    A closer's kind carries no content (live 6 Dec 2026: "}]}]" where "}}]}" was
+    needed, the list closed before its last object). Fewer closers could mean a
+    cut-off plan; that is never completed here.
     """
     stack: list[str] = []
     in_string = escaped = False
@@ -54,8 +61,7 @@ def _closing_order(text: str) -> str | None:
                 continue
             tail = "".join(text[index:].split())
             needed = "".join(_CLOSER[opener] for opener in reversed(stack))
-            if (set(tail) - set("}]")
-                    or any(tail.count(closer) < needed.count(closer) for closer in "}]")):
+            if set(tail) - set("}]") or len(tail) < len(needed):
                 return None
             return text[:index] + needed
     return None
@@ -89,6 +95,38 @@ def _intent_constants(plan: Any) -> list[str]:
 
 # One plain value written as a list inside a string: '["hv-west"]' or '[hv-west]' (no comma, quote mix or nesting).
 _ONE_VALUE_IN_BRACKETS = re.compile(r'\[\s*(?:"([^"\[\],]+)"|([^"\[\],\s][^"\[\],]*?))\s*\]')
+# The same list written inside a string WITHOUT escaping its quotes: "group":"["vpn"]" (live 6 Dec 2026).
+_UNESCAPED_ONE_VALUE = re.compile(r'("[A-Za-z_][A-Za-z0-9_]*"\s*:\s*)"\["([^"\\\[\],]+)"\]"(?=\s*[,}])')
+
+
+def _unescaped_lists(text: str) -> tuple[str, list[tuple[str, str]]] | None:
+    """The text with each '"name":"["value"]"' written as '"name":["value"]', and the (name, value) pairs; or None.
+
+    The caller keeps the result only when it parses and every pair is an argument of an intent's allowed or
+    forbidden arguments, so the pattern never changes anything else.
+    """
+    pairs: list[tuple[str, str]] = []
+
+    def unquote(match: re.Match) -> str:
+        pairs.append((match.group(1).split('"')[1], match.group(2)))
+        return f'{match.group(1)}["{match.group(2)}"]'
+
+    repaired = _UNESCAPED_ONE_VALUE.sub(unquote, text)
+    return (repaired, pairs) if pairs else None
+
+
+def _only_argument_lists(plan: Any, pairs: list[tuple[str, str]]) -> bool:
+    """True when every repaired (name, value) is a one-element argument list of some intent."""
+    found: list[tuple[str, str]] = []
+    delegations = plan.get("delegations") if isinstance(plan, dict) else None
+    for delegation in delegations if isinstance(delegations, list) else ():
+        intent = delegation.get("intent") if isinstance(delegation, dict) else None
+        for field in ("allowed_arguments", "forbidden_arguments"):
+            arguments = intent.get(field) if isinstance(intent, dict) else None
+            for name, value in (arguments.items() if isinstance(arguments, dict) else ()):
+                if isinstance(value, list) and len(value) == 1 and (name, value[0]) in pairs:
+                    found.append((name, value[0]))
+    return sorted(found) == sorted(pairs)
 
 
 def _argument_lists(plan: Any) -> list[str]:
@@ -203,14 +241,25 @@ def parse_routing_plan(response: str, tool_lookup: Callable[[str], dict | None] 
     try:
         plan = json.loads(response)
     except json.JSONDecodeError as original:
-        reordered = _closing_order(response)
-        if reordered is None:
-            raise
+        text, pairs = response, []
+        unescaped = _unescaped_lists(response)
+        if unescaped is not None:
+            text, pairs = unescaped
+        plan = None
         try:
-            plan = json.loads(reordered)
+            plan = json.loads(text)
         except json.JSONDecodeError:
+            reordered = _closing_order(text)
+            if reordered is not None:
+                try:
+                    plan = json.loads(reordered)
+                    repairs.append("closing_order")
+                except json.JSONDecodeError:
+                    plan = None
+        if plan is None or (pairs and not _only_argument_lists(plan, pairs)):
             raise original from None
-        repairs.append("closing_order")
+        if pairs:
+            repairs.insert(0, "unescaped_list")
     repairs.extend(_intent_constants(plan))
     repairs.extend(_argument_lists(plan))
     repairs.extend(_companion_reads(plan, tool_lookup))

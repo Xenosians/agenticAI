@@ -77,6 +77,22 @@ def test_a_succeeded_change_carries_its_tools_own_answer_for_the_chat():
     assert "answer" not in evidence
 
 
+def test_an_approved_folder_creation_says_which_folder_was_created_and_where():
+    # The last change tool without its own answer (6 Dec 2026): workspace_mkdir still read "Approved action
+    # executed successfully." The answer names the folder and the workspace directory from the runner's evidence.
+    evidence = {"ok": True, "status": "success", "executable": "mkdir", "args": ["reports-2026"],
+                "cwd": "/srv/workspace", "exit_code": 0, "stdout": "", "stderr": "", "timed_out": False,
+                "duration_ms": 3}
+    payload = build_approval_protocol_payload(
+        "approval-9",
+        {"ok": True, "approval": {"status": "approved", "tool": "workspace_mkdir"}, "result": evidence,
+         "replayed": False},
+    )
+
+    assert payload["result"]["answer"] == "Created the folder reports-2026 in /srv/workspace."
+    assert {key: payload["result"][key] for key in evidence} == evidence
+
+
 def test_an_answer_the_tool_already_gave_is_kept():
     payload = build_approval_protocol_payload(
         "approval-6",

@@ -41,6 +41,47 @@ TWO_READS_WITHOUT_CONSTANTS = (
 )
 
 
+# Recorded by the QA user (6 Dec 2026, 02:26Z), complete: the delegations list closed before its last object ("}]}]"
+# where "}}]}" was needed). Every container was opened before that point, so one closing order is valid.
+QA_LIST_CLOSED_EARLY = (
+    '{"delegations":[{"agent":"networking-specialist","instructions":"Read uptime and load metrics of the OpenWrt '
+    'router","intent":{"summary":"Check OpenWrt router uptime and load","effect":"read","allowed_tools":'
+    '["network_router_health"],"forbidden_arguments":{},"allowed_arguments":{}}]}]'
+)
+# Recorded (6 Dec 2026, 03:08Z): a one-value list written inside a string without escaping its quotes.
+QA_UNESCAPED_LIST_IN_A_STRING = (
+    '{"delegations":[{"agent":"identity-specialist","instructions":"list members of the vpn group","intent":'
+    '{"summary":"Retrieve vpn group members","effect":"read","allowed_tools":["group_members"],'
+    '"forbidden_arguments":{},"allowed_arguments":{"group":"["vpn"]"},"forbidden_arguments":{},'
+    '"max_tool_calls":1,"clarification_required":false}}]}'
+)
+
+
+def test_a_list_closed_before_its_last_object_is_put_in_the_only_valid_order():
+    plan, repairs = parse_routing_plan(QA_LIST_CLOSED_EARLY)
+    assert repairs[0] == "closing_order"
+    [delegation] = plan["delegations"]
+    assert delegation["intent"]["allowed_tools"] == ["network_router_health"]
+
+
+def test_a_one_value_list_written_unescaped_inside_a_string_is_that_value():
+    plan, repairs = parse_routing_plan(QA_UNESCAPED_LIST_IN_A_STRING)
+    assert "unescaped_list" in repairs
+    assert plan["delegations"][0]["intent"]["allowed_arguments"] == {"group": ["vpn"]}
+
+
+@pytest.mark.parametrize("response", [
+    # Two values, or a value that itself holds a quote or bracket, are never guessed.
+    '{"delegations":[{"agent":"a","intent":{"allowed_arguments":{"group":"["vpn","ops"]"}}}]}',
+    '{"delegations":[{"agent":"a","intent":{"allowed_arguments":{"group":"["v"pn"]"}}}]}',
+    # Outside an argument value the pattern means nothing.
+    '{"delegations":[{"agent":"a","instructions":"x"["vpn"]"y"}]}',
+])
+def test_any_other_unescaped_quote_stays_malformed(response):
+    with pytest.raises(json.JSONDecodeError):
+        parse_routing_plan(response)
+
+
 def test_a_valid_complete_plan_is_parsed_without_any_repair():
     plan = '{"delegations":[]}'
     assert parse_routing_plan(plan) == ({"delegations": []}, ())
@@ -282,6 +323,31 @@ def test_a_capability_sent_to_the_wrong_specialist_gets_feedback_naming_its_owne
     feedback = next(message["content"] for message in inference.calls[1]["messages"]
                     if message["role"] == "system" and "VALIDATION FEEDBACK" in message["content"])
     assert "account_status belongs to account-specialist" in feedback
+
+
+def test_an_invented_specialist_name_gets_feedback_naming_the_capabilitys_owner(registry):
+    """Recorded by the QA user (5-6 Dec 2026, twice): the hub sent network_tailnet_device_set to
+    "network-tailnet-specialist", which does not exist; the repair was told only that the name is unknown and
+    repeated it. The feedback names the capability's trusted owner, exactly as for a wrong existing agent."""
+    request = "On the tailnet, let gateway-2 serve its advertised 172.20.0.0/16 subnet."
+    selection = CandidateSet((Candidate("networking-specialist", ("network_tailnet_devices",)),), confidence=1)
+
+    def plan(agent):
+        return json.dumps({"delegations": [{"agent": agent, "instructions": "List tailnet devices",
+                                            "intent": {"summary": "tailnet devices", "effect": "read",
+                                                       "allowed_tools": ["network_tailnet_devices"],
+                                                       "forbidden_tools": [], "allowed_arguments": {},
+                                                       "forbidden_arguments": {}, "max_tool_calls": 1,
+                                                       "clarification_required": False}}]})
+
+    router, inference = local_router(registry, selection, plan("network-tailnet-specialist"),
+                                     plan("networking-specialist"))
+    routes = asyncio.run(router.route_with_repair(request))
+    assert [route.agent_name for route in routes] == ["networking-specialist"]
+    feedback = next(message["content"] for message in inference.calls[1]["messages"]
+                    if message["role"] == "system" and "VALIDATION FEEDBACK" in message["content"])
+    assert "network-tailnet-specialist" in feedback
+    assert "network_tailnet_devices belongs to networking-specialist" in feedback
 
 
 # Recorded (17 Nov, compact): the right single capability, but the node the user named was not bound.

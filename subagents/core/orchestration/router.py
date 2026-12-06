@@ -960,9 +960,18 @@ class LLMRouter:
                 )
             ):
 
+                # An invented name (QA user, 5-6 Dec 2026: "network-tailnet-specialist") is repaired faster when the
+                # feedback names the trusted owner of each capability it listed, as for a wrong existing agent.
+                raw_intent = delegation.get("intent")
                 self._contract_error(
                     "Hub router referenced an unknown "
                     f"specialist: {agent_name}"
+                    + self._owner_hint(
+                        raw_intent.get("allowed_tools") if isinstance(raw_intent, dict) else None,
+                        agent_name,
+                        None if candidates is None else {
+                            item.agent_name: set(item.capability_names) for item in candidates.candidates},
+                    )
                 )
 
                 continue

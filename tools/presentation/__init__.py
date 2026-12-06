@@ -174,6 +174,21 @@ def format_process_result(
     )
 
 
+def format_directory_created(
+    result: dict[
+        str,
+        Any,
+    ],
+) -> str:
+    """The answer for an approved workspace_mkdir: which folder, and in which workspace directory."""
+    args = result.get("args")
+    name = args[0] if isinstance(args, list) and len(args) == 1 and isinstance(args[0], str) else None
+    where = result.get("cwd") if isinstance(result.get("cwd"), str) else None
+    if result.get("exit_code") != 0 or not name:
+        return "The approved local process completed successfully."
+    return f"Created the folder {name}" + (f" in {where}." if where else ".")
+
+
 def format_workspace_read_result(
     result: dict[
         str,
