@@ -237,6 +237,24 @@ def test_only_a_finished_triage_is_acted_on_and_a_bumped_pin_is_no_longer_ready(
     assert earlier.ready("ai") == []
 
 
+@pytest.mark.parametrize("pins,ready", [
+    ({"pypdf": "pypdf>=7.1.1,<8"}, False),          # live 6 Dec 2026: bumped at 2a406ba, still listed until re-triage
+    ({"pypdf": "pypdf==7.1.1"}, False),
+    ({"pypdf": "pypdf==7.2"}, False),
+    ({"pypdf": "pypdf>=6.9.1,<7"}, True),           # the old range still admits the vulnerable version
+    ({"pypdf": "pypdf"}, True),
+    ({}, True),                                     # not pinned here at all: the run's record stands
+])
+def test_a_candidate_whose_committed_pins_already_require_the_fix_is_not_ready(tmp_path, clock, pins, ready):
+    """The triage is refreshed only by the next Snyk scan; until then a pin bump already committed must not keep the
+    candidate on the owner's ready list. Read from the committed requirement lines only."""
+    ledger = AutomationLedger(tmp_path / "automation")
+    proof = SnykCandidates(triage_file(tmp_path), ledger=ledger, pins=lambda r: PINS, clock=lambda: clock[0])
+    proof.run(Vm(), AI, SHA)
+    proof.pins = lambda repository: pins
+    assert [item["package"] for item in proof.ready("ai")] == (["pypdf"] if ready else [])
+
+
 def test_a_paused_owner_runs_no_candidate(candidates):
     proof, ledger = candidates
     ledger.pause(by="owner", reason="test")

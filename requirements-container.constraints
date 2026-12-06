@@ -6,7 +6,7 @@ accelerate==1.14.0
 bitsandbytes==0.50.2
 mistral-common==1.11.7
 mcp==2.1.1
-pydantic==2.13.5
+pydantic==2.14.2
 jsonschema==4.26.0
 ldap3==2.9.1
 pydantic-settings==2.15.0

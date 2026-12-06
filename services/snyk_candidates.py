@@ -198,14 +198,21 @@ class SnykCandidates:
         return plan if isinstance(plan, list) else None
 
     def ready(self, repository: str) -> list[dict]:
-        """Candidates whose suite passed on the CI VM and that the newest triage still lists: ready for an ordinary
-        gated pin bump (a bumped pin drops out of the plan, and so out of this list)."""
+        """Candidates whose suite passed on the CI VM, that the newest triage still lists, and whose committed pins
+        do not already require the fixed version: ready for an ordinary gated pin bump. The triage is refreshed only
+        by the next scan (live 6 Dec 2026: pypdf and pyarrow stayed listed after their bump at 2a406ba), so the
+        committed requirement lines are read too."""
         plan = self._plan(repository)
         listed = None if plan is None else {(line.get("package"), line.get("to")) for line in plan
                                              if isinstance(line, dict) and line.get("action") == "upgrade"}
+        try:
+            pins = {_normalized(name): line for name, line in (self.pins(repository) or {}).items()}
+        except Exception:  # noqa: BLE001 - an unreadable checkout hides nothing: every passed run stays listed
+            pins = {}
         return [{key: run[key] for key in ("package", "from", "to", "sha")}
                 for run in self._load(repository).get("runs") or []
-                if run.get("outcome") == "passed" and (listed is None or (run.get("package"), run.get("to")) in listed)]
+                if run.get("outcome") == "passed" and (listed is None or (run.get("package"), run.get("to")) in listed)
+                and not requires_at_least(pins.get(_normalized(str(run.get("package") or ""))), str(run.get("to")))]
 
     def run(self, remote, repository, sha: str) -> dict | None:
         """Prove the next candidate of ``repository`` at ``sha`` on the VM (one per call), or None when there is
@@ -271,6 +278,21 @@ class SnykCandidates:
                                    f"with {candidate['package']}=={candidate['to']} at {sha[:12]}: "
                                    f"{(failures or ['the suite failed'])[-1][:160]}; the pin stays{restored}"))
         return run
+
+
+def requires_at_least(requirement: str | None, version: str) -> bool:
+    """True when a requirement line already excludes every version below ``version``: an exact pin (``==``) at or
+    above it, or a lower bound (``>=`` at or above it, ``>`` at or above it). Anything else, including no line, an
+    unparsable one or an older bound, is False, so a candidate stays listed."""
+    if not requirement or not _VERSION.fullmatch(version):
+        return False
+    target = _version(version)
+    for operator, bound in re.findall(r"(==|>=|>)\s*([0-9][0-9A-Za-z.+!-]*)", requirement.split(";", 1)[0]):
+        if not _VERSION.fullmatch(bound):
+            continue
+        if _version(bound) >= target:
+            return True
+    return False
 
 
 def requirement_lines(text: str) -> dict[str, str]:
