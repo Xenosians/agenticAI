@@ -17,6 +17,7 @@ from subagents.llm.runtime.observability import (
     emit_inference_metric,
 )
 from subagents.llm.runtime.scheduler import GpuScheduler, InferencePriority
+from subagents.llm.runtime.background import BackgroundYielded
 from subagents.llm.runtime.stages import ANSWER_STAGES, InferenceStage, StagePolicy, resolve_stage_policy
 from services.job_metrics import report_inference_metric
 
@@ -296,6 +297,9 @@ class InferenceCoordinator:
                 request_budget = exc.request_token_budget
                 output_cap = exc.output_tokens
                 estimated_input = exc.mandatory_tokens
+            elif isinstance(exc, BackgroundYielded):
+                # Owner background work gave the model to a user; not a model failure.
+                outcome = "yielded"
             raise
         finally:
             if observe_local:

@@ -21,6 +21,7 @@ from transformers import (
 )
 
 from services.lua_adapters.model_loading import from_pretrained as lua_from_pretrained
+from subagents.llm.runtime.background import check_not_yielded, with_stop_criteria
 
 from subagents.llm.runtime.base import (
     GenerationOutput,
@@ -436,6 +437,11 @@ class MinistralHubBackend(
         self,
         **kwargs,
     ):
+        # Owner background work stops at its next decode step once a user
+        # job starts (subagents/llm/runtime/background.py); user work is never
+        # given a stop.
+        kwargs = with_stop_criteria(kwargs)
+
         try:
             from peft import PeftModel
         except ImportError:
@@ -875,6 +881,9 @@ class MinistralHubBackend(
             ]
         )
 
+        # A background generation stopped for a user is not an answer.
+        check_not_yielded()
+
         generated_tokens = (
             output[
                 input_length:
@@ -959,7 +968,7 @@ class MinistralHubBackend(
                 return None
             output = cache.generate(
                 self.model, ids, identity=identity, stable_tokens=stable,
-                max_new_tokens=max_new_tokens, do_sample=False,
+                **with_stop_criteria({"max_new_tokens": max_new_tokens, "do_sample": False}),
             )
         except Exception as exc:  # noqa: BLE001 - reuse is an optimisation; any failure generates normally
             print(f"[PREFIX_CACHE] not used error_type={type(exc).__name__}", flush=True)

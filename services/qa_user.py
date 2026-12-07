@@ -399,7 +399,14 @@ class QaUser:
             self._state = {}
 
     async def run_pass(self, *, idle: Callable[[], bool]) -> dict[str, Any]:
-        """Route the next ``per_pass`` cases plan-only while ``idle()`` stays true."""
+        """Route the next ``per_pass`` cases plan-only while ``idle()`` stays true.
+
+        Each case runs as background work (subagents/llm/runtime/background.py): when a user needs the local model
+        its generation stops at the next decode step. That case is not a finding, its plan was cut short rather than
+        wrong, and the next pass asks it again.
+        """
+        from subagents.llm.runtime.background import BackgroundYielded, scope
+
         if self.ledger.paused() is not None:
             return {"outcome": "paused"}
         cases = self.cases()
@@ -413,7 +420,13 @@ class QaUser:
                 yielded = True
                 break
             case = cases[(turn + offset) % len(cases)]
-            rows.append(await self._run_case(case))
+            try:
+                with scope(idle):
+                    row = await self._run_case(case)
+            except BackgroundYielded:
+                yielded = True
+                break
+            rows.append(row)
             self._state["turn"] = (turn + offset + 1) % len(cases)
             self._save_state()
         if not rows:
@@ -436,12 +449,16 @@ class QaUser:
     async def _run_case(self, case: QaCase) -> dict[str, Any]:
         from learning.evidence.hub_routing import consume_hub_routing_trace
 
+        from subagents.llm.runtime.background import BackgroundYielded, check_not_yielded
+
         started = time.monotonic()
         error = None
         routes: list = []
         try:
             routes = await self.router.route_with_repair(case.request)
             score = score_routes(case, routes)
+        except BackgroundYielded:
+            raise
         except Exception as exc:  # a refused or unparsable plan is a failed case, never executed
             error = str(exc)[:400]
             score = {"passed": False, "proposed": None, "clarification": False}
@@ -449,6 +466,9 @@ class QaUser:
             trace = consume_hub_routing_trace()
         except Exception:  # noqa: BLE001 - the trace is evidence only
             trace = []
+        # A generation stopped for a user may have been swallowed on the way (a repair that falls back to the
+        # first plan): whatever came back was cut short, so the case is asked again instead of scored.
+        check_not_yielded()
         row = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "case_id": case.case_id,
                "request": case.request, "kind": case.kind, "source": case.source, "origin": case.origin,
                "expected": case.expected, "passed": score["passed"], "proposed": score["proposed"],

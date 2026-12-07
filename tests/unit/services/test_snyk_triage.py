@@ -240,6 +240,34 @@ def test_triage_yields_to_a_user_and_resumes_where_it_stopped(tmp_path):
     assert result["outcome"] == "done" and len(model.prompts) == 2          # the judged finding is not asked again
 
 
+def test_a_verdict_cut_short_for_a_user_is_not_recorded_and_is_asked_again(tmp_path):
+    """Live 7 Dec 2026: owner background generations held the GPU while a user waited. Triage runs as background
+    work: when a user needs the model the judging generation stops at its next decode step. The finding is not
+    marked "not_judged" (the model did not fail), the triage yields, and the next pass asks it again."""
+    from subagents.llm.runtime import background
+
+    reply = json.dumps({"verdict": "real", "reason": "reachable", "evidence_line": 6})
+    jobs = {}
+    asked = []
+
+    async def model(messages):
+        asked.append(messages)
+        if len(asked) == 1:
+            jobs["user"] = object()                     # a user's job arrives while the first finding is judged
+            assert background.must_yield()
+            background.check_not_yielded()
+        return reply
+
+    run, _ledger = triage(tmp_path, model)
+    result = asyncio.run(run.triage("ai", "a" * 40, SUMMARIES, idle=lambda: not jobs))
+    assert result["outcome"] == "yielded" and result["code"] == []
+    saved = run.latest("ai") or {}
+    assert all(item.get("verdict") != "not_judged" for item in saved.get("code") or [])
+    jobs.clear()
+    result = asyncio.run(run.triage("ai", "a" * 40, SUMMARIES, idle=lambda: not jobs))
+    assert result["outcome"] == "done" and len(asked) == 3       # the cut finding was asked again
+
+
 def test_a_finding_judged_at_an_earlier_commit_is_not_asked_again(tmp_path):
     reply = json.dumps({"verdict": "real", "reason": "reachable", "evidence_line": 6})
     model = Model(reply, reply)

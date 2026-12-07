@@ -26,6 +26,7 @@ import re
 import uuid
 
 from services.snyk_summary import SEVERITIES
+from subagents.llm.runtime.background import BackgroundYielded, check_not_yielded, scope
 
 CONTEXT_LINES = 6
 MAX_SOURCE_CHARS = 6000
@@ -268,7 +269,15 @@ class SnykTriage:
                 if path not in sources:
                     sources[path] = self.source(sha, path) or ""
             try:
-                reply = await self.model(self._messages(finding, text))
+                # Background work (subagents/llm/runtime/background.py): the judging generation stops at its next
+                # decode step once a user needs the local model.
+                with scope(idle):
+                    reply = await self.model(self._messages(finding, text))
+                    check_not_yielded()
+            except BackgroundYielded:
+                # Cut short for a user, not a model failure: nothing is recorded for it and the next pass asks again.
+                yielded = True
+                break
             except Exception as exc:  # noqa: BLE001 - a model failure leaves the finding unjudged
                 code.append({**base, "verdict": "not_judged", "reason": f"the model failed: {type(exc).__name__}",
                              "evidence": None})

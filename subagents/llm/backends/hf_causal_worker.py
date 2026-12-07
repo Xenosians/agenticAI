@@ -16,6 +16,7 @@ from transformers import (
 )
 
 from services.lua_adapters.model_loading import from_pretrained as lua_from_pretrained
+from subagents.llm.runtime.background import check_not_yielded, with_stop_criteria
 
 from subagents.llm.runtime.base import (
     GenerationOutput,
@@ -358,16 +359,17 @@ class HFCausalWorkerBackend(
 
             generated = (
                 self.model.generate(
-                    **model_inputs,
-                    max_new_tokens=(
-                        max_new_tokens
-                    ),
-                    do_sample=False,
-                    pad_token_id=(
-                        pad_token_id
-                    ),
+                    **with_stop_criteria({
+                        **model_inputs,
+                        "max_new_tokens": max_new_tokens,
+                        "do_sample": False,
+                        "pad_token_id": pad_token_id,
+                    })
                 )
             )
+
+        # A background generation stopped for a user is not an answer.
+        check_not_yielded()
 
         generated_token_ids = (
             generated[

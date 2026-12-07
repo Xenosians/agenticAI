@@ -317,3 +317,28 @@ def test_warm_emits_observability():
     asyncio.run(
         scenario()
     )
+
+def test_a_background_generation_stopped_for_a_user_is_recorded_as_yielded_not_as_an_error():
+    """The metric of owner background work cut short for a user says so (outcome=yielded), so the live log and the
+    job metrics never count it as a model failure."""
+    import pytest
+
+    from subagents.llm.runtime import background
+
+    class StoppedForUser(FakeModelManager):
+        def generate_observed(self, *, model_key, messages, max_new_tokens):
+            raise background.BackgroundYielded()
+
+    async def scenario():
+        metrics = []
+        inference = InferenceCoordinator(model_manager=StoppedForUser(), scheduler=GpuScheduler(),
+                                         memory_sampler=fake_memory, metric_sink=metrics.append)
+        with background.scope(lambda: True):
+            with pytest.raises(background.BackgroundYielded):
+                await inference.generate(stage=InferenceStage.CONTROL_ROUTING, model_key="test-model",
+                                         messages=[{"role": "user", "content": "hi"}], max_new_tokens=8,
+                                         priority=InferencePriority.HUB_ROUTING)
+        return metrics
+
+    [metric] = asyncio.run(scenario())
+    assert metric.outcome == "yielded" and metric.error_type == "BackgroundYielded"

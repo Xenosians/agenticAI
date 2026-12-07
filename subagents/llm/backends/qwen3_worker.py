@@ -10,6 +10,7 @@ from transformers import (
 from services.lua_adapters.model_loading import from_pretrained as lua_from_pretrained
 
 from subagents.llm.runtime.base import LLMBackend
+from subagents.llm.runtime.background import check_not_yielded, with_stop_criteria
 
 
 class Qwen3WorkerBackend(LLMBackend):
@@ -143,11 +144,13 @@ class Qwen3WorkerBackend(LLMBackend):
             .shape[-1]
         )
 
-        generated = self.model.generate(
+        generated = self.model.generate(**with_stop_criteria({
             **model_inputs,
-            max_new_tokens=max_new_tokens,
-            do_sample=False,
-        )
+            "max_new_tokens": max_new_tokens,
+            "do_sample": False,
+        }))
+        # A background generation stopped for a user is not an answer.
+        check_not_yielded()
 
         generated_tokens = generated[
             0,

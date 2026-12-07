@@ -889,6 +889,42 @@ def test_qa_passes_run_only_when_idle_on_their_interval_and_show_in_the_status(t
     assert status["factors"] == {"catalog": {"passed": 1, "failed": 1}}
 
 
+def test_owner_background_inference_waits_the_idle_window_after_a_start(tmp_path, monkeypatch):
+    """Live 7 Dec 2026: a QA pass began 48 s after a restart and its 428 s hub generation held the GPU while the
+    first user request waited 251.6 s. QA passes and Snyk triage wait the same idle window as training, so the
+    first requests after a start are not queued behind owner background work."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    monkeypatch.setattr(service_module, "automation_policy", lambda: LAB)
+    service, runtime, _specialists = build(tmp_path, monkeypatch)
+    service.settings = service.settings.model_copy(update={"single_gpu_idle_only": True,
+                                                           "idle_seconds_before_training": 90.0})
+    clock = [1000.0]
+    monkeypatch.setattr(service_module.time, "monotonic", lambda: clock[0])
+    service._last_activity = clock[0]                                  # the service has just started
+    qa = QaRunner()
+    service.qa_user = qa
+    triaged = []
+
+    async def triage(repository, sha, summaries, *, idle):
+        triaged.append(repository)
+        return {"outcome": "done", "code": [], "dependencies": [], "counts": {}}
+
+    service.ci_runner = SimpleNamespace(security=SimpleNamespace(latest=lambda: {"ai": {"sha": "a" * 40}},
+                                                                 summaries=lambda key: []))
+    service.snyk_triage = SimpleNamespace(triage=triage, complete=lambda repository, sha: False)
+    assert asyncio.run(service._scheduled_qa()) is None and qa.passes == 0
+    assert asyncio.run(service._scheduled_snyk_triage()) is None and triaged == []
+    clock[0] += 91
+    asyncio.run(service._scheduled_qa())
+    asyncio.run(service._scheduled_snyk_triage())
+    assert qa.passes == 1 and triaged == ["ai"]
+
+
 def test_the_qa_user_routes_every_factor_of_slice_2(tmp_path, monkeypatch):
     """Owner, 6 Dec 2026: "permutation of all tools, added with like user ambiguity factors". The live QA user's
     cases are slice 2's full set (catalog, pairs, ambiguity variants, removed values, vague requests)."""

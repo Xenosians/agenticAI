@@ -7,6 +7,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from services.lua_adapters.model_loading import from_pretrained as lua_from_pretrained
 
 from subagents.llm.runtime.base import LLMBackend
+from subagents.llm.runtime.background import check_not_yielded, with_stop_criteria
 
 
 class QwenFuncCallBackend(LLMBackend):
@@ -52,12 +53,15 @@ class QwenFuncCallBackend(LLMBackend):
         ).to(self.model.device)
 
         with torch.no_grad():
-            output = self.model.generate(
+            output = self.model.generate(**with_stop_criteria({
                 **inputs,
-                max_new_tokens=max_new_tokens,
-                do_sample=False,
-                pad_token_id=self.tokenizer.eos_token_id,
-            )
+                "max_new_tokens": max_new_tokens,
+                "do_sample": False,
+                "pad_token_id": self.tokenizer.eos_token_id,
+            }))
+
+        # A background generation stopped for a user is not an answer.
+        check_not_yielded()
 
         generated_tokens = output[
             0,

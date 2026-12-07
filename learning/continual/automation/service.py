@@ -1388,9 +1388,10 @@ class ContinualAutomationService:
     async def _scheduled_snyk_triage(
         self,
     ) -> dict | None:
-        """Triage each repository's newest Snyk scan once, only while no request runs (owner, 6 Dec 2026)."""
+        """Triage each repository's newest Snyk scan once (owner, 6 Dec 2026), only once the machine has been idle
+        for the idle window; it yields to the first request, stopping its generation at the next decode step."""
         security = getattr(self.ci_runner, "security", None)
-        if self.snyk_triage is None or security is None or self.runtime.active_jobs:
+        if self.snyk_triage is None or security is None or self.runtime.active_jobs or not self._idle_ready():
             return None
 
         def idle() -> bool:
@@ -1483,9 +1484,10 @@ class ContinualAutomationService:
     async def _scheduled_qa(
         self,
     ) -> dict | None:
-        """One plan-only QA pass every QA_SECONDS, only while no request runs; it yields to the first one."""
+        """One plan-only QA pass every QA_SECONDS, only once the machine has been idle for the idle window (as
+        training waits); it yields to the first request, stopping its generation at the next decode step."""
         now = time.monotonic()
-        if self.qa_user is None or now < self._next_qa or self.runtime.active_jobs:
+        if self.qa_user is None or now < self._next_qa or self.runtime.active_jobs or not self._idle_ready():
             return None
         self._next_qa = now + QA_SECONDS
 

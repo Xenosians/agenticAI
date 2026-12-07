@@ -282,6 +282,47 @@ def test_a_pass_stops_as_soon_as_a_user_job_arrives_and_resumes_from_the_next_ca
     assert router.requests == ["r0", "r1", "r2"]
 
 
+def test_a_case_cut_short_for_a_user_is_not_a_finding_and_is_asked_again(tmp_path):
+    """Live 7 Dec 2026: a QA routing generation held the GPU 428 s while a user's request waited 251.6 s. A QA
+    case runs as background work: when a user needs the model its generation stops at the next decode step. That
+    case is no finding (its plan was cut short, not wrong) and the next pass asks it again."""
+    from subagents.llm.runtime import background
+
+    cases = [QaCase(request=f"r{i}", expected=["user_groups"], kind="read", source="catalog") for i in range(3)]
+    jobs = {}
+
+    class StoppedForUser(Router):
+        async def route_with_repair(self, request):
+            self.requests.append(request)
+            if self.requests.count("r1") == 1 and request == "r1":
+                jobs["user"] = object()               # a user's job arrives while this case generates
+                assert background.must_yield()        # the decode-step check sees it inside the QA case
+                background.check_not_yielded()
+            return [route("access-specialist", "user_groups")]
+
+    router = StoppedForUser([])
+    ledger = Ledger()
+    runner = qa_user.QaUser(tmp_path / "qa", router=router, ledger=ledger, cases=lambda: cases, per_pass=3)
+    result = asyncio.run(runner.run_pass(idle=lambda: not jobs))
+    assert result["outcome"] == "yielded" and router.requests == ["r0", "r1"]
+    findings = [json.loads(line) for line in (tmp_path / "qa" / "findings.jsonl").read_text().splitlines()]
+    assert [row["request"] for row in findings] == ["r0"]      # the cut case is not recorded as a failure
+    assert result["cases"] == 1 and result["passed"] == 1
+    jobs.clear()
+    asyncio.run(runner.run_pass(idle=lambda: not jobs))
+    assert router.requests[2:] == ["r1", "r2", "r0"]           # it is asked again, from where it stopped
+
+
+def test_a_pass_that_yields_before_its_first_case_records_nothing(tmp_path):
+    cases = [QaCase(request="r0", expected=["user_groups"], kind="read", source="catalog")]
+    jobs = {"user": object()}
+    router = Router([[route("access-specialist", "user_groups")]])
+    ledger = Ledger()
+    runner = qa_user.QaUser(tmp_path / "qa", router=router, ledger=ledger, cases=lambda: cases, per_pass=1)
+    assert asyncio.run(runner.run_pass(idle=lambda: not jobs)) == {"outcome": "yielded", "cases": 0}
+    assert router.requests == [] and ledger.rows == []
+
+
 def test_a_paused_ledger_runs_nothing(tmp_path):
     ledger = Ledger()
     ledger.paused = lambda: {"by": "owner"}

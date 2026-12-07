@@ -21,6 +21,8 @@ from typing import (
     TypeVar,
 )
 
+from subagents.llm.runtime.background import BackgroundYielded, must_yield
+
 
 T = TypeVar(
     "T"
@@ -37,7 +39,9 @@ class InferencePriority(
 
     A generation that has already entered the GPU boundary is
     allowed to finish. Priority only reorders work that is
-    waiting for admission.
+    waiting for admission. The one exception is owner background
+    work (QA passes, Snyk triage), which stops at its next decode
+    step once a user needs the model; see background.py.
     """
 
     STARTUP = 0
@@ -274,6 +278,13 @@ class GpuScheduler:
         admitted_at = (
             time.perf_counter()
         )
+
+        # Owner background work (QA passes, Snyk triage) never starts a model
+        # step while a user needs the local model: it gives the slot back and
+        # yields (subagents/llm/runtime/background.py). User work never yields.
+        if must_yield():
+            await self._release()
+            raise BackgroundYielded()
 
         worker_task: (
             asyncio.Task | None
