@@ -377,7 +377,7 @@ def test_sync_sends_what_is_not_stored_and_reports_each_folder(tmp_path):
     report = sync_models(s3, {"Qwen3-0.6B": models / "Qwen3-0.6B", "BLOOMZ-560M": models / "BLOOMZ-560M"},
                          between=lambda: None)
     assert report == {"stored": ["BLOOMZ-560M"], "uploaded": ["Qwen3-0.6B"], "failed": {}, "changed": {},
-                      "missing": {}, "incomplete": False}
+                      "missing": {}, "incomplete": False, "unavailable": None}
 
 
 def test_sync_reports_laptop_copies_that_differ_from_the_stored_ones(tmp_path):
@@ -430,6 +430,46 @@ def test_sync_stops_when_the_machine_is_needed_and_a_half_sent_folder_stays_unst
     assert blob(b"2") in fake.objects
     assert "/fixture-models/models/B/manifest.json" not in fake.objects
     assert store(fake).stored(models / "B") is False
+
+
+def test_an_unreachable_store_ends_the_pass_at_once_and_says_so(tmp_path):
+    """Live 8 Dec 2026: Proxmox was down for 1.5 h and each pass tried all 63 folders, every one failing with the
+    same connect timeout (`failed=20 incomplete=True`), so the sync ran again at once instead of after its
+    interval. One unreachable store is one fact: the pass stops at the first folder and reports `unavailable`,
+    with no folder blamed and nothing sent."""
+    models = tmp_path / "models"
+    model_folder(models, "A", {"m.bin": b"1"})
+    model_folder(models, "B", {"m.bin": b"2"})
+    attempts = []
+
+    def unreachable(request):
+        attempts.append(request.url.path)
+        raise httpx.ConnectTimeout("timed out", request=request)
+
+    s3 = ModelStore(CONFIG, http=httpx.Client(transport=httpx.MockTransport(unreachable)))
+    report = sync_models(s3, {"A": models / "A", "B": models / "B"}, between=lambda: None)
+    assert report["unavailable"] == "the model store could not be reached (ConnectTimeout)"
+    assert report["failed"] == {} and report["stored"] == [] and report["uploaded"] == []
+    assert report["incomplete"] is False
+    assert len(attempts) == 1
+
+
+def test_a_folder_the_store_refuses_does_not_stop_the_others(tmp_path):
+    """A refusal about one folder (here a 403 on its manifest) is that folder's failure; the others still sync."""
+    fake = FakeS3()
+    models = tmp_path / "models"
+    model_folder(models, "A", {"m.bin": b"1"})
+    model_folder(models, "B", {"m.bin": b"2"})
+
+    def refuse_a(request):
+        if request.url.path == "/fixture-models/models/A/manifest.json":
+            return httpx.Response(403)
+        return fake(request)
+
+    s3 = ModelStore(CONFIG, http=httpx.Client(transport=httpx.MockTransport(refuse_a)))
+    report = sync_models(s3, {"A": models / "A", "B": models / "B"}, between=lambda: None)
+    assert set(report["failed"]) == {"A"} and "403" in report["failed"]["A"]
+    assert report["uploaded"] == ["B"] and report["unavailable"] is None
 
 
 def test_a_request_stops_a_long_upload_within_one_chunk_and_nothing_half_sent_is_committed(tmp_path,

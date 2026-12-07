@@ -1219,9 +1219,13 @@ class ContinualAutomationService:
             print(f"[CONTINUAL] model store sync failed error={type(exc).__name__}: {str(exc)[:200]}")
             self._next_model_sync = time.monotonic() + MODEL_SYNC_SECONDS
             return None
-        # An unfinished pass (its time budget ran out) continues at the next idle tick.
+        # An unfinished pass (its time budget ran out) continues at the next idle tick; a pass that found the
+        # store unreachable is finished and waits the normal interval.
         self._next_model_sync = time.monotonic() + (0.0 if report["incomplete"] else MODEL_SYNC_SECONDS)
         self._latest_model_sync = {**report, "completed_at": _utc_now()}
+        if report["unavailable"]:
+            print(f"[CONTINUAL] model store sync skipped: {report['unavailable']}")
+            return report
         print(
             "[CONTINUAL] model store sync "
             f"stored={len(report['stored'])} uploaded={len(report['uploaded'])} "

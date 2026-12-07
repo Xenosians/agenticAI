@@ -731,8 +731,13 @@ def sync_models(store: ModelStore, folders: Mapping[str, Path], *, between: Call
 
     With ``budget_seconds`` no new file is started after the budget: the pass reports ``incomplete`` and the
     next one continues where it stopped (blobs already sent are not sent again).
+
+    A store that cannot be reached is one fact about the store, not a failure of each folder: the pass ends at
+    once and says why in ``unavailable`` (live 8 Dec 2026, a 1.5 h Proxmox outage made every pass try all
+    folders, each timing out, and report itself unfinished so it ran again straight away).
     """
-    report: dict = {"stored": [], "uploaded": [], "failed": {}, "changed": {}, "missing": {}, "incomplete": False}
+    report: dict = {"stored": [], "uploaded": [], "failed": {}, "changed": {}, "missing": {}, "incomplete": False,
+                    "unavailable": None}
     end = None if budget_seconds is None else clock() + budget_seconds
 
     def deadline() -> bool:
@@ -745,6 +750,9 @@ def sync_models(store: ModelStore, folders: Mapping[str, Path], *, between: Call
         between()
         try:
             result = store.put_model(folder, name=name, between=between, deadline=deadline)
+        except ModelStoreUnavailable as unreachable:
+            report["unavailable"] = str(unreachable)[:200]
+            break
         except ModelStoreRefused as refused:
             report["failed"][name] = str(refused)[:200]
             continue

@@ -354,7 +354,7 @@ def test_an_idle_service_puts_every_local_model_folder_in_the_store_once(tmp_pat
     service._model_folders = lambda: folders
     report = asyncio.run(service._sync_model_store())
     assert report == {"stored": ["Qwen3-0.6B"], "uploaded": ["runs/access/access-1"], "failed": {}, "changed": {},
-                      "missing": {}, "incomplete": False}
+                      "missing": {}, "incomplete": False, "unavailable": None}
     assert spy.puts == ["runs/access/access-1"]
     assert service.status()["model_store"]["uploaded"] == ["runs/access/access-1"]
     # A second pass right away does not contact the store again (it looks again after its interval).
@@ -373,6 +373,33 @@ def test_a_request_stops_the_sync_and_it_resumes_in_a_later_idle_window(tmp_path
     runtime.active_jobs.clear()
     service._next_model_sync = 0.0
     assert asyncio.run(service._sync_model_store())["uploaded"] == ["A", "B"]
+
+
+def test_an_unreachable_store_waits_its_interval_and_the_status_says_why(tmp_path, monkeypatch):
+    """The pass that finds the store unreachable is not an unfinished pass: the next try waits the normal interval
+    (live 8 Dec 2026 it retried at once for 1.5 h), and the owner's status names the reason."""
+    from learning.model_store import ModelStoreUnavailable
+
+    service, _runtime, _specialists = build(tmp_path, monkeypatch, specialist_training=False)
+    with_store_file(service, tmp_path)
+    clock = [1000.0]
+    monkeypatch.setattr(service_module.time, "monotonic", lambda: clock[0])
+
+    class Unreachable(ModelStoreSpy):
+        def put_model(self, folder, *, name=None, between=None, deadline=None):
+            self.puts.append(name or folder.name)
+            raise ModelStoreUnavailable("the model store could not be reached (ConnectTimeout)")
+
+    spy = Unreachable()
+    service._model_store = lambda: spy
+    service._model_folders = lambda: {"A": tmp_path / "A", "B": tmp_path / "B"}
+    report = asyncio.run(service._sync_model_store())
+    assert report["unavailable"] == "the model store could not be reached (ConnectTimeout)"
+    assert spy.puts == ["A"]
+    assert service._next_model_sync == 1000.0 + service_module.MODEL_SYNC_SECONDS
+    assert service.status()["model_store"]["unavailable"].startswith("the model store could not be reached")
+    clock[0] += 60.0
+    assert asyncio.run(service._sync_model_store()) is None and spy.puts == ["A"]
 
 
 def test_the_folders_synced_are_the_configured_local_profiles_and_finished_runs(tmp_path, monkeypatch):
