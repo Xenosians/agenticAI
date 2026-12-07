@@ -503,7 +503,7 @@ class TailnetService:
         Not ephemeral: the worker stays enrolled across restarts. The key is returned to the caller only.
         """
         if not isinstance(tag, str) or not ENROLMENT_TAG.fullmatch(tag):
-            raise ValueError("An enrolment key carries one tag, for example tag:janus-trainer.")
+            raise ValueError("An enrolment key carries one tag, for example tag:example-worker.")
         if type(expiry_seconds) is not int or not (MIN_KEY_SECONDS <= expiry_seconds <= MAX_KEY_SECONDS):
             raise ValueError("An enrolment key expires within five minutes to one day.")
         if not isinstance(description, str) or not (1 <= len(description) <= 50) or \

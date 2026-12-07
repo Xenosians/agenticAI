@@ -20,10 +20,10 @@ from services.tailnet import (
 
 NOW = datetime(2026, 11, 2, 3, 0, tzinfo=timezone.utc)
 DEVICE = {
-    "id": "123", "nodeId": "nABC", "hostname": "janus-router-lab", "name": "janus-router-lab.tail1234.ts.net",
+    "id": "123", "nodeId": "nABC", "hostname": "fixture-router", "name": "fixture-router.fixture.ts.net",
     "os": "linux", "clientVersion": "1.104.4-t9382131983", "updateAvailable": False,
     "connectedToControl": True, "lastSeen": "2026-11-02T02:59:00Z", "expires": "2027-05-01T00:00:00Z",
-    "keyExpiryDisabled": False, "authorized": True, "isExternal": False, "tags": ["tag:janus-lab"],
+    "keyExpiryDisabled": False, "authorized": True, "isExternal": False, "tags": ["tag:test-lab-guest"],
     "addresses": ["100.64.0.7", "fd7a:115c:a1e0::7"], "nodeKey": "nodekey:secret", "machineKey": "mkey:secret",
     "user": "tagged-devices", "advertisedRoutes": [], "enabledRoutes": [],
     # Only with ?fields=all:
@@ -76,11 +76,11 @@ def test_devices_report_identity_reachability_and_key_state_without_addresses_or
     assert result["ok"] is True and result["status"] == "success" and result["provider"] == "tailscale"
     assert result["data"] == {"count": 1, "truncated": False,
                               "summary": {"online": 1, "offline": 0, "with_issues": 0}, "devices": [{
-        "name": "janus-router-lab", "dns_name": "janus-router-lab.tail1234.ts.net", "os": "linux",
+        "name": "fixture-router", "dns_name": "fixture-router.fixture.ts.net", "os": "linux",
         "client_version": "1.104.4", "update_available": False, "online": True,
         "last_seen": "2026-11-02T02:59:00Z", "key_expires": "2027-05-01T00:00:00Z",
         "key_expiry_disabled": False, "key_expires_in_days": 179, "authorized": True,
-        "shared_from_another_tailnet": False, "tags": ["tag:janus-lab"], **HEALTHY}]}
+        "shared_from_another_tailnet": False, "tags": ["tag:test-lab-guest"], **HEALTHY}]}
     text = json.dumps(result)
     for private in ("100.64.0.7", "fd7a:", "nodekey", "mkey", "client-secret", "token-", "203.0.113.9",
                     "192.168.100.20", "41641", "debian", "postureStatus"):
@@ -127,8 +127,8 @@ def test_a_device_without_connectivity_facts_reports_them_as_unknown():
 
     rows = {row["name"]: row for row in tailnet.devices()["data"]["devices"]}
 
-    assert rows["janus-router-lab"]["connectivity"] is None
-    assert rows["janus-router-lab"]["blocks_incoming"] is None and rows["janus-router-lab"]["issues"] == []
+    assert rows["fixture-router"]["connectivity"] is None
+    assert rows["fixture-router"]["blocks_incoming"] is None and rows["fixture-router"]["issues"] == []
     assert rows["phone"]["connectivity"] == {"udp": True, "hard_nat": False, "port_mapping": None,
                                              "nearest_relay": None, "relay_latency_ms": None}
 
@@ -277,19 +277,19 @@ def key_service(answer_status=200, answer=None):
 
 def test_an_enrolment_key_is_single_use_preauthorized_tagged_and_short_lived():
     tailnet, calls = key_service()
-    key = tailnet.create_enrolment_key(tag="tag:janus-trainer", description="janus-trainer first boot",
+    key = tailnet.create_enrolment_key(tag="tag:fixture-training-guest", description="fixture-training-guest first boot",
                                        expiry_seconds=3600)
     assert key.key.startswith("tskey-auth-") and key.key_id == "kABC123CNTRL"
     method, path, body = calls[-1]
     assert (method, path) == ("POST", "/api/v2/tailnet/-/keys")
-    assert body == {"description": "janus-trainer first boot", "expirySeconds": 3600, "capabilities": {"devices": {
-        "create": {"reusable": False, "ephemeral": False, "preauthorized": True, "tags": ["tag:janus-trainer"]}}}}
+    assert body == {"description": "fixture-training-guest first boot", "expirySeconds": 3600, "capabilities": {"devices": {
+        "create": {"reusable": False, "ephemeral": False, "preauthorized": True, "tags": ["tag:fixture-training-guest"]}}}}
     # The key itself never appears in the object's text form (logs, receipts, errors).
     assert key.key not in repr(key) and key.key not in str(key)
 
 
-@pytest.mark.parametrize("tag, expiry", [("janus-trainer", 3600), ("tag:Janus Trainer", 3600),
-                                         ("tag:janus-trainer", 30), ("tag:janus-trainer", 7 * 86400)])
+@pytest.mark.parametrize("tag, expiry", [("fixture-training-guest", 3600), ("tag:Janus Trainer", 3600),
+                                         ("tag:fixture-training-guest", 30), ("tag:fixture-training-guest", 7 * 86400)])
 def test_an_enrolment_key_needs_one_tag_and_a_short_expiry(tag, expiry):
     tailnet, calls = key_service()
     with pytest.raises(ValueError):
@@ -302,7 +302,7 @@ def test_an_enrolment_key_needs_one_tag_and_a_short_expiry(tag, expiry):
 def test_a_refused_or_unexpected_key_answer_is_an_error_that_never_repeats_it(status, answer):
     tailnet, _ = key_service(status, answer)
     with pytest.raises(RuntimeError) as raised:
-        tailnet.create_enrolment_key(tag="tag:janus-trainer", description="x", expiry_seconds=3600)
+        tailnet.create_enrolment_key(tag="tag:fixture-training-guest", description="x", expiry_seconds=3600)
     assert "tskey" not in str(raised.value)
 
 

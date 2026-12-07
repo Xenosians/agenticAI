@@ -21,7 +21,7 @@ its last candidate:
   serving now, and the candidate stays where the worker wrote it.
 
 Proxmox comes first (owner decisions 18 November 2026, 23:30 WIB): when a
-registered remote worker (the ``janus-trainer`` container) is free and the
+registered remote worker is free and the
 specialist fits it, ``tend_remote`` sends it the same job over SSH; that needs
 neither the GPU nor an idle machine. A finished run is fetched, also kept on
 the worker, and judged by Janus's gate in the next idle window, like a local

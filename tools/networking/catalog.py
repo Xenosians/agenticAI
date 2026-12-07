@@ -802,9 +802,9 @@ TAILNET_CHANGE_TOOLS.update({
         grounded=["device", "routes", "tags", "new_name"], required=["device"],
         parameters={"device": DEVICE_PARAMETER,
                     "routes": {"type": "list[str]", "description": "Advertised subnet routes to enable, e.g. "
-                                                                   "10.77.0.0/24."},
+                                                                   "10.0.0.0/24."},
                     "authorized": {"type": "bool", "description": "Authorize (true) or deauthorize (false)."},
-                    "tags": {"type": "list[str]", "description": "Tags to set, e.g. tag:janus-lab."},
+                    "tags": {"type": "list[str]", "description": "Tags to set, e.g. tag:example-lab."},
                     "key_expiry_disabled": {"type": "bool", "description": "True: the key never expires."},
                     "new_name": {"type": "str", "description": "New device name."}},
         approval=_device_set_approval, subject="The device change"),

@@ -94,7 +94,7 @@ def test_ha_status_reads_quorum_manager_nodes_and_resources_in_fixed_words():
 
 
 def test_ha_that_is_not_in_use_reads_plainly():
-    # The live hummingbird answer: no HA resource was ever configured.
+    # The live fixture-node answer: no HA resource was ever configured.
     data = read([QUORUM, {"id": "fencing", "type": "fencing", "node": "pve-a",
                           "status": "standby (CRM watchdog standby)", "armed-state": "standby"}])
     assert data["in_use"] is False and data["quorate"] is True and data["fencing"] == "standby"

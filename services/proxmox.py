@@ -367,6 +367,17 @@ def _tag_set(tags: str | None) -> tuple[str, ...]:
     return tuple(sorted({part.strip() for part in re.split(r"[,;]", tags or "") if part.strip()}))
 
 
+def _guest_placement() -> dict:
+    """Where this machine's guests are placed, from its pinned profile; refuse when it declares none."""
+    from services.lua_adapters.profile import guest_policy
+
+    placement = guest_policy()
+    if placement is None:
+        raise ValueError("This machine's profile does not declare where guests are placed (links.guests); "
+                         "nothing was planned.")
+    return placement
+
+
 def _memory_mib(item: dict, guest_type: str) -> int | float | None:
     """Configured memory in MiB. QEMU sends a property string such as "4096"
     or "current=4096" (Proxmox VE 8.1+); LXC sends an integer."""
@@ -428,7 +439,7 @@ class ProxmoxService:
 
     def _read(self, origin: ProxmoxOrigin, path: str, params: dict | None) -> list | dict:
         # The cluster certificate names the host (for example
-        # hummingbird.local.pve) while the URL may use its LAN address. Keep
+        # a private host name while the URL may use its LAN address. Keep
         # strict verification and tell TLS which name to verify against.
         extensions = {"sni_hostname": origin.server_name} if origin.server_name else {}
         request = httpx.Request("GET", origin.url + "/api2/json" + path, params=params,
@@ -2706,38 +2717,41 @@ class ProxmoxService:
         no room for is refused before anything is sent. One ``download-url`` request, its task followed to
         the end, then the storage content read back.
         """
-        from services.vm_profiles import IMAGE_STORAGE, IMAGES
+        from services.vm_profiles import IMAGES
 
         if not isinstance(node, str) or not NODE_ID.fullmatch(node):
             raise ValueError("Enter one exact Proxmox node name.")
         if image_key not in IMAGES:
             raise ValueError("Choose one image from Janus's pinned catalogue: " + ", ".join(sorted(IMAGES)) + ".")
+        placement = _guest_placement()
+        storage = placement["image_storage"]
         image = IMAGES[image_key]
+        volume = image.volume(storage)
         receipt = {"provider": "proxmox", "operation": "image_download", "node": node, "image": image.key,
-                   "volume": image.volume, "sha256": image.sha256, "upid": None, "task_exit_status": None,
+                   "volume": volume, "sha256": image.sha256, "upid": None, "task_exit_status": None,
                    "changed": False, "verification_ok": False, "retry_safe": True, "observed_at": None,
                    "error": None}
         try:
-            stored = self._stored_volumes(node, IMAGE_STORAGE, image.content)
+            stored = self._stored_volumes(node, storage, image.content)
             storages = {row.get("storage"): row for row in self._rows(self._get(f"/nodes/{node}/storage"))}
         except (httpx.HTTPError, RuntimeError, ProviderResourceNotFound):
             return self._change_outcome(receipt, False, "error",
                                         "Proxmox could not list the image storage; nothing was downloaded.")
-        if image.volume in stored:
+        if volume in stored:
             return self._change_outcome(receipt, True, "unchanged", verification_ok=True)
-        free = storages.get(IMAGE_STORAGE, {}).get("avail")
+        free = storages.get(storage, {}).get("avail")
         # A compressed ISO is stored decompressed: room for both while Proxmox unpacks it.
         needed = image.size_bytes * (4 if image.compression else 1) + 2 * 2**30
         if not isinstance(free, (int, float)) or free < needed:
             return self._change_outcome(receipt, False, "denied",
-                                        f"Storage {IMAGE_STORAGE} has {(free or 0) / 2**30:.1f} GiB free; the image "
+                                        f"Storage {storage} has {(free or 0) / 2**30:.1f} GiB free; the image "
                                         f"needs about {needed / 2**30:.1f} GiB. Nothing was downloaded.")
         form = {"content": image.content, "filename": image.filename, "url": image.url, "checksum": image.sha256,
                 "checksum-algorithm": "sha256", "verify-certificates": "1"}
         if image.compression:
             form["compression"] = image.compression
         try:
-            response = self._post(f"/nodes/{node}/storage/{IMAGE_STORAGE}/download-url", form)
+            response = self._post(f"/nodes/{node}/storage/{storage}/download-url", form)
         except (httpx.ConnectError, httpx.ConnectTimeout):
             return self._change_outcome(receipt, False, "error",
                                         "Proxmox could not be reached; nothing was downloaded.")
@@ -2759,31 +2773,34 @@ class ProxmoxService:
             return self._change_outcome(receipt, False, "failed",
                                         f"Proxmox task {upid} ended with: {receipt['task_exit_status']}")
         try:
-            stored = self._stored_volumes(node, IMAGE_STORAGE, image.content)
+            stored = self._stored_volumes(node, storage, image.content)
         except (httpx.HTTPError, RuntimeError, ProviderResourceNotFound):
             return self._change_outcome(receipt, False, "outcome_unknown",
                                         "The download finished, but the storage could not be read back.")
-        if image.volume not in stored:
+        if volume not in stored:
             return self._change_outcome(receipt, False, "failed",
-                                        f"The download finished, but {image.volume} is not listed.")
+                                        f"The download finished, but {volume} is not listed.")
         return self._change_outcome(receipt, True, "executed", verification_ok=True)
 
     def vm_profile_catalogue(self, node: str) -> dict:
         """Read-only: the VM profiles, their pinned images, which images are already stored, and free space."""
-        from services.vm_profiles import IMAGE_STORAGE, IMAGES, PROFILES
+        from services.vm_profiles import IMAGES, PROFILES
 
         if not isinstance(node, str) or not NODE_ID.fullmatch(node):
             raise ValueError("Enter one exact Proxmox node name.")
-        stored = self._stored_volumes(node, IMAGE_STORAGE, "iso") | self._stored_volumes(node, IMAGE_STORAGE, "import")
+        placement = _guest_placement()
+        storage = placement["image_storage"]
+        stored = self._stored_volumes(node, storage, "iso") | self._stored_volumes(node, storage, "import")
         storages = {row.get("storage"): row for row in self._rows(self._get(f"/nodes/{node}/storage"))}
-        free = storages.get(IMAGE_STORAGE, {}).get("avail")
+        free = storages.get(storage, {}).get("avail")
         images = [{"image": image.key, "vendor": image.vendor, "file": image.filename, "content": image.content,
-                   "size_bytes": image.size_bytes, "sha256": image.sha256, "stored": image.volume in stored}
+                   "size_bytes": image.size_bytes, "sha256": image.sha256,
+                   "stored": image.volume(storage) in stored}
                   for image in IMAGES.values()]
         profiles = [{"profile": item.key, "title": item.title, "image": item.image, "cores": item.cores,
                      "memory_mib": item.memory_mib, "disk_gib": item.disk_gib, "cloud_init": item.cloud_init,
                      "isolated": item.isolated} for item in PROFILES.values()]
-        return self._result({"node": node, "image_storage": IMAGE_STORAGE,
+        return self._result({"node": node, "image_storage": storage,
                              "image_storage_free_bytes": free if isinstance(free, (int, float)) else None,
                              "images": images, "profiles": profiles})
 
@@ -2798,12 +2815,14 @@ class ProxmoxService:
         """
         from urllib.parse import unquote
 
-        from services.vm_profiles import IMAGE_STORAGE, VmProfileRefused, image, profile, vm_plan
+        from services.vm_profiles import VmProfileRefused, image, profile, vm_plan
 
+        placement = _guest_placement()
+        storage = placement["image_storage"]
         try:
             chosen = profile(str(plan.get("profile")))
             keys = unquote(plan["create"]["sshkeys"]).split("\n") if "sshkeys" in plan.get("create", {}) else None
-            rebuilt = vm_plan(profile_key=chosen.key, node=plan.get("node"), vmid=plan.get("vmid"),
+            rebuilt = vm_plan(placement, profile_key=chosen.key, node=plan.get("node"), vmid=plan.get("vmid"),
                               name=plan.get("name"), address=plan.get("address"), ssh_public_keys=keys)
         except (VmProfileRefused, KeyError, AttributeError, TypeError):
             raise ValueError("The approval carries no frozen plan built from a VM profile.") from None
@@ -2814,11 +2833,11 @@ class ProxmoxService:
             raise ValueError("Enter one exact Proxmox node name.")
         picked = image(chosen.image)
         receipt = self._change_receipt("vm_create_from_plan", node, vmid)
-        receipt.update(name=name, profile=chosen.key, image=picked.volume, address=plan["address"])
+        receipt.update(name=name, profile=chosen.key, image=picked.volume(storage), address=plan["address"])
         try:
             existing = self._guest_exists(node, vmid)
-            stored = self._stored_volumes(node, IMAGE_STORAGE, picked.content)
-            used = self.guest_addresses(node, "10.77.0.0/24")
+            stored = self._stored_volumes(node, storage, picked.content)
+            used = self.guest_addresses(node, placement["subnet"])
         except (httpx.HTTPError, RuntimeError, ProviderResourceNotFound):
             return self._change_outcome(receipt, False, "error",
                                         "Proxmox could not confirm the guest list, the image or the addresses in "
@@ -2831,9 +2850,9 @@ class ProxmoxService:
             return self._change_outcome(receipt, False, "conflict",
                                         f"Address {plan['address']} is already given to another guest; nothing "
                                         "was created. Ask again and Janus picks a free one.")
-        if picked.volume not in stored:
+        if picked.volume(storage) not in stored:
             return self._change_outcome(receipt, False, "denied",
-                                        f"The image {picked.volume} is not stored yet; download it first "
+                                        f"The image {picked.volume(storage)} is not stored yet; download it first "
                                         f"(proxmox_image_download {picked.key}). Nothing was created.")
         form = dict(plan["create"])
         # `sshkeys` stays exactly as frozen: URL-encoded key lines. Proxmox's "urlencoded" format wants the value

@@ -167,17 +167,17 @@ def test_database_host_questions_reach_the_database_inventory(production_registr
     ("Is any disk failing on Proxmox node pve1?", "proxmox_node_disks"),
     ("Show the SMART health of the disks in node pve1", "proxmox_node_disks"),
     ("List the snapshots of VMID 101 on node pve1", "proxmox_guest_snapshots"),
-    ("Does container 990 on hummingbird have any snapshots?", "proxmox_guest_snapshots"),
+    ("Does container 990 on fixture-node have any snapshots?", "proxmox_guest_snapshots"),
     ("Show the network bridges on Proxmox node pve1", "proxmox_node_network"),
-    ("Which NIC is the uplink of vmbr0 on node hummingbird?", "proxmox_node_network"),
+    ("Which NIC is the uplink of vmbr0 on node fixture-node?", "proxmox_node_network"),
     ("Is high availability healthy on our Proxmox cluster?", "proxmox_ha_status"),
     ("Which HA resources are in error?", "proxmox_ha_status"),
     ("Show the SMART details of /dev/sda on node pve1", "proxmox_disk_smart"),
     ("How many reallocated sectors does disk sdb on node pve1 have?", "proxmox_disk_smart"),
     ("Does Proxmox node pve1 need a reboot for its new kernel?", "proxmox_node_maintenance"),
-    ("When does the certificate on node hummingbird expire?", "proxmox_node_maintenance"),
+    ("When does the certificate on node fixture-node expire?", "proxmox_node_maintenance"),
     ("How busy was Proxmox node pve1 over the last day?", "proxmox_node_load"),
-    ("Was Proxmox node hummingbird low on memory this week?", "proxmox_node_load"),
+    ("Was Proxmox node fixture-node low on memory this week?", "proxmox_node_load"),
 ])
 def test_proxmox_node_and_guest_questions_reach_their_reads(production_registry, user_request, expected):
     selection = DeterministicCandidateSelector().select(user_request, production_registry)
@@ -481,7 +481,7 @@ def test_invalid_limits_are_rejected(kwargs):
 # catalog, where the local Hub dropped a part or picked the wrong specialist ("Is node X healthy, and which Jira
 # projects can I see?" became one router-health read). Each part matched on its own.
 @pytest.mark.parametrize("user_request,expected", [
-    ("Is the Proxmox node hummingbird healthy, and which Jira projects can I see?",
+    ("Is the Proxmox node fixture-node healthy, and which Jira projects can I see?",
      {"proxmox_node_maintenance", "jira_project_list"}),
     ("List the Jira projects I can see and check account status for alice", {"jira_project_list", "account_status"}),
 ])
@@ -517,6 +517,31 @@ def test_on_the_owners_machine_cli_requests_reach_the_cli_specialist(owner_regis
     disclosed = {name for candidate in selection.candidates for name in candidate.capability_names}
     assert not selection.fallback_required, selection.reason
     assert expected in disclosed
+
+
+def test_explicit_workspace_execution_uses_the_workspace_process_contract(owner_registry):
+    selection = DeterministicCandidateSelector().select("Run pwd in the workspace.", owner_registry)
+    disclosed = {name for candidate in selection.candidates for name in candidate.capability_names}
+    assert not selection.fallback_required, selection.reason
+    assert selection.reason == "workspace_execution_context"
+    assert disclosed == {"process_exec"}
+    assert not disclosed & {"cli_run", "cli_lookup", "cli_usage"}
+
+
+def test_explicit_workspace_execution_routes_when_owner_only_cli_is_disabled(production_registry):
+    selection = DeterministicCandidateSelector().select("Run pwd in the workspace.", production_registry)
+    disclosed = {name for candidate in selection.candidates for name in candidate.capability_names}
+    assert not selection.fallback_required, selection.reason
+    assert disclosed == {"process_exec"}
+
+
+def test_explicit_workspace_semantic_operation_keeps_its_specific_capability(owner_registry):
+    selection = DeterministicCandidateSelector().select("Run the tests in the workspace.", owner_registry)
+    disclosed = {name for candidate in selection.candidates for name in candidate.capability_names}
+    assert not selection.fallback_required, selection.reason
+    assert "workspace_run_tests" in disclosed
+    assert "process_exec" not in disclosed
+    assert not disclosed & {"cli_run", "cli_lookup", "cli_usage"}
 
 
 @pytest.mark.parametrize("user_request", [

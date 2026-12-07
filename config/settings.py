@@ -761,7 +761,7 @@ class Settings(
     # Other HTTPS origins for the same Proxmox host, comma separated, tried
     # when the tailnet name does not answer (for example the lab LAN address).
     # An entry may name the certificate to verify after a pipe:
-    #   https://192.168.110.56:8006|hummingbird.local.pve
+    #   https://proxmox.example.invalid:8006|node.example.invalid
     proxmox_alt_urls: str | None = None
     proxmox_read_attempts: int = Field(default=3, ge=1, le=5)
     proxmox_retry_wait_seconds: float = Field(default=0.5, ge=0, le=3)

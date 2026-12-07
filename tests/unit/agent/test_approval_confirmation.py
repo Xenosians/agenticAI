@@ -37,18 +37,18 @@ def manager(tmp_path, monkeypatch):
     return ApprovalManager(store=store, mcp=mcp, tool_lookup=tool), store, mcp
 
 
-def create(manager, name="janus-lab"):
+def create(manager, name="test-lab-guest"):
     return manager.create_approval(
         "proxmox_guest_delete",
-        {"node": "hummingbird", "vmid": 990, "expected_type": "lxc", "expected_name": name},
+        {"node": "fixture-node", "vmid": 990, "expected_type": "lxc", "expected_name": name},
     )
 
 
 def test_a_destructive_approval_names_what_the_owner_must_type(manager):
     approval_manager, _, _ = manager
     approval = create(approval_manager)
-    assert approval["confirmation_text"] == "janus-lab"
-    assert approval_to_dict(approval_manager.store.get(approval["id"]))["confirmation_text"] == "janus-lab"
+    assert approval["confirmation_text"] == "test-lab-guest"
+    assert approval_to_dict(approval_manager.store.get(approval["id"]))["confirmation_text"] == "test-lab-guest"
 
 
 def test_without_the_typed_name_nothing_runs_and_the_approval_stays_pending(manager):
@@ -68,7 +68,7 @@ def test_a_different_name_never_executes_and_keeps_the_decision_open(manager):
     approval_manager, store, mcp = manager
     approval = create(approval_manager)
 
-    result = asyncio.run(approval_manager.approve_approval(approval["id"], confirm_name="janus-lab-2"))
+    result = asyncio.run(approval_manager.approve_approval(approval["id"], confirm_name="test-lab-guest-2"))
 
     assert result["ok"] is False
     assert result["error_code"] == "confirmation_mismatch"
@@ -80,12 +80,12 @@ def test_the_exact_name_executes_once_and_a_replay_does_not_ask_again(manager):
     approval_manager, store, mcp = manager
     approval = create(approval_manager)
 
-    result = asyncio.run(approval_manager.approve_approval(approval["id"], confirm_name="janus-lab"))
+    result = asyncio.run(approval_manager.approve_approval(approval["id"], confirm_name="test-lab-guest"))
     assert result["ok"] is True
     assert store.get(approval["id"]).status == "approved"
     assert mcp.calls == [("proxmox_guest_delete",
-                          {"node": "hummingbird", "vmid": 990, "expected_type": "lxc",
-                           "expected_name": "janus-lab"}, None)]
+                          {"node": "fixture-node", "vmid": 990, "expected_type": "lxc",
+                           "expected_name": "test-lab-guest"}, None)]
 
     replay = asyncio.run(approval_manager.approve_approval(approval["id"]))
     assert replay["replayed"] is True
@@ -95,7 +95,7 @@ def test_the_exact_name_executes_once_and_a_replay_does_not_ask_again(manager):
 def test_a_destructive_approval_without_its_frozen_name_cannot_run_at_all(manager):
     approval_manager, store, mcp = manager
     approval = approval_manager.create_approval(
-        "proxmox_guest_delete", {"node": "hummingbird", "vmid": 990})
+        "proxmox_guest_delete", {"node": "fixture-node", "vmid": 990})
 
     result = asyncio.run(approval_manager.approve_approval(approval["id"], confirm_name=""))
 

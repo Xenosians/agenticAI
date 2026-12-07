@@ -757,7 +757,7 @@ class FakeRemote:
 
         self.calls.append("busy")
         if self.unreachable:
-            raise TransportError("the worker janus-trainer could not be reached", returncode=255)
+            raise TransportError("the worker fixture-training-guest could not be reached", returncode=255)
         return self.is_busy
 
     def install(self, package):
@@ -777,7 +777,7 @@ class FakeRemote:
 
         self.calls.append("running")
         if self.unreachable:
-            raise TransportError("ssh failed on janus-trainer with exit code 255")
+            raise TransportError("ssh failed on fixture-training-guest with exit code 255")
         return self.states.pop(0) if self.states else False
 
     def fetch(self, job_id, destination, kernel=None):
@@ -809,8 +809,8 @@ class FakeRemote:
         self.calls.append(f"remove_kernel {kernel}")
 
 
-TRAINER = specialists_module.RemoteWorker(name="janus-trainer", kind="proxmox", device="cpu",
-                                          host="janus-trainer.example.ts.net", user="janus", key=Path("k"),
+TRAINER = specialists_module.RemoteWorker(name="fixture-training-guest", kind="proxmox", device="cpu",
+                                          host="fixture-training-guest.example.ts.net", user="janus", key=Path("k"),
                                           known_hosts=Path("kh"), ram_gib=3.5, threads=4)
 
 
@@ -852,7 +852,7 @@ def test_a_job_that_fits_the_proxmox_trainer_is_dispatched_there_without_the_loc
     assert remote.calls == ["busy", "install", "send", "start"]
     assert unloaded == []
     last = idle.store.last(idle.targets[0])
-    assert last["outcome"] == "dispatched" and last["worker"] == "janus-trainer"
+    assert last["outcome"] == "dispatched" and last["worker"] == "fixture-training-guest"
     # The job folder (links to the base weights) does not stay on this machine.
     assert not (tmp_path / "work" / "account" / "jobs" / last["job_id"]).exists()
     # Dispatched work is not trained again on the laptop meanwhile.
@@ -963,11 +963,11 @@ def test_the_laptop_keeps_tending_the_trainer_while_it_trains_a_candidate(tmp_pa
 
 
 def test_a_registered_worker_file_is_read_in_its_known_shape_only(tmp_path):
-    path = tmp_path / "janus-trainer.json"
-    path.write_text(json.dumps({"name": "janus-trainer", "kind": "proxmox", "device": "cpu", "host": "t.example",
+    path = tmp_path / "fixture-training-guest.json"
+    path.write_text(json.dumps({"name": "fixture-training-guest", "kind": "proxmox", "device": "cpu", "host": "t.example",
                                 "user": "janus", "key": "/k", "known_hosts": "/kh", "ram_gib": 3.5, "threads": 4}))
     assert specialists_module.load_remote_worker(path) == specialists_module.RemoteWorker(
-        name="janus-trainer", kind="proxmox", device="cpu", host="t.example", user="janus", key=Path("/k"),
+        name="fixture-training-guest", kind="proxmox", device="cpu", host="t.example", user="janus", key=Path("/k"),
         known_hosts=Path("/kh"), ram_gib=3.5, threads=4)
     assert specialists_module.load_remote_worker(None) is None
     path.write_text("{}")
@@ -1036,7 +1036,7 @@ def test_the_laptop_leaves_what_fits_the_trainer_to_it_while_the_trainer_can_be_
     idle, _runtime, _unloaded, _jobs = remote_trainer(tmp_path, monkeypatch, remote)
     assert asyncio.run(idle.tend_remote()) is None
     assert asyncio.run(idle.run_cycle()) is None             # Proxmox first: it waits for the trainer
-    remote.unreachable = True                                 # e.g. hummingbird's battery ran out
+    remote.unreachable = True                                 # e.g. fixture-node's battery ran out
     asyncio.run(idle.tend_remote())
     trained = []
     monkeypatch.setattr(specialists_module, "train_candidate", lambda **kw: trained.append(kw["target"].name))
@@ -1066,7 +1066,7 @@ def with_kaggle(tmp_path, monkeypatch, *, hours=29.9):
 def test_what_fits_nowhere_else_goes_to_kaggle_with_its_base_named_by_reference(tmp_path, monkeypatch):
     idle, jobs, _trainer, kaggle = with_kaggle(tmp_path, monkeypatch)
     first = asyncio.run(idle.tend_remote())
-    assert (first.specialist, first.outcome, first.reason) == ("account", "dispatched", "janus-trainer")
+    assert (first.specialist, first.outcome, first.reason) == ("account", "dispatched", "fixture-training-guest")
     second = asyncio.run(idle.tend_remote())
     assert (second.specialist, second.outcome, second.reason) == ("operations", "dispatched", "kaggle")
     assert jobs[-1] == {"target": "operations", "device": "cuda", "stages": ("merge", "sft", "dpo"),
@@ -1090,7 +1090,7 @@ def with_two_for_kaggle(tmp_path, monkeypatch):
     idle.targets = [*idle.targets, dataclasses.replace(idle.targets[0], name="networking")]
     sizes = {"account": 0.9, "operations": 7.2, "networking": 7.2}
     idle.weights_gib = lambda target: sizes[target.name]
-    assert asyncio.run(idle.tend_remote()).reason == "janus-trainer"      # the trainer takes account
+    assert asyncio.run(idle.tend_remote()).reason == "fixture-training-guest"      # the trainer takes account
     return idle, jobs, trainer, kaggle
 
 

@@ -30,7 +30,7 @@ def judge(**values):
 
 
 def test_a_janus_tagged_guest_on_the_allowlist_is_allowed():
-    verdict = judge(tags=["janus-trainer"])
+    verdict = judge(tags=["janus-fixture"])
 
     assert verdict["allowed"] is True
     assert verdict["code"] == "allowed"
@@ -52,7 +52,7 @@ def test_a_guest_outside_pool_janus_and_without_a_janus_tag_is_refused(tags, poo
 
 
 def test_a_tool_that_is_not_on_the_allowlist_is_refused_by_default():
-    verdict = judge(tool="proxmox_node_reboot", tags=["janus-lab"])
+    verdict = judge(tool="proxmox_node_reboot", tags=["janus-fixture"])
 
     assert verdict["allowed"] is False
     assert verdict["code"] == "tool_not_allowlisted"
@@ -68,8 +68,8 @@ def test_every_change_tool_janus_has_today_is_on_the_allowlist():
 
 
 def test_the_twenty_first_change_in_an_hour_is_refused():
-    assert judge(tags=["janus-lab"], changes_last_hour=19)["allowed"] is True
-    verdict = judge(tags=["janus-lab"], changes_last_hour=20)
+    assert judge(tags=["janus-fixture"], changes_last_hour=19)["allowed"] is True
+    verdict = judge(tags=["janus-fixture"], changes_last_hour=20)
 
     assert verdict["allowed"] is False
     assert verdict["code"] == "rate_limited"
@@ -78,12 +78,12 @@ def test_the_twenty_first_change_in_an_hour_is_refused():
 
 def test_a_destructive_change_without_a_typed_name_is_refused():
     verdict = judge(tool="proxmox_guest_delete", operation_kind="delete", destructive=True,
-                    typed_name_required=False, tags=["janus-lab"])
+                    typed_name_required=False, tags=["janus-fixture"])
 
     assert verdict["allowed"] is False
     assert verdict["code"] == "typed_name_missing"
     assert judge(tool="proxmox_guest_delete", operation_kind="delete", destructive=True,
-                 typed_name_required=True, tags=["janus-lab"])["allowed"] is True
+                 typed_name_required=True, tags=["janus-fixture"])["allowed"] is True
 
 
 def test_the_owners_own_untagged_devices_are_out_of_reach():
@@ -91,7 +91,7 @@ def test_the_owners_own_untagged_devices_are_out_of_reach():
 
     assert verdict["allowed"] is False
     assert verdict["code"] == "target_outside_janus"
-    assert judge(tool="network_tailnet_device_set", scope="device", tags=["tag:janus-lab"])["allowed"] is True
+    assert judge(tool="network_tailnet_device_set", scope="device", tags=["tag:janus-fixture"])["allowed"] is True
     assert judge(tool="network_tailnet_device_set", scope="device", tags=["tag:lab"])["allowed"] is False
 
 
@@ -114,13 +114,13 @@ def test_changes_outside_proxmox_and_the_tailnet_are_judged_by_the_allowlist_and
 
 
 def test_an_unknown_target_or_account_is_refused():
-    assert judge(tags=["janus-lab"], target_known=False)["code"] == "target_unknown"
-    assert judge(tags=["janus-lab"], owner_known=False)["code"] == "owner_unknown"
+    assert judge(tags=["janus-fixture"], target_known=False)["code"] == "target_unknown"
+    assert judge(tags=["janus-fixture"], owner_known=False)["code"] == "owner_unknown"
 
 
 @pytest.mark.parametrize("bad", [
     {"tool": 5}, {"phase": "later"}, {"changes_last_hour": -1}, {"changes_last_hour": True},
-    {"scope": "planet"}, {"tags": "janus-lab"}, {"extra": 1}, {"principal": "root"}, {"principal": None},
+    {"scope": "planet"}, {"tags": "test-lab-guest"}, {"extra": 1}, {"principal": "root"}, {"principal": None},
     {"lab_running": -1}, {"lab_running": True}, {"lab_running": "1"},
 ])
 def test_malformed_facts_are_refused_before_lua_runs(bad):
@@ -136,7 +136,7 @@ def test_a_policy_that_returns_no_verdict_or_crashes_refuses_the_change(tmp_path
         path.write_text(source, encoding="utf-8")
         monkeypatch.setattr(change_guard, "_profile_selection",
                             lambda path=path: {"file": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
-        verdict = judge(tags=["janus-lab"])
+        verdict = judge(tags=["janus-fixture"])
 
         assert verdict["allowed"] is False
         assert verdict["code"] == "guard_unavailable"
@@ -150,7 +150,7 @@ def test_an_owner_edited_policy_is_used_when_its_digest_matches(tmp_path, monkey
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     monkeypatch.setattr(change_guard, "_profile_selection", lambda: {"file": str(path), "sha256": digest})
 
-    verdict = judge(tags=["janus-lab"])
+    verdict = judge(tags=["janus-fixture"])
 
     assert verdict == {"allowed": False, "code": "owner_rule", "message": "Closed today.", "policy_sha256": digest}
 
@@ -160,7 +160,7 @@ def test_an_owner_edited_policy_with_a_wrong_digest_refuses_every_change(tmp_pat
     path.write_text("return function(event) event.payload = {allowed = true}; return event end\n", encoding="utf-8")
     monkeypatch.setattr(change_guard, "_profile_selection", lambda: {"file": str(path), "sha256": "0" * 64})
 
-    verdict = judge(tags=["janus-lab"])
+    verdict = judge(tags=["janus-fixture"])
 
     assert verdict["allowed"] is False
     assert verdict["code"] == "guard_unavailable"
@@ -174,7 +174,7 @@ def test_a_verdict_cannot_be_forged_through_an_unknown_code(tmp_path, monkeypatc
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     monkeypatch.setattr(change_guard, "_profile_selection", lambda: {"file": str(path), "sha256": digest})
 
-    assert judge(tags=["janus-lab"])["code"] == "guard_unavailable"
+    assert judge(tags=["janus-fixture"])["code"] == "guard_unavailable"
 
 
 def test_the_lua_runtime_failure_is_reported_as_unavailable(monkeypatch):
@@ -183,7 +183,7 @@ def test_the_lua_runtime_failure_is_reported_as_unavailable(monkeypatch):
 
     monkeypatch.setattr(change_guard, "run_adapter", broken)
 
-    verdict = judge(tags=["janus-lab"])
+    verdict = judge(tags=["janus-fixture"])
 
     # The policy that was in force is still named, so the refusal can be traced to exact bytes.
     assert verdict == {"allowed": False, "code": "guard_unavailable",
@@ -227,12 +227,12 @@ def test_on_its_own_janus_does_nothing_but_start_and_stop_lab_vms(tool):
     assert (verdict["allowed"], verdict["code"]) == (False, "automation_not_allowed")
 
 
-@pytest.mark.parametrize("tags", [["janus-trainer"], ["janus-control"], ["janus-data"], [], ["vm"]])
+@pytest.mark.parametrize("tags", [["janus-fixture"], ["janus-training-fixture"], ["janus-control-fixture"], [], ["vm"]])
 def test_on_its_own_janus_never_touches_a_guest_that_is_not_a_lab_vm(tags):
     verdict = judge(principal="automation", phase="execute", tags=tags, lab_running=0, pool="janus")
     assert (verdict["allowed"], verdict["code"]) == (False, "automation_outside_lab")
 
 
 def test_the_owners_changes_are_judged_as_before():
-    assert judge(tags=["janus-trainer"], tool="proxmox_guest_reboot")["allowed"] is True
-    assert judge(tags=["janus-trainer"], lab_running=2)["allowed"] is True
+    assert judge(tags=["janus-training-fixture"], tool="proxmox_guest_reboot")["allowed"] is True
+    assert judge(tags=["janus-training-fixture"], lab_running=2)["allowed"] is True

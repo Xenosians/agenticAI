@@ -22,11 +22,11 @@ POLICY = {
     "grants": [{"src": ["autogroup:member"], "dst": ["*"], "ip": ["*"]}],
     "ssh": [{"action": "check", "src": ["autogroup:member"], "dst": ["autogroup:self"],
              "users": ["autogroup:nonroot", "root", "deploy"]}],
-    "tagOwners": {"tag:janus-lab": ["autogroup:admin"]},
-    "tests": [{"src": "owner@example.com", "accept": ["tag:janus-lab:22"]},
-              {"src": "tag:janus-lab", "deny": ["100.64.0.1:22"]}],
+    "tagOwners": {"tag:test-lab-guest": ["autogroup:admin"]},
+    "tests": [{"src": "owner@example.com", "accept": ["tag:test-lab-guest:22"]},
+              {"src": "tag:test-lab-guest", "deny": ["100.64.0.1:22"]}],
 }
-DEVICES = [{"nodeId": "nAAA1", "hostname": "hummingbird"}, {"nodeId": "nBBB2", "hostname": "Blackhawk"}]
+DEVICES = [{"nodeId": "nAAA1", "hostname": "fixture-node"}, {"nodeId": "nBBB2", "hostname": "Blackhawk"}]
 POSTURE = {
     "nAAA1": {"attributes": {"node:os": "linux", "node:osVersion": "7.0.14-28-pve", "node:tsAutoUpdate": True,
                              "node:tsReleaseTrack": "stable", "node:tsStateEncrypted": False,
@@ -70,7 +70,7 @@ def test_the_policy_reads_who_may_reach_what_with_users_and_addresses_masked():
     # root is a well-known account and a security fact; other local account names are masked.
     assert data["ssh"] == [{"action": "check", "sources": ["autogroup:member"], "destinations": ["autogroup:self"],
                             "users": ["autogroup:nonroot", "root", "a named user"]}]
-    assert data["tag_owners"] == [{"tag": "tag:janus-lab", "owners": ["autogroup:admin"]}]
+    assert data["tag_owners"] == [{"tag": "tag:test-lab-guest", "owners": ["autogroup:admin"]}]
     assert data["groups"] == [] and data["hosts"] == 0 and data["tests"] == 2
     assert data["other_sections"] == []
     assert data["summary"] == {"rules": 1, "ssh_rules": 1, "tags": 1, "groups": 0, "open_to_all_members": True}
@@ -131,7 +131,7 @@ def test_device_posture_reads_fixed_node_attributes_and_counts_the_rest():
     assert data["devices"] == [
         {"name": "Blackhawk", "os": "windows", "os_version": "10.0.26300.9974", "tailscale_version": "1.104.4",
          "auto_update": False, "release_track": "stable", "state_encrypted": True, "other_attributes": 2},
-        {"name": "hummingbird", "os": "linux", "os_version": "7.0.14-28-pve", "tailscale_version": "1.104.7",
+        {"name": "fixture-node", "os": "linux", "os_version": "7.0.14-28-pve", "tailscale_version": "1.104.7",
          "auto_update": True, "release_track": "stable", "state_encrypted": False, "other_attributes": 0},
     ]
     assert data["summary"] == {"auto_update_off": 1, "state_not_encrypted": 1}
@@ -154,7 +154,7 @@ def test_a_device_whose_posture_cannot_be_read_is_unknown_not_healthy():
     routes = {"/api/v2/tailnet/-/devices": (200, {"devices": DEVICES[:1]}),
               "/api/v2/device/nAAA1/attributes": (404, {"message": "not found"})}
     row = service(routes).device_posture()["data"]["devices"][0]
-    assert row == {"name": "hummingbird", "os": None, "os_version": None, "tailscale_version": None,
+    assert row == {"name": "fixture-node", "os": None, "os_version": None, "tailscale_version": None,
                    "auto_update": None, "release_track": None, "state_encrypted": None, "other_attributes": None}
 
 

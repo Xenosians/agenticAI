@@ -1,7 +1,7 @@
 """A CPU worker in a small container recomputes activations instead of storing them.
 
 Without it, LoRA on a 0.5B model with 1.5k-token rows keeps about 3.5 GB of activations, more than the
-janus-trainer container's 3.5 GiB of RAM; with it, only each layer's input is kept.
+fixture-training-guest container's 3.5 GiB of RAM; with it, only each layer's input is kept.
 """
 from learning.worker.job import TrainingJob
 from learning.worker.stages import Run

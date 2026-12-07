@@ -29,7 +29,7 @@ RESOURCES = [
     {"id": "lxc/104", "type": "lxc", "vmid": 104, "node": "pve-a", "name": "mysql-test", "status": "running",
      "tags": "dbx;lab"},
     {"id": "qemu/105", "type": "qemu", "vmid": 105, "node": "pve-a", "name": "web", "status": "running"},
-    {"id": "storage/pve-a/local-lvm", "type": "storage", "node": "pve-a", "storage": "local-lvm",
+    {"id": "storage/pve-a/fixture-storage", "type": "storage", "node": "pve-a", "storage": "fixture-storage",
      "status": "available", "plugintype": "lvmthin", "shared": 0, "content": "images,rootdir",
      "disk": 85899345920, "maxdisk": 107374182400},
     {"id": "storage/pve-a/local", "type": "storage", "node": "pve-a", "storage": "local", "status": "available",
@@ -90,7 +90,7 @@ def test_the_inventory_lists_tagged_guests_with_their_observed_state_and_backup_
     assert rows[103]["engine"] is None and rows[103]["issues"] == ["not_running"]
     assert [row["vmid"] for row in data["databases"]] == [103, 102, 101]
     # Storage the database disks live on, with how full it is.
-    assert data["storage"] == [{"node": "pve-a", "storage": "local-lvm", "type": "lvmthin", "shared": False,
+    assert data["storage"] == [{"node": "pve-a", "storage": "fixture-storage", "type": "lvmthin", "shared": False,
                                 "status": "available", "used_bytes": 85899345920, "total_bytes": 107374182400}]
     assert data["summary"] == {"running": 2, "not_running": 1, "without_backup_job": 1, "with_issues": 2}
     assert [path for _, path, _ in calls] == ["/api2/json/cluster/resources",

@@ -25,7 +25,7 @@ LIVE_LIKE = """// Example/default ACLs for unrestricted connections.
 
 \t// Define the tags which can be applied to devices and by which users.
 \t"tagOwners": {
-\t\t"tag:janus-lab": ["autogroup:admin"],
+\t\t"tag:test-lab-guest": ["autogroup:admin"],
 \t},
 
 \t// Define grants that govern access for users, groups, autogroups, tags,
@@ -48,14 +48,14 @@ LIVE_LIKE = """// Example/default ACLs for unrestricted connections.
 \t],
 }
 """
-LAB = GrantSpec(sources=("tag:janus-lab",), destinations=("tag:janus-lab",), ports=("22",))
+LAB = GrantSpec(sources=("tag:test-lab-guest",), destinations=("tag:test-lab-guest",), ports=("22",))
 
 
 def test_the_live_hujson_shape_parses_with_comments_and_trailing_commas():
     parsed = parse_hujson(LIVE_LIKE)
     assert parsed["grants"] == [{"src": ["autogroup:member"], "dst": ["*"], "ip": ["*"]}]
     assert parsed["ssh"][0]["users"] == ["autogroup:nonroot", "root"]
-    assert parsed["tagOwners"] == {"tag:janus-lab": ["autogroup:admin"]}
+    assert parsed["tagOwners"] == {"tag:test-lab-guest": ["autogroup:admin"]}
     # A "//" inside a string is text, not a comment.
     assert parse_hujson('{"a": "http://x" // note\n}') == {"a": "http://x"}
     assert parse_hujson('{"a": [1, /* two */ 2,],}') == {"a": [1, 2]}
@@ -67,7 +67,7 @@ def test_adding_a_grant_keeps_every_comment_and_changes_exactly_one_grant():
         if line.strip().startswith("//"):
             assert line in edited, line
     before, after = parse_hujson(LIVE_LIKE), parse_hujson(edited)
-    assert after["grants"] == before["grants"] + [{"src": ["tag:janus-lab"], "dst": ["tag:janus-lab"],
+    assert after["grants"] == before["grants"] + [{"src": ["tag:test-lab-guest"], "dst": ["tag:test-lab-guest"],
                                                      "ip": ["22"]}]
     assert {key: value for key, value in after.items() if key != "grants"} == \
         {key: value for key, value in before.items() if key != "grants"}
@@ -83,8 +83,8 @@ def test_removing_the_grant_again_restores_the_original_text_exactly():
 def test_a_grant_is_matched_by_its_sets_not_its_order_or_spacing():
     text = LIVE_LIKE.replace('{"src": ["autogroup:member"], "dst": ["*"], "ip": ["*"]},',
                              '{"src": ["autogroup:member"], "dst": ["*"], "ip": ["*"]},\n'
-                             '\t\t{ "ip": ["443", "22"],  "dst": ["tag:janus-lab"], "src": ["tag:janus-lab"] },')
-    spec = GrantSpec(sources=("tag:janus-lab",), destinations=("tag:janus-lab",), ports=("22", "443"))
+                             '\t\t{ "ip": ["443", "22"],  "dst": ["tag:test-lab-guest"], "src": ["tag:test-lab-guest"] },')
+    spec = GrantSpec(sources=("tag:test-lab-guest",), destinations=("tag:test-lab-guest",), ports=("22", "443"))
     removed = remove_grant(text, spec)
     assert parse_hujson(removed)["grants"] == [{"src": ["autogroup:member"], "dst": ["*"], "ip": ["*"]}]
 
@@ -103,21 +103,21 @@ def test_a_duplicate_add_and_a_missing_or_ambiguous_remove_are_refused():
 
 
 def test_a_policy_without_grants_gets_a_grants_section():
-    text = '{\n\t"tagOwners": {"tag:janus-lab": ["autogroup:admin"]},\n}\n'
+    text = '{\n\t"tagOwners": {"tag:test-lab-guest": ["autogroup:admin"]},\n}\n'
     edited = add_grant(text, LAB)
-    assert parse_hujson(edited)["grants"] == [{"src": ["tag:janus-lab"], "dst": ["tag:janus-lab"], "ip": ["22"]}]
-    assert parse_hujson(edited)["tagOwners"] == {"tag:janus-lab": ["autogroup:admin"]}
+    assert parse_hujson(edited)["grants"] == [{"src": ["tag:test-lab-guest"], "dst": ["tag:test-lab-guest"], "ip": ["22"]}]
+    assert parse_hujson(edited)["tagOwners"] == {"tag:test-lab-guest": ["autogroup:admin"]}
 
 
 @pytest.mark.parametrize("sources,destinations,ports,words", [
     (("alice@example.com",), ("*",), ("*",), "user"),
-    (("tag:janus-lab",), ("100.64.0.1",), ("22",), "address"),
-    (("tag:janus-lab",), ("nas",), ("22",), "selector"),
-    (("*",), ("tag:janus-lab",), ("22",), "source"),
-    (("tag:janus-lab",), ("tag:janus-lab",), ("70000",), "port"),
-    (("tag:janus-lab",), ("tag:janus-lab",), ("22;rm",), "port"),
-    ((), ("tag:janus-lab",), ("22",), "source"),
-    (("tag:Bad Name",), ("tag:janus-lab",), ("22",), "selector"),
+    (("tag:test-lab-guest",), ("100.64.0.1",), ("22",), "address"),
+    (("tag:test-lab-guest",), ("nas",), ("22",), "selector"),
+    (("*",), ("tag:test-lab-guest",), ("22",), "source"),
+    (("tag:test-lab-guest",), ("tag:test-lab-guest",), ("70000",), "port"),
+    (("tag:test-lab-guest",), ("tag:test-lab-guest",), ("22;rm",), "port"),
+    ((), ("tag:test-lab-guest",), ("22",), "source"),
+    (("tag:Bad Name",), ("tag:test-lab-guest",), ("22",), "selector"),
 ])
 def test_only_tags_groups_autogroups_and_star_destinations_with_real_ports_are_accepted(
         sources, destinations, ports, words):
@@ -126,7 +126,7 @@ def test_only_tags_groups_autogroups_and_star_destinations_with_real_ports_are_a
 
 
 def test_the_grant_reads_the_same_way_in_the_approval_and_the_typed_confirmation():
-    assert grant_text(LAB) == "tag:janus-lab -> tag:janus-lab : 22"
+    assert grant_text(LAB) == "tag:test-lab-guest -> tag:test-lab-guest : 22"
     spec = GrantSpec(sources=("group:ops", "autogroup:member"), destinations=("tag:db",), ports=("tcp:5432", "22"))
     # Sets are sorted so the same grant always reads the same way.
     assert grant_text(spec) == "autogroup:member, group:ops -> tag:db : 22, tcp:5432"

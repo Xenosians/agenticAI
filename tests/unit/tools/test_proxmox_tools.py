@@ -108,7 +108,7 @@ def database_result(**changes):
                  "status": "running", "lock": None, "memory_bytes": 3221225472, "memory_total_bytes": 4294967296,
                  "disk_bytes": None, "disk_total_bytes": 34359738368, "uptime_seconds": 86400, "backup_job": True,
                  "issues": []}],
-            "storage": [{"node": "pve-a", "storage": "local-lvm", "type": "lvmthin", "shared": False,
+            "storage": [{"node": "pve-a", "storage": "fixture-storage", "type": "lvmthin", "shared": False,
                          "status": "available", "used_bytes": 85899345920, "total_bytes": 107374182400}]}
     data.update(changes)
     return {"ok": True, "status": "success", "provider": "proxmox", "observed_at": "2026-11-16T06:00:00+00:00",
@@ -125,7 +125,7 @@ def test_the_database_inventory_reads_in_words():
         "backup job: no. Needs attention: disk nearly full, no backup job.",
         "orders-db (VM 101 on pve-a, postgres): running; memory 3.0 GiB of 4.0 GiB; disk 32.0 GiB "
         "(usage not measured); backup job: yes.",
-        "Guest disk storage: local-lvm on pve-a (lvmthin) 80.0 GiB of 100.0 GiB used (80%).",
+        "Guest disk storage: fixture-storage on pve-a (lvmthin) 80.0 GiB of 100.0 GiB used (80%).",
     ]
     unknown = formatter(database_result(backup_coverage_known=False,
                                         backup_coverage_note="Proxmox refused the backup coverage read (HTTP 403); "
@@ -208,8 +208,8 @@ def test_guest_snapshots_read_in_words():
         "legacy: time not recorded.",
     ]
     empty = dict(data, count=0, current_parent=None, oldest_age_days=None, snapshots=[], type="lxc", vmid=990,
-                 name="janus-lab")
-    assert formatter(dict(result, data=empty)) == "janus-lab (LXC 990 on node pve-a) has no snapshots."
+                 name="test-lab-guest")
+    assert formatter(dict(result, data=empty)) == "test-lab-guest (LXC 990 on node pve-a) has no snapshots."
     assert formatter({"ok": False}) == "The Proxmox read did not succeed."
 
 
@@ -338,13 +338,13 @@ def test_disk_smart_reads_in_words():
     measures = {"temperature_celsius": 30, "power_on_hours": 7686, "power_cycles": 2712, "unsafe_shutdowns": 95,
                 "media_errors": 0, "available_spare_percent": 100, "available_spare_threshold_percent": 10,
                 "reallocated_sectors": None, "pending_sectors": None, "offline_uncorrectable": None}
-    data = {"schema": "proxmox-disk-smart.v1", "node": "hummingbird", "device": "/dev/nvme0n1", "type": "nvme",
+    data = {"schema": "proxmox-disk-smart.v1", "node": "fixture-node", "device": "/dev/nvme0n1", "type": "nvme",
             "model": "INTEL SSDPEKNW512G8", "health": "passed", "wear_used_percent": 12, "measures": measures,
             "issues": []}
     result = {"ok": True, "status": "success", "provider": "proxmox", "observed_at": "2026-11-16T06:00:00+00:00",
               "data": data}
     assert formatter(result).splitlines() == [
-        "/dev/nvme0n1 on node hummingbird (nvme, INTEL SSDPEKNW512G8): SMART passed; 12% of rated life used.",
+        "/dev/nvme0n1 on node fixture-node (nvme, INTEL SSDPEKNW512G8): SMART passed; 12% of rated life used.",
         "Temperature 30 °C; powered on 7686 hours (320 days); 2712 power cycles; 95 unsafe shutdowns; "
         "0 media errors; spare capacity 100% (threshold 10%).",
     ]
@@ -354,7 +354,7 @@ def test_disk_smart_reads_in_words():
                                  available_spare_threshold_percent=None, offline_uncorrectable=0),
                    issues=["reallocated_sectors", "pending_sectors"])
     lines = formatter(dict(result, data=failing)).splitlines()
-    assert lines[0] == "/dev/sda on node hummingbird (hdd): SMART passed."
+    assert lines[0] == "/dev/sda on node fixture-node (hdd): SMART passed."
     assert lines[1] == ("Temperature 30 °C; powered on 7686 hours (320 days); 2712 power cycles; "
                         "8 reallocated sectors; 2 pending sectors; 0 offline uncorrectable sectors.")
     assert lines[2] == ("Early signs of failure, even though SMART reports passed: reallocated sectors, "
@@ -382,7 +382,7 @@ def test_node_maintenance_is_a_grounded_read_in_the_specialist():
 
 
 MAINTENANCE = {
-    "schema": "proxmox-node-maintenance.v1", "node": "hummingbird", "version": "9.2.27",
+    "schema": "proxmox-node-maintenance.v1", "node": "fixture-node", "version": "9.2.27",
     "kernel": {"running": "7.0.14-28-pve", "newest_installed": "7.0.14-29-pve", "installed": 3},
     "boot": {"mode": "efi", "secure_boot": True}, "in_cluster": False,
     "services": {"installed": 21, "running": 20, "not_running": [], "expected_stopped": ["corosync"],
@@ -403,7 +403,7 @@ def test_node_maintenance_reads_in_words():
     formatter = TOOLS["proxmox_node_maintenance"]["result_formatter"]
     result = {"ok": True, "status": "success", "provider": "proxmox", "data": MAINTENANCE}
     assert formatter(result).splitlines() == [
-        "Node hummingbird runs Proxmox VE 9.2.27 on kernel 7.0.14-28-pve; boots EFI with Secure Boot on.",
+        "Node fixture-node runs Proxmox VE 9.2.27 on kernel 7.0.14-28-pve; boots EFI with Secure Boot on.",
         "Needs attention: kernel 7.0.14-29-pve is installed but not running; a reboot starts it.",
         "Services: 20 of 21 running; corosync stopped as expected (the node is not in a cluster).",
         "Certificates: pve-ssl.pem (served to browsers, signed by the Proxmox cluster CA, RSA 2048) expires in "
@@ -424,7 +424,7 @@ def test_node_maintenance_reads_in_words():
                    issues=["service_not_running", "certificate_expired", "certificate_expiring",
                            "test_repository_enabled"], unreadable=["subscription"])
     lines = formatter(dict(result, data=failing)).splitlines()
-    assert lines[0] == "Node hummingbird runs Proxmox VE 9.2.27 on kernel 7.0.14-28-pve; boots legacy BIOS."
+    assert lines[0] == "Node fixture-node runs Proxmox VE 9.2.27 on kernel 7.0.14-28-pve; boots legacy BIOS."
     assert lines[1] == ("Needs attention: corosync inactive, pvestatd failed; a served certificate has expired; "
                         "a certificate expires within 30 days; the test repository is on.")
     assert lines[2] == "Services: 18 of 21 running; not running: corosync (inactive), pvestatd (failed); turned off: spiceproxy."
@@ -456,7 +456,7 @@ def test_node_load_is_a_grounded_read_with_a_fixed_window():
 
 GIB = 2 ** 30
 LOAD = {
-    "schema": "proxmox-node-load.v1", "node": "hummingbird", "timeframe": "day", "step_seconds": 60,
+    "schema": "proxmox-node-load.v1", "node": "fixture-node", "timeframe": "day", "step_seconds": 60,
     "samples": 1440, "expected_samples": 1440, "from": "2026-11-15T10:00:00+00:00", "to": "2026-11-16T10:00:00+00:00",
     "cpu": {"cores": 8, "average_percent": 0.6, "peak_percent": 1.5},
     "io_wait": {"average_percent": 0.1, "peak_percent": 1.7},
@@ -476,7 +476,7 @@ def test_node_load_reads_in_words():
     formatter = TOOLS["proxmox_node_load"]["result_formatter"]
     result = {"ok": True, "status": "success", "provider": "proxmox", "data": LOAD}
     assert formatter(result).splitlines() == [
-        "Load of node hummingbird over the last day (one sample a minute, 1440 of 1440 present): "
+        "Load of node fixture-node over the last day (one sample a minute, 1440 of 1440 present): "
         "nothing needs attention.",
         "CPU (8 cores): 0.6% on average, peak 1.5%; IO wait 0.1% on average, peak 1.7%; load average 0.07, peak 0.52.",
         "Memory: 2.1 GiB of 5.7 GiB used on average, peak 2.4 GiB; at least 3.3 GiB stayed available; "
@@ -488,11 +488,11 @@ def test_node_load_reads_in_words():
     busy = dict(LOAD, timeframe="week", step_seconds=1800, samples=68, expected_samples=336,
                 issues=["memory_low", "swapping"])
     lines = formatter(dict(result, data=busy)).splitlines()
-    assert lines[0] == ("Load of node hummingbird over the last week (one sample every 30 minutes, 68 of 336 present): "
+    assert lines[0] == ("Load of node fixture-node over the last week (one sample every 30 minutes, 68 of 336 present): "
                         "needs attention: available memory fell under 10% of the total; swap use reached 10% or more.")
     empty = dict(LOAD, samples=0, cpu=None, io_wait=None, load=None, memory=None, swap=None, pressure=None,
                  network=None, root_disk=None)
-    assert formatter(dict(result, data=empty)) == ("Proxmox has no load samples for node hummingbird over the last "
+    assert formatter(dict(result, data=empty)) == ("Proxmox has no load samples for node fixture-node over the last "
                                                    "day (1440 expected), so its load is unknown.")
     assert formatter({"ok": False}) == "The Proxmox read did not succeed."
 
@@ -618,13 +618,13 @@ def test_backups_read_in_words():
     none = formatter(backups_result(
         jobs={"count": 0, "enabled": 0}, count=1,
         summary={"guests": 1, "with_recent_backup": 0, "stale": 0, "never": 1, "without_backup_job": 1},
-        storages=[{"node": "hummingbird", "storage": "local", "type": "dir", "shared": False, "backups": 0}],
-        guests=[{"vmid": 990, "node": "hummingbird", "type": "lxc", "name": "janus-lab", "backup_job": False,
+        storages=[{"node": "fixture-node", "storage": "local", "type": "dir", "shared": False, "backups": 0}],
+        guests=[{"vmid": 990, "node": "fixture-node", "type": "lxc", "name": "test-lab-guest", "backup_job": False,
                  "backups": 0, "latest": None, "issues": ["never_backed_up", "no_backup_job"]}]))
     assert none.splitlines() == [
         "1 guest(s); no backup jobs. No backup exists on any backup storage that was read.",
-        "janus-lab (LXC 990 on node hummingbird): never backed up; no backup job.",
-        "Backup storage: local on node hummingbird (dir) holds 0 backup(s).",
+        "test-lab-guest (LXC 990 on node fixture-node): never backed up; no backup job.",
+        "Backup storage: local on node fixture-node (dir) holds 0 backup(s).",
     ]
     nowhere = formatter(backups_result(storages=[], guests=[], count=0,
                                        summary={"guests": 0, "with_recent_backup": 0, "stale": 0, "never": 0,
@@ -665,7 +665,7 @@ def test_node_disks_read_in_words():
 
 
 def test_the_specialist_takes_a_guest_janus_resolved_from_inventory_as_the_users_target():
-    """A target Janus looked up in live inventory ("the lab container" -> LXC 990 on hummingbird) is the
+    """A target Janus looked up in live inventory ("the lab container" -> LXC 990 on fixture-node) is the
     user's target: the specialist uses that exact node and VMID and never searches for another guest."""
     from pathlib import Path
 

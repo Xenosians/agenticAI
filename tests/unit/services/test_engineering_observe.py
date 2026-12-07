@@ -209,7 +209,7 @@ class Tailnet:
                 "data": {"count": len(self.devices_result), "truncated": False, "devices": self.devices_result}}
 
 
-def tailnet_device(name, *, online=True, days=170, tags=("tag:janus-lab",)):
+def tailnet_device(name, *, online=True, days=170, tags=("tag:test-lab-guest",)):
     return {"name": name, "dns_name": f"{name}.tail1234.ts.net", "os": "linux", "client_version": "1.104.4",
             "update_available": False, "online": online, "last_seen": None, "key_expires": None,
             "key_expiry_disabled": False, "key_expires_in_days": days, "authorized": True,
@@ -217,15 +217,15 @@ def tailnet_device(name, *, online=True, days=170, tags=("tag:janus-lab",)):
 
 
 def test_tailnet_devices_are_observed_as_their_own_source_without_addresses():
-    tailnet = Tailnet([tailnet_device("janus-router-lab"), tailnet_device("old-phone", online=False, tags=())])
+    tailnet = Tailnet([tailnet_device("fixture-router"), tailnet_device("old-phone", online=False, tags=())])
 
     result = run(tailnet=tailnet)
 
     assert [row["id"] for row in result["sources"]] == ["containers", "endpoints", "router", "tailnet"]
     assert result["sources"][3] == {"id": "tailnet", "state": "observed", "error_code": None}
     nodes = by_id(result)
-    assert nodes["tailnet:janus-router-lab"] == {"id": "tailnet:janus-router-lab", "kind": "tailnet_device",
-                                                  "label": "janus-router-lab", "properties": {
+    assert nodes["tailnet:fixture-router"] == {"id": "tailnet:fixture-router", "kind": "tailnet_device",
+                                                  "label": "fixture-router", "properties": {
         "online": True, "os": "linux", "client_version": "1.104.4", "key_expires_in_days": 170,
         "update_available": False, "authorized": True, "tagged": True}}
     assert nodes["tailnet:old-phone"]["properties"]["online"] is False

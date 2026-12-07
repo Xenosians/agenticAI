@@ -21,7 +21,7 @@ LIST = [{"devpath": "/dev/nvme0n1", "type": "nvme", "model": "INTEL SSDPEKNW512G
          "health": "PASSED", "wearout": 88, "serial": "BTNH0000000X512A"},
         {"devpath": "/dev/sda", "type": "hdd", "model": "WDC WD40EFRX", "size": 4000787030016, "health": "PASSED",
          "wearout": "N/A", "serial": "WD-WCC0000000"}]
-# The live hummingbird NVMe answer (PVE 9.2), serial-free as Proxmox returns it.
+# The live fixture-node NVMe answer (PVE 9.2), serial-free as Proxmox returns it.
 NVME_TEXT = """Critical Warning:                   0x00
 Temperature:                        30 Celsius
 Available Spare:                    100%

@@ -54,7 +54,7 @@ def propose(approval_manager, owner="owner-a"):
 
     token = request_owner.set(owner)
     try:
-        return approval_manager.create_approval("proxmox_guest_start", {"node": "hummingbird", "vmid": 991})
+        return approval_manager.create_approval("proxmox_guest_start", {"node": "fixture-node", "vmid": 991})
     finally:
         request_owner.reset(token)
 
@@ -67,7 +67,7 @@ def test_an_allowed_change_is_judged_again_right_before_it_runs(manager):
 
     assert result["ok"] is True
     assert [call[:3] for call in guard.calls] == [("proxmox_guest_start", "execute", "owner-a")]
-    assert mcp.calls == [("proxmox_guest_start", {"node": "hummingbird", "vmid": 991}, "owner-a")]
+    assert mcp.calls == [("proxmox_guest_start", {"node": "fixture-node", "vmid": 991}, "owner-a")]
 
 
 def test_a_change_the_guard_refuses_at_run_time_is_never_sent_and_fails_with_the_reason(manager):

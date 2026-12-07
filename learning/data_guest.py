@@ -1,35 +1,11 @@
-"""The ``janus-data`` Proxmox container: Janus's model store (owner, 2 Dec 2026).
+"""Build a private object-store guest request from explicit deployment-local placement."""
 
-Owner, verbatim choices: "Yes: create janus-data exactly as described" (a Debian 13 container with 1 core,
-512 MiB RAM and a 128 GiB thin disk on local-lvm, in pool janus, tagged janus-data, on janusnat, Garage S3, joining
-the tailnet as tag:janus-data) and "Stored on Proxmox; the laptop GPU keeps serving them".
-
-Garage follows community-scripts' setup (pinned 23 Nov: ``install/garage-install.sh`` at ``5515363c``) with its
-unsafe defaults removed (see ``Implementation_Direction_Idea.md``, 2 Dec): the release is pinned by version and
-SHA-256 instead of "the newest tag"; every Garage API binds 127.0.0.1 instead of every interface; only S3 is
-published, on the guest's own HTTPS tailnet name by ``tailscale serve``; no console autologin; nothing is
-sourced from a moving branch. Secrets are generated in the guest and never typed, logged or printed.
-
-Like ``janus-control`` the unprivileged container has no ``/dev/net/tun``: Tailscale runs in userspace and
-``tailscale serve`` terminates HTTPS on the tailnet name. This module only builds requests and scripts; the live
-steps run through the governed Proxmox service and are read back.
-"""
 from __future__ import annotations
 
 import ipaddress
 import re
 import shlex
-
-DATA_PROFILE = {"hostname": "janus-data", "cores": 1, "memory_mib": 512, "swap_mib": 512, "disk_gib": 128,
-                "storage": "local-lvm"}
-DATA_TAG = "tag:janus-data"
-DATA_TAGS = "janus-data"
-DATA_POOL = "janus"
-DATA_HOST = 12                                     # .12 of the NAT subnet (.10 trainer, .11 control, .1 gateway)
-NAMESERVERS = "1.1.1.1 9.9.9.9"
-BUCKET = "janus-models"
-REGION = "garage"
-S3_PORT = 3900
+from learning.guest_profiles import GuestProfile, get_guest_profile
 
 GARAGE_VERSION = "v2.5.0"
 GARAGE_URL = f"https://garagehq.deuxfleurs.fr/_releases/{GARAGE_VERSION}/x86_64-unknown-linux-musl/garage"
@@ -49,43 +25,47 @@ class DataGuestError(ValueError):
     pass
 
 
-def data_address(cidr: str) -> tuple[str, str]:
-    """The store's fixed address (with its prefix) and the gateway the NAT zone provides."""
+def data_address(cidr: str, *, profile: GuestProfile | None = None) -> tuple[str, str]:
+    """The configured store address (with its prefix) and the NAT gateway."""
     network = ipaddress.ip_network(cidr)
     if network.version != 4 or not network.is_private or network.prefixlen != 24:
         raise DataGuestError("the NAT subnet is one private IPv4 /24")
     hosts = list(network.hosts())
-    return f"{hosts[DATA_HOST - 1]}/24", str(hosts[0])
+    host_number = get_guest_profile("data", profile).address_host
+    return f"{hosts[host_number - 1]}/24", str(hosts[0])
 
 
-def container_arguments(*, template: str, public_key: str, vnet: str, cidr: str) -> dict:
-    """Keyword arguments of ``ProxmoxService.guest_create_lxc`` for the approved store container."""
+def container_arguments(*, template: str, public_key: str, vnet: str, cidr: str,
+                        profile: GuestProfile | None = None) -> dict:
+    """Keyword arguments of ``ProxmoxService.guest_create_lxc`` for the configured store."""
     if not PUBLIC_KEY.match(public_key or ""):
         raise DataGuestError("only an OpenSSH public key line is sent to Proxmox")
     if not VNET.match(vnet or ""):
         raise DataGuestError("the VNet name is 2-8 lowercase letters and digits")
     if not DEBIAN_TEMPLATE.match(template or ""):
         raise DataGuestError("the store uses the Debian 13 standard template from the node's storage")
-    profile = DATA_PROFILE
-    address, gateway = data_address(cidr)
-    return {"hostname": profile["hostname"], "template": template, "cores": profile["cores"],
-            "memory_mib": profile["memory_mib"], "swap_mib": profile["swap_mib"], "disk_gib": profile["disk_gib"],
-            "storage": profile["storage"], "pool": DATA_POOL,
-            "description": "Janus model store, Garage S3 (owner decision 2 Dec 2026); removable any time",
-            "net0": f"name=eth0,bridge={vnet},ip={address},gw={gateway},firewall=1", "nameserver": NAMESERVERS,
+    profile = get_guest_profile("data", profile)
+    address, gateway = data_address(cidr, profile=profile)
+    return {"hostname": profile.hostname, "template": template, "cores": profile.cores,
+            "memory_mib": profile.memory_mib, "swap_mib": profile.swap_mib, "disk_gib": profile.disk_gib,
+            "storage": profile.storage, "pool": profile.pool,
+            "description": "Janus model store; removable any time",
+            "net0": f"name=eth0,bridge={vnet},ip={address},gw={gateway},firewall=1",
+            "nameserver": " ".join(profile.nameservers),
             "ssh_public_keys": public_key, "nesting": True,
             # A root shell on the console until first boot is done; guest_set_options(console_mode="tty") ends it.
             "console_mode": "shell", "on_boot": True}
 
 
-def bootstrap_script(*, auth_key_file: str) -> str:
-    """First boot inside the container: SSH, Tailscale (userspace) and the tailnet enrolment as tag:janus-data.
+def bootstrap_script(*, auth_key_file: str, profile: GuestProfile | None = None) -> str:
+    """First boot inside the container: SSH, Tailscale (userspace) and enrollment with the configured tag.
 
     The one-time auth key arrives as a file and is deleted after ``tailscale up``; nothing echoes it.
     """
     if not PATH.fullmatch(auth_key_file or "") or ".." in auth_key_file:
         raise DataGuestError("the auth key file is one absolute path")
     key = shlex.quote(auth_key_file)
+    profile = get_guest_profile("data", profile)
     return "\n".join([
         "#!/bin/sh",
         "set -eu",
@@ -99,14 +79,16 @@ def bootstrap_script(*, auth_key_file: str) -> str:
         "else echo 'FLAGS=\"--tun=userspace-networking\"' >> /etc/default/tailscaled; fi",
         "systemctl enable tailscaled",
         "systemctl restart tailscaled",
-        f"tailscale up --auth-key=file:{auth_key_file} --advertise-tags={DATA_TAG} --hostname=janus-data",
+        f"tailscale up --auth-key=file:{auth_key_file} --advertise-tags={profile.tag} --hostname={profile.hostname}",
         f"rm -f {key}",
     ]) + "\n"
 
 
-def garage_config(*, rpc_secret: str, admin_token: str, metrics_token: str) -> str:
+def garage_config(*, rpc_secret: str, admin_token: str, metrics_token: str,
+                  profile: GuestProfile | None = None) -> str:
     """``/etc/garage.toml``: community-scripts' layout, every API on loopback (the builder for tests and docs;
     the guest writes the same text with secrets it generates itself, see ``garage_setup_script``)."""
+    profile = get_guest_profile("data", profile)
     return "\n".join([
         'metadata_dir = "/var/lib/garage/meta"',
         'data_dir = "/var/lib/garage/data"',
@@ -118,8 +100,8 @@ def garage_config(*, rpc_secret: str, admin_token: str, metrics_token: str) -> s
         f'rpc_secret = "{rpc_secret}"',
         "",
         "[s3_api]",
-        f's3_region = "{REGION}"',
-        f'api_bind_addr = "127.0.0.1:{S3_PORT}"',
+        f's3_region = "{profile.region}"',
+        f'api_bind_addr = "127.0.0.1:{profile.s3_port}"',
         'root_domain = ".s3.garage.localhost"',
         "",
         "[admin]",
@@ -129,14 +111,15 @@ def garage_config(*, rpc_secret: str, admin_token: str, metrics_token: str) -> s
     ]) + "\n"
 
 
-def garage_setup_script() -> str:
+def garage_setup_script(*, profile: GuestProfile | None = None) -> str:
     """Install the pinned Garage, configure it on loopback, create the model bucket and its key, publish S3.
 
     Every step is skipped when it already holds, so a retried setup never duplicates a bucket or a key. The
-    key's secret stays in the guest (``/root/janus-models.key``, 0600); Janus reads it once over SSH.
+    key's secret stays in the guest under its configured bucket name (mode 0600); Janus reads it once over SSH.
     """
+    profile = get_guest_profile("data", profile)
     template = garage_config(rpc_secret="${RPC_SECRET}", admin_token="${ADMIN_TOKEN}",
-                             metrics_token="${METRICS_TOKEN}")
+                             metrics_token="${METRICS_TOKEN}", profile=profile)
     return "\n".join([
         "#!/bin/bash",
         "set -euo pipefail",
@@ -188,25 +171,26 @@ def garage_setup_script() -> str:
         # Apply what is staged (a fresh assignment, or one an interrupted earlier run left staged).
         "VERSION=$(garage layout show | sed -n 's/.*apply --version \\([0-9]*\\).*/\\1/p' | head -n1)",
         "if [ -n \"$VERSION\" ]; then garage layout apply --version \"$VERSION\"; fi",
-        f"garage bucket info {BUCKET} >/dev/null 2>&1 || garage bucket create {BUCKET}",
-        f"garage key info {BUCKET} >/dev/null 2>&1 || garage key create {BUCKET} > /root/{BUCKET}.key",
-        f"garage bucket allow --read --write {BUCKET} --key {BUCKET}",
-        f"chmod 600 /root/{BUCKET}.key 2>/dev/null || true",
-        f"tailscale serve --bg --https=443 http://127.0.0.1:{S3_PORT}",
+        f"garage bucket info {profile.bucket} >/dev/null 2>&1 || garage bucket create {profile.bucket}",
+        f"garage key info {profile.bucket} >/dev/null 2>&1 || garage key create {profile.bucket} > /root/{profile.bucket}.key",
+        f"garage bucket allow --read --write {profile.bucket} --key {profile.bucket}",
+        f"chmod 600 /root/{profile.bucket}.key 2>/dev/null || true",
+        f"tailscale serve --bg --https=443 http://127.0.0.1:{profile.s3_port}",
     ]) + "\n"
 
 
-def store_file(*, dns_name: str, access_key: str, secret_key: str) -> dict:
+def store_file(*, dns_name: str, access_key: str, secret_key: str,
+               profile: GuestProfile | None = None) -> dict:
     """The 0600 store file Janus keeps (``learning.model_store.load_store_config`` reads it)."""
+    profile = get_guest_profile("data", profile)
     host = (dns_name or "").rstrip(".")
     if not TAILNET_NAME.match(host):
         raise DataGuestError("the store is reached by its tailnet name only")
     if not ACCESS_KEY.match(access_key or "") or not 16 <= len(secret_key or "") <= 256:
         raise DataGuestError("the store key is an access key id and its secret")
-    return {"endpoint": f"https://{host}", "bucket": BUCKET, "region": REGION, "access_key": access_key,
+    return {"endpoint": f"https://{host}", "bucket": profile.bucket, "region": profile.region, "access_key": access_key,
             "secret_key": secret_key}
 
 
-__all__ = ["BUCKET", "DATA_HOST", "DATA_POOL", "DATA_PROFILE", "DATA_TAG", "DATA_TAGS", "DataGuestError",
-           "GARAGE_SHA256", "GARAGE_URL", "GARAGE_VERSION", "REGION", "bootstrap_script", "container_arguments",
-           "data_address", "garage_config", "garage_setup_script", "store_file"]
+__all__ = ["DataGuestError", "GARAGE_SHA256", "GARAGE_URL", "GARAGE_VERSION", "bootstrap_script",
+           "container_arguments", "data_address", "garage_config", "garage_setup_script", "store_file"]

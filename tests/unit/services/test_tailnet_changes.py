@@ -29,11 +29,11 @@ from services.tailnet_changes import (
     prepare_key_revoke,
 )
 
-HUMMINGBIRD = {"id": "1234567890123456", "nodeId": "nHBXXXXXXXXXCNTRL", "hostname": "hummingbird",
-               "name": "hummingbird.tail1234.ts.net", "tags": None, "authorized": True,
-               "keyExpiryDisabled": True, "advertisedRoutes": ["10.77.0.0/24"], "enabledRoutes": []}
-LAB = {"id": "2234567890123456", "nodeId": "nLABXXXXXXXCNTRL", "hostname": "janus-router-lab",
-       "name": "janus-router-lab.tail1234.ts.net", "tags": ["tag:janus-lab"], "authorized": True,
+HUMMINGBIRD = {"id": "1234567890123456", "nodeId": "nHBXXXXXXXXXCNTRL", "hostname": "fixture-node",
+               "name": "fixture-node.tail1234.ts.net", "tags": None, "authorized": True,
+               "keyExpiryDisabled": True, "advertisedRoutes": ["10.250.0.0/24"], "enabledRoutes": []}
+LAB = {"id": "2234567890123456", "nodeId": "nLABXXXXXXXCNTRL", "hostname": "fixture-router",
+       "name": "fixture-router.fixture.ts.net", "tags": ["tag:test-lab-guest"], "authorized": True,
        "keyExpiryDisabled": True, "advertisedRoutes": [], "enabledRoutes": []}
 PHONE = {"id": "3234567890123456", "nodeId": "nPHNXXXXXXXCNTRL", "hostname": "Redmi Note 11",
          "name": "redmi-note-11.tail1234.ts.net", "tags": None, "authorized": True,
@@ -50,7 +50,7 @@ class Tailnet:
         self.search_paths: list[str] = []
         self.split: dict[str, list[str]] = {}
         self.keys = {"kAAAA1111CNTRL": {"id": "kAAAA1111CNTRL", "keyType": "auth", "description": "lab enrol",
-                                        "capabilities": {"devices": {"create": {"tags": ["tag:janus-lab"]}}},
+                                        "capabilities": {"devices": {"create": {"tags": ["tag:test-lab-guest"]}}},
                                         "created": "2026-11-20T07:00:00Z", "expires": "2026-11-21T07:00:00Z"},
                      "kCLIENT22CNTRL": {"id": "kCLIENT22CNTRL", "keyType": "client", "description": "Janus ITSM",
                                         "created": "2026-11-20T07:48:00Z"}}
@@ -158,23 +158,23 @@ def tailnet():
 # ---- devices: approve routes, authorize, tags, key expiry, name, remove ----
 
 def test_approving_an_advertised_route_freezes_the_device_and_reads_the_routes_back(tailnet):
-    # Owner decision item 2: hummingbird advertises the guest NAT subnet and Janus approves it.
+    # Owner decision item 2: fixture-node advertises the guest NAT subnet and Janus approves it.
     service = tailnet.service()
-    change = DeviceChange("hummingbird", "routes", {"routes": ["10.77.0.0/24"]})
+    change = DeviceChange("fixture-node", "routes", {"routes": ["10.250.0.0/24"]})
     prepared = prepare_device_change(service, change)
     assert prepared["ok"] is True and tailnet.writes == []
     frozen = prepared["frozen"]
-    assert frozen["device_id"] == HUMMINGBIRD["nodeId"] and frozen["device_name"] == "hummingbird"
+    assert frozen["device_id"] == HUMMINGBIRD["nodeId"] and frozen["device_name"] == "fixture-node"
     assert frozen["previous"] == {"enabled_routes": []} and frozen["device_tags"] == []
     result = apply_device_change(service, change, **frozen)
     assert (result["ok"], result["status"], result["verification_ok"]) == (True, "executed", True)
-    assert result["observed"] == {"enabled_routes": ["10.77.0.0/24"]}
+    assert result["observed"] == {"enabled_routes": ["10.250.0.0/24"]}
     assert result["retry_safe"] is False and tailnet.writes == [("POST", f"/api/v2/device/{HUMMINGBIRD['nodeId']}/routes")]
 
 
 def test_a_route_the_device_does_not_advertise_is_refused_before_approval(tailnet):
     # Approving a route nobody advertises does nothing on Tailscale; it would only look like success.
-    prepared = prepare_device_change(tailnet.service(), DeviceChange("hummingbird", "routes",
+    prepared = prepare_device_change(tailnet.service(), DeviceChange("fixture-node", "routes",
                                                                      {"routes": ["192.168.0.0/24"]}))
     assert (prepared["ok"], prepared["status"]) == (False, "denied")
     assert "does not advertise" in prepared["error"] and tailnet.writes == []
@@ -182,7 +182,7 @@ def test_a_route_the_device_does_not_advertise_is_refused_before_approval(tailne
 
 def test_a_device_named_twice_or_not_at_all_is_refused(tailnet):
     tailnet.devices["dup"] = dict(LAB, nodeId="nDUPXXXXXXXCNTRL", id="9234567890123456")
-    twice = prepare_device_change(tailnet.service(), DeviceChange("janus-router-lab", "authorized",
+    twice = prepare_device_change(tailnet.service(), DeviceChange("fixture-router", "authorized",
                                                                   {"authorized": False}))
     assert (twice["ok"], twice["status"]) == (False, "denied") and "2 devices" in twice["error"]
     missing = prepare_device_change(tailnet.service(), DeviceChange("nope", "authorized", {"authorized": False}))
@@ -191,7 +191,7 @@ def test_a_device_named_twice_or_not_at_all_is_refused(tailnet):
 
 def test_a_device_that_changed_since_approval_is_not_touched(tailnet):
     service = tailnet.service()
-    change = DeviceChange("janus-router-lab", "tags", {"tags": ["tag:janus-lab", "tag:janus-trainer"]})
+    change = DeviceChange("fixture-router", "tags", {"tags": ["tag:test-lab-guest", "tag:fixture-training-guest"]})
     frozen = prepare_device_change(service, change)["frozen"]
     tailnet.devices[LAB["nodeId"]]["tags"] = ["tag:other"]          # someone else retagged it
     result = apply_device_change(service, change, **frozen)
@@ -201,7 +201,7 @@ def test_a_device_that_changed_since_approval_is_not_touched(tailnet):
 
 def test_a_lost_answer_is_an_unknown_outcome_that_is_never_resent(tailnet):
     service = tailnet.service()
-    change = DeviceChange("janus-router-lab", "key_expiry", {"key_expiry_disabled": False})
+    change = DeviceChange("fixture-router", "key_expiry", {"key_expiry_disabled": False})
     frozen = prepare_device_change(service, change)["frozen"]
     tailnet.drop_answer_of = "/key"
     result = apply_device_change(service, change, **frozen)
@@ -210,7 +210,7 @@ def test_a_lost_answer_is_an_unknown_outcome_that_is_never_resent(tailnet):
 
 
 def test_tags_only_accept_tags_and_every_tag_needs_an_owner_prefix(tailnet):
-    bad = prepare_device_change(tailnet.service(), DeviceChange("janus-router-lab", "tags", {"tags": ["admin"]}))
+    bad = prepare_device_change(tailnet.service(), DeviceChange("fixture-router", "tags", {"tags": ["admin"]}))
     assert (bad["ok"], bad["status"]) == (False, "denied") and "tag:" in bad["error"]
 
 
@@ -225,9 +225,9 @@ def test_removing_a_device_is_confirmed_by_listing_the_devices_again(tailnet):
 
 def test_rename_and_authorize_read_back_their_value(tailnet):
     service = tailnet.service()
-    rename = DeviceChange("janus-router-lab", "name", {"name": "janus-lab-router"})
+    rename = DeviceChange("fixture-router", "name", {"name": "test-lab-guest-router"})
     result = apply_device_change(service, rename, **prepare_device_change(service, rename)["frozen"])
-    assert result["ok"] and result["observed"] == {"name": "janus-lab-router"}
+    assert result["ok"] and result["observed"] == {"name": "test-lab-guest-router"}
     off = DeviceChange("Redmi Note 11", "authorized", {"authorized": False})
     result = apply_device_change(service, off, **prepare_device_change(service, off)["frozen"])
     assert result["ok"] and result["observed"] == {"authorized": False}
@@ -261,10 +261,10 @@ def test_dns_that_moved_since_approval_is_not_overwritten(tailnet):
 
 def test_split_dns_sets_one_domain_and_reads_it_back(tailnet):
     service = tailnet.service()
-    value = {"domain": "lab.internal", "nameservers": ["10.77.0.1"]}
+    value = {"domain": "lab.internal", "nameservers": ["10.250.0.1"]}
     prepared = prepare_dns_change(service, "split_dns", value)
     result = apply_dns_change(service, "split_dns", value, **prepared["frozen"])
-    assert result["ok"] and tailnet.split == {"lab.internal": ["10.77.0.1"]}
+    assert result["ok"] and tailnet.split == {"lab.internal": ["10.250.0.1"]}
 
 
 def test_a_nameserver_must_be_an_address(tailnet):
@@ -304,8 +304,8 @@ def test_device_tags_reads_one_devices_tags_for_the_change_guard(tailnet):
     from services.tailnet_changes import device_tags
 
     service = tailnet.service()
-    assert device_tags(service, "janus-router-lab") == ["tag:janus-lab"]
-    assert device_tags(service, "hummingbird") == []
+    assert device_tags(service, "fixture-router") == ["tag:test-lab-guest"]
+    assert device_tags(service, "fixture-node") == []
     with pytest.raises(TailnetChangeRefused):
         device_tags(service, "nowhere")
     assert tailnet.writes == []

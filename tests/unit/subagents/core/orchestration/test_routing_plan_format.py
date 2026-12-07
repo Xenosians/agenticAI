@@ -155,15 +155,15 @@ def test_omitted_intent_constants_are_added_and_present_values_never_replaced():
 
 
 def test_a_lone_argument_value_becomes_its_one_element_list_and_nothing_else_is_coerced():
-    # Recorded repair output (17 Nov, node-maintenance): "node":"hummingbird" without the list.
+    # Recorded repair output (17 Nov, node-maintenance): "node":"fixture-node" without the list.
     plan = json.dumps({"delegations": [{"agent": "a", "instructions": "b", "intent": {
         "summary": "c", "effect": "read", "allowed_tools": ["x"], "max_tool_calls": 1,
-        "clarification_required": False, "allowed_arguments": {"node": "hummingbird", "kept": ["v"]},
+        "clarification_required": False, "allowed_arguments": {"node": "fixture-node", "kept": ["v"]},
         "forbidden_arguments": {"user_id": "mallory"}}}]})
     parsed, repairs = parse_routing_plan(plan)
     intent = parsed["delegations"][0]["intent"]
     assert repairs == ("argument_list",)
-    assert intent["allowed_arguments"] == {"node": ["hummingbird"], "kept": ["v"]}
+    assert intent["allowed_arguments"] == {"node": ["fixture-node"], "kept": ["v"]}
     assert intent["forbidden_arguments"] == {"user_id": ["mallory"]}
 
     for value in (7, None, "", "  ", {"a": 1}, True):
@@ -307,10 +307,10 @@ def test_a_possibly_cut_off_plan_still_takes_the_one_trusted_repair(registry):
 
 
 def test_an_intent_with_several_capabilities_is_rejected_and_the_repair_is_told_which(registry):
-    request = "Does Proxmox node hummingbird need a reboot, and is any Proxmox service down?"
+    request = "Does Proxmox node fixture-node need a reboot, and is any Proxmox service down?"
     selection = CandidateSet((Candidate("proxmox-specialist", ("proxmox_nodes", "proxmox_node_maintenance")),),
                              confidence=1)
-    both = json.dumps({"delegations": [{"agent": "proxmox-specialist", "instructions": "Check node hummingbird",
+    both = json.dumps({"delegations": [{"agent": "proxmox-specialist", "instructions": "Check node fixture-node",
                                         "intent": {"summary": "maintenance state", "effect": "read",
                                                    "allowed_tools": ["proxmox_nodes", "proxmox_node_maintenance"],
                                                    "forbidden_tools": [], "allowed_arguments": {},
@@ -327,11 +327,11 @@ def test_an_intent_with_several_capabilities_is_rejected_and_the_repair_is_told_
 
 
 def test_a_multi_read_intent_with_a_bound_value_is_told_which_listed_reads_take_it(registry):
-    """Live 6 Dec 2026, the demo question "Is the Proxmox node hummingbird healthy?": the hub listed three node reads
+    """Live 6 Dec 2026, the demo question "Is the Proxmox node fixture-node healthy?": the hub listed three node reads
     with node bound (two take node), was told only to keep one, and the repair kept proxmox_nodes, which takes no
     argument, with node still bound: refused again. The refusal now names, from trusted parameters only, which of
     the listed capabilities take the bound arguments."""
-    request = "Is the Proxmox node hummingbird healthy?"
+    request = "Is the Proxmox node fixture-node healthy?"
     reads = ["proxmox_nodes", "proxmox_node_disks", "proxmox_node_maintenance"]
     selection = CandidateSet((Candidate("proxmox-specialist", tuple(reads)),), confidence=1)
 
@@ -339,7 +339,7 @@ def test_a_multi_read_intent_with_a_bound_value_is_told_which_listed_reads_take_
         return json.dumps({"delegations": [{"agent": "proxmox-specialist", "instructions": "Check node health",
                                             "intent": {"summary": "node health", "effect": "read",
                                                        "allowed_tools": tools, "forbidden_tools": [],
-                                                       "allowed_arguments": {"node": ["hummingbird"]},
+                                                       "allowed_arguments": {"node": ["fixture-node"]},
                                                        "forbidden_arguments": {}, "max_tool_calls": 1,
                                                        "clarification_required": False}}]})
 
@@ -350,7 +350,7 @@ def test_a_multi_read_intent_with_a_bound_value_is_told_which_listed_reads_take_
                     if message["role"] == "system" and "VALIDATION FEEDBACK" in message["content"])
     assert "it listed 3: proxmox_nodes, proxmox_node_disks, proxmox_node_maintenance" in feedback
     assert "The bound arguments (node) are taken only by: proxmox_node_disks, proxmox_node_maintenance" in feedback
-    assert "hummingbird" not in feedback.split("VALIDATION FEEDBACK")[1].split("original request")[0]
+    assert "fixture-node" not in feedback.split("VALIDATION FEEDBACK")[1].split("original request")[0]
 
 
 def test_a_capability_sent_to_the_wrong_specialist_gets_feedback_naming_its_owner(registry):
@@ -406,17 +406,17 @@ def test_an_invented_specialist_name_gets_feedback_naming_the_capabilitys_owner(
 
 # Recorded (17 Nov, compact): the right single capability, but the node the user named was not bound.
 MAINTENANCE_UNBOUND = (
-    '{"delegations":[{"agent":"proxmox-specialist","instructions":"Check if Proxmox node hummingbird needs a '
+    '{"delegations":[{"agent":"proxmox-specialist","instructions":"Check if Proxmox node fixture-node needs a '
     'reboot due to a newer kernel and whether any Proxmox services are down (not running)","intent":{"summary":'
-    '"Check maintenance status of Proxmox node hummingbird","effect":"read","allowed_tools":'
+    '"Check maintenance status of Proxmox node fixture-node","effect":"read","allowed_tools":'
     '["proxmox_node_maintenance"],"forbidden_arguments":{},"forbidden_tools":[]}}]}'
 )
 MAINTENANCE_BOUND = json.dumps({"delegations": [{
-    "agent": "proxmox-specialist", "instructions": "Check node hummingbird's maintenance state",
+    "agent": "proxmox-specialist", "instructions": "Check node fixture-node's maintenance state",
     "intent": {"summary": "maintenance state", "effect": "read", "allowed_tools": ["proxmox_node_maintenance"],
-               "forbidden_tools": [], "allowed_arguments": {"node": ["hummingbird"]}, "forbidden_arguments": {},
+               "forbidden_tools": [], "allowed_arguments": {"node": ["fixture-node"]}, "forbidden_arguments": {},
                "max_tool_calls": 1, "clarification_required": False}}]})
-MAINTENANCE_REQUEST = "Does Proxmox node hummingbird need a reboot, and is any Proxmox service down?"
+MAINTENANCE_REQUEST = "Does Proxmox node fixture-node need a reboot, and is any Proxmox service down?"
 
 
 def maintenance_router(registry, *responses):
@@ -431,7 +431,7 @@ def test_a_plan_that_asks_nothing_but_leaves_a_required_value_unbound_gets_the_o
     assert len(inference.calls) == 2
     [route] = routes
     assert not route.semantic_intent.clarification_required
-    assert route.semantic_intent.allowed_arguments == {"node": ["hummingbird"]}
+    assert route.semantic_intent.allowed_arguments == {"node": ["fixture-node"]}
     feedback = next(message["content"] for message in inference.calls[1]["messages"]
                     if message["role"] == "system" and "VALIDATION FEEDBACK" in message["content"])
     assert "required argument node of proxmox_node_maintenance" in feedback

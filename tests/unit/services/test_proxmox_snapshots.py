@@ -23,7 +23,7 @@ DAY = 86_400
 RESOURCES = [
     {"id": "node/pve-a", "type": "node", "node": "pve-a", "status": "online"},
     {"id": "qemu/101", "type": "qemu", "vmid": 101, "node": "pve-a", "name": "orders-db", "status": "running"},
-    {"id": "lxc/990", "type": "lxc", "vmid": 990, "node": "pve-a", "name": "janus-lab", "status": "running"},
+    {"id": "lxc/990", "type": "lxc", "vmid": 990, "node": "pve-a", "name": "test-lab-guest", "status": "running"},
 ]
 
 QEMU_SNAPSHOTS = [

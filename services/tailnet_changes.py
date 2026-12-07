@@ -44,7 +44,7 @@ def _cidr(value) -> str:
     try:
         network = ipaddress.ip_network(value, strict=True)
     except (TypeError, ValueError):
-        raise TailnetChangeRefused(f"{value!r} is not a subnet route such as 10.77.0.0/24.") from None
+        raise TailnetChangeRefused(f"{value!r} is not a subnet route such as 10.0.0.0/24.") from None
     return str(network)
 
 
@@ -57,7 +57,7 @@ def _address(value) -> str:
 
 def _tag(value) -> str:
     if not isinstance(value, str) or not ENROLMENT_TAG.fullmatch(value):
-        raise TailnetChangeRefused("Tags are named tag:<name>, for example tag:janus-lab.")
+        raise TailnetChangeRefused("Tags are named tag:<name>, for example tag:example-lab.")
     return value
 
 
@@ -88,7 +88,7 @@ class DeviceChange:
         elif self.setting == "tags":
             tags = value.get("tags")
             if not isinstance(tags, list) or not tags or len(tags) > MAX_TAGS:
-                raise TailnetChangeRefused(f"Name one to {MAX_TAGS} tags, for example tag:janus-lab.")
+                raise TailnetChangeRefused(f"Name one to {MAX_TAGS} tags, for example tag:example-lab.")
             value = {"tags": sorted({_tag(tag) for tag in tags})}
         elif self.setting == "key_expiry":
             if type(value.get("key_expiry_disabled")) is not bool:

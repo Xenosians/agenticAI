@@ -31,13 +31,13 @@ class FakeRunner:
 
 def test_ssh_sends_the_job_runs_the_worker_and_fetches_only_the_result(tmp_path):
     runner = FakeRunner()
-    transport = SshTransport(host="janus-trainer", user="janus", key=tmp_path / "id", known_hosts=tmp_path / "kh",
+    transport = SshTransport(host="fixture-training-guest", user="janus", key=tmp_path / "id", known_hosts=tmp_path / "kh",
                              runner=runner)
     transport.send(write_job(tmp_path / "access-20261119T000000Z"), "access-20261119T000000Z")
     transport.start("access-20261119T000000Z")
     transport.fetch("access-20261119T000000Z", tmp_path / "back")
     sync, start, fetch = runner.calls[0], runner.calls[1], runner.calls[2]
-    assert sync[0] == "rsync" and sync[-1] == "janus@janus-trainer:jobs/access-20261119T000000Z/"
+    assert sync[0] == "rsync" and sync[-1] == "janus@fixture-training-guest:jobs/access-20261119T000000Z/"
     assert start[0] == "ssh" and "StrictHostKeyChecking=yes" in " ".join(start)
     assert "systemd-run" in start[-1] and "learning.worker.stages" in start[-1]
     # systemd-run makes a relative --working-directory absolute against the session's directory, so "%h"
@@ -48,7 +48,7 @@ def test_ssh_sends_the_job_runs_the_worker_and_fetches_only_the_result(tmp_path)
     # No --wait: it needs the user D-Bus, which a minimal container lacks; the manager's own socket serves the rest.
     assert "--wait" not in start[-1]
     assert fetch[0] == "rsync" and "--exclude=cache/" in fetch
-    assert fetch[-2] == "janus@janus-trainer:runs/access-20261119T000000Z/"
+    assert fetch[-2] == "janus@fixture-training-guest:runs/access-20261119T000000Z/"
 
 
 def test_a_worker_with_a_training_unit_running_is_busy(tmp_path):

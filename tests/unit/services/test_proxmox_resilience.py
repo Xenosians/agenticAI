@@ -13,7 +13,7 @@ from services.proxmox import (CONNECT_TIMEOUT_SECONDS, ProxmoxConfig, ProxmoxOri
 
 TOKEN_ID = "reporter@pam!readonly"
 TOKEN_SECRET = "fixture-token-secret"
-TAILNET = "https://hummingbird.example.ts.net"
+TAILNET = "https://fixture-node.example.ts.net"
 LAN = "https://192.0.2.56:8006"
 
 
@@ -37,18 +37,18 @@ def test_a_read_that_cannot_reach_the_tailnet_name_is_answered_by_the_lan_origin
 
     def handler(request):
         seen.append(request.url.host)
-        if request.url.host == "hummingbird.example.ts.net":
+        if request.url.host == "fixture-node.example.ts.net":
             raise httpx.ConnectError("tailnet is down", request=request)
         return answer(request)
 
-    proxmox, client = service(handler, alt=[(LAN, "hummingbird.local.pve")])
+    proxmox, client = service(handler, alt=[(LAN, "fixture-node.local.pve")])
     try:
         assert proxmox.cluster_status()["data"]["members"][0]["name"] == "lab"
     finally:
         client.close()
-    assert seen == ["hummingbird.example.ts.net", "192.0.2.56"]
+    assert seen == ["fixture-node.example.ts.net", "192.0.2.56"]
     # The LAN origin is verified against the host's certificate name, never against the bare address.
-    assert proxmox.origins[1].server_name == "hummingbird.local.pve"
+    assert proxmox.origins[1].server_name == "fixture-node.local.pve"
 
 
 def test_a_read_uses_the_only_configured_origin_when_no_fallback_is_set():
@@ -63,7 +63,7 @@ def test_a_read_uses_the_only_configured_origin_when_no_fallback_is_set():
         proxmox.cluster_status()
     finally:
         client.close()
-    assert seen == ["hummingbird.example.ts.net"]
+    assert seen == ["fixture-node.example.ts.net"]
 
 
 def test_a_read_timeout_is_not_retried_because_the_server_may_still_be_working():
@@ -79,7 +79,7 @@ def test_a_read_timeout_is_not_retried_because_the_server_may_still_be_working()
             proxmox.cluster_status()
     finally:
         client.close()
-    assert calls == ["hummingbird.example.ts.net"]
+    assert calls == ["fixture-node.example.ts.net"]
 
 
 def test_a_read_stops_after_its_bounded_attempts_and_raises_the_last_failure():
@@ -96,7 +96,7 @@ def test_a_read_stops_after_its_bounded_attempts_and_raises_the_last_failure():
     finally:
         client.close()
     # The attempts rotate through both origins, so neither is left unread.
-    assert calls == ["hummingbird.example.ts.net", "192.0.2.56", "hummingbird.example.ts.net"]
+    assert calls == ["fixture-node.example.ts.net", "192.0.2.56", "fixture-node.example.ts.net"]
 
 
 def test_a_change_moves_to_the_lan_origin_only_when_the_connection_never_opened():
@@ -104,7 +104,7 @@ def test_a_change_moves_to_the_lan_origin_only_when_the_connection_never_opened(
 
     def handler(request):
         sent.append(request.url.host)
-        if request.url.host == "hummingbird.example.ts.net":
+        if request.url.host == "fixture-node.example.ts.net":
             raise httpx.ConnectError("tailnet is down", request=request)
         return httpx.Response(200, json={"data": "UPID:pve-a:1:2:3:qmstart:100:root@pam:"}, request=request)
 
@@ -114,7 +114,7 @@ def test_a_change_moves_to_the_lan_origin_only_when_the_connection_never_opened(
     finally:
         client.close()
     assert response.status_code == 200
-    assert sent == ["hummingbird.example.ts.net", "192.0.2.56"]
+    assert sent == ["fixture-node.example.ts.net", "192.0.2.56"]
 
 
 def test_a_change_is_never_repeated_after_the_request_may_have_been_sent():
@@ -130,7 +130,7 @@ def test_a_change_is_never_repeated_after_the_request_may_have_been_sent():
             proxmox._post("/nodes/pve-a/qemu/100/status/start", {})
     finally:
         client.close()
-    assert sent == ["hummingbird.example.ts.net"]
+    assert sent == ["fixture-node.example.ts.net"]
 
 
 def test_a_dropped_keepalive_connection_is_read_again_on_a_fresh_one():
@@ -175,13 +175,13 @@ def test_settings_build_the_fallback_list_and_the_read_budget():
 
     settings = Settings(_env_file=None, proxmox_base_url=TAILNET, proxmox_api_token_id=TOKEN_ID,
                         proxmox_api_token_secret=TOKEN_SECRET, proxmox_server_name="pve.example.test",
-                        proxmox_alt_urls=f"{LAN}|hummingbird.local.pve, https://192.0.2.57:8006",
+                        proxmox_alt_urls=f"{LAN}|fixture-node.local.pve, https://192.0.2.57:8006",
                         proxmox_read_attempts=2, proxmox_retry_wait_seconds=0)
     proxmox = build_proxmox_service(settings)
     assert proxmox is not None
     try:
         assert [(origin.url, origin.server_name) for origin in proxmox.origins] == [
-            (TAILNET, "pve.example.test"), (LAN, "hummingbird.local.pve"),
+            (TAILNET, "pve.example.test"), (LAN, "fixture-node.local.pve"),
             ("https://192.0.2.57:8006", None)]
         assert proxmox.config.read_attempts == 2
         assert proxmox.config.retry_wait_seconds == 0

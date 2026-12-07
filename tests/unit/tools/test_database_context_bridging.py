@@ -18,6 +18,15 @@ from subagents.core.tooling.gateway import validate_grounded_arguments
 from tools.registry import TOOLS
 
 
+@pytest.fixture(autouse=True)
+def machine_profile(monkeypatch):
+    """This deployment's guest placement, as its pinned machine profile declares it (FR-106)."""
+    from services.lua_adapters import profile
+    from tests.unit.tools.test_database_create_tool import PLACEMENT
+
+    monkeypatch.setattr(profile, "guest_policy", lambda: PLACEMENT)
+
+
 @pytest.mark.parametrize("engine, version, expected", [
     ("postgresql", "17-alpine", "db-postgresql-17"),
     ("postgresql", "16", "db-postgresql-16"),
@@ -50,7 +59,7 @@ def test_the_policy_fills_the_default_hostname_into_the_frozen_plan(monkeypatch)
     cluster = BridgedCluster()
     monkeypatch.setattr(proxmox_catalog, "_policy_service", lambda: cluster.service())
     tool = TOOLS["proxmox_database_create"]
-    asked = {"node": "hummingbird", "engine": "postgresql", "version": "17-alpine"}
+    asked = {"node": "fixture-node", "engine": "postgresql", "version": "17-alpine"}
 
     result = tool["policy_resolver"](**asked)
     resolved, error = resolve_policy_execution_arguments(tool_name="proxmox_database_create", tool=tool,
@@ -78,7 +87,7 @@ def test_the_approved_plan_with_the_default_hostname_runs_and_a_swapped_one_is_r
     monkeypatch.setattr("services.extensions.database_credentials.database_credentials", lambda: store)
     monkeypatch.setattr("tools.proxmox.mcp.reachable", lambda address, port, timeout=3.0: True)
     tool = TOOLS["proxmox_database_create"]
-    asked = {"node": "hummingbird", "engine": "postgresql", "version": "17-alpine"}
+    asked = {"node": "fixture-node", "engine": "postgresql", "version": "17-alpine"}
     resolved, _ = resolve_policy_execution_arguments(tool_name="proxmox_database_create", tool=tool,
                                                      original_arguments=dict(asked),
                                                      policy_result=tool["policy_resolver"](**asked))
@@ -102,7 +111,7 @@ def test_a_named_hostname_is_kept_exactly(monkeypatch):
     cluster = BridgedCluster()
     monkeypatch.setattr(proxmox_catalog, "_policy_service", lambda: cluster.service())
     result = TOOLS["proxmox_database_create"]["policy_resolver"](
-        node="hummingbird", engine="postgresql", version="17-alpine", hostname="db-orders")
+        node="fixture-node", engine="postgresql", version="17-alpine", hostname="db-orders")
 
     assert result["execution_arguments"]["plan"]["hostname"] == "db-orders"
 
@@ -119,14 +128,14 @@ def test_everyday_engine_words_name_exactly_one_engine(typed, engine):
 
 
 @pytest.mark.parametrize("request_text", [
-    "create postgre database for me on hummingbird, 17-alpine",
-    "hummingbird with posgresql the version is 17-alpine",
-    "make a pg database on hummingbird version 17-alpine",
+    "create postgre database for me on fixture-node, 17-alpine",
+    "fixture-node with posgresql the version is 17-alpine",
+    "make a pg database on fixture-node version 17-alpine",
 ])
 def test_a_request_naming_the_engine_by_an_everyday_word_grounds_the_engine(request_text):
     tool = TOOLS["proxmox_database_create"]
     valid, error = validate_grounded_arguments(
-        request_text, {"node": "hummingbird", "engine": "postgresql", "version": "17-alpine"},
+        request_text, {"node": "fixture-node", "engine": "postgresql", "version": "17-alpine"},
         tool["grounded_arguments"], aliases=trusted_argument_aliases("proxmox_database_create", tool))
 
     assert valid, error
@@ -135,7 +144,7 @@ def test_a_request_naming_the_engine_by_an_everyday_word_grounds_the_engine(requ
 def test_an_engine_the_request_never_names_is_still_refused():
     tool = TOOLS["proxmox_database_create"]
     valid, _ = validate_grounded_arguments(
-        "create a database on hummingbird version 17-alpine", {"node": "hummingbird", "engine": "mariadb",
+        "create a database on fixture-node version 17-alpine", {"node": "fixture-node", "engine": "mariadb",
                                                                "version": "17-alpine"},
         tool["grounded_arguments"], aliases=trusted_argument_aliases("proxmox_database_create", tool))
 
@@ -163,9 +172,9 @@ def test_a_proposal_that_writes_an_alias_as_the_value_is_normalized_to_the_exact
 
 
 @pytest.mark.parametrize("router_value, request_text", [
-    ("posgresql", "hummingbird with posgresql the version is 17-alpine"),
-    ("postgresql", "hummingbird with posgresql the version is 17-alpine"),
-    ("postgre", "create postgre database on hummingbird 17-alpine"),
+    ("posgresql", "fixture-node with posgresql the version is 17-alpine"),
+    ("postgresql", "fixture-node with posgresql the version is 17-alpine"),
+    ("postgre", "create postgre database on fixture-node 17-alpine"),
 ])
 def test_the_routing_contract_binds_the_exact_engine_from_an_everyday_word(router_value, request_text):
     from pathlib import Path
@@ -177,7 +186,7 @@ def test_the_routing_contract_binds_the_exact_engine_from_an_everyday_word(route
     intent = parse_semantic_intent({
         "summary": "Create a PostgreSQL database.", "effect": "mutation",
         "allowed_tools": ["proxmox_database_create"], "forbidden_tools": [],
-        "allowed_arguments": {"node": ["hummingbird"], "engine": [router_value], "version": ["17-alpine"]},
+        "allowed_arguments": {"node": ["fixture-node"], "engine": [router_value], "version": ["17-alpine"]},
         "forbidden_arguments": {}, "max_tool_calls": 1, "clarification_required": False},
         agent=agent, user_request=request_text)
 
@@ -195,17 +204,17 @@ def test_the_routing_contract_never_binds_an_engine_the_request_does_not_name():
     intent = parse_semantic_intent({
         "summary": "Create a database.", "effect": "mutation",
         "allowed_tools": ["proxmox_database_create"], "forbidden_tools": [],
-        "allowed_arguments": {"node": ["hummingbird"], "engine": ["mariadb"], "version": ["17-alpine"]},
+        "allowed_arguments": {"node": ["fixture-node"], "engine": ["mariadb"], "version": ["17-alpine"]},
         "forbidden_arguments": {}, "max_tool_calls": 1, "clarification_required": False},
         agent=agent,
-        user_request="create postgre database on hummingbird 17-alpine")
+        user_request="create postgre database on fixture-node 17-alpine")
 
     assert intent is None or "mariadb" not in intent.allowed_arguments.get("engine", [])
 
 
 def test_a_follow_up_keeps_the_engine_named_in_the_request_it_completes():
     # The owner's 26 Nov turns: "create postgre database for me" -> Janus asked for node and version ->
-    # "hummingbird, 17-alpine" -> Janus asked for the engine again. The reply joins the request it
+    # "fixture-node, 17-alpine" -> Janus asked for the engine again. The reply joins the request it
     # completes (saved clarification record); the everyday engine word in it now grounds the engine.
     from pathlib import Path
 
@@ -219,20 +228,20 @@ def test_a_follow_up_keeps_the_engine_named_in_the_request_it_completes():
                                  "results": [{"agent_name": "proxmox-specialist",
                                               "status": "clarification_required",
                                               "outcome_code": "semantic_clarification_required"}]}}
-    grounding = grounding_request("hummingbird, 17-alpine",
+    grounding = grounding_request("fixture-node, 17-alpine",
                                   [{"role": "user", "content": "create postgre database for me"}, asked])
     agent = load_agent_definition(Path(__file__).resolve().parents[3] / "subagents/agents/proxmox-specialist.md")
     intent = parse_semantic_intent({
         "summary": "Create a PostgreSQL database.", "effect": "mutation",
         "allowed_tools": ["proxmox_database_create"], "forbidden_tools": [],
-        "allowed_arguments": {"node": ["hummingbird"], "engine": ["postgresql"], "version": ["17-alpine"]},
+        "allowed_arguments": {"node": ["fixture-node"], "engine": ["postgresql"], "version": ["17-alpine"]},
         "forbidden_arguments": {}, "max_tool_calls": 1, "clarification_required": False},
         agent=agent, user_request=grounding)
 
     assert intent is not None
-    assert intent.allowed_arguments == {"node": ["hummingbird"], "engine": ["postgresql"], "version": ["17-alpine"]}
+    assert intent.allowed_arguments == {"node": ["fixture-node"], "engine": ["postgresql"], "version": ["17-alpine"]}
     tool = TOOLS["proxmox_database_create"]
     valid, error = validate_grounded_arguments(
-        grounding, {"node": "hummingbird", "engine": "postgresql", "version": "17-alpine"},
+        grounding, {"node": "fixture-node", "engine": "postgresql", "version": "17-alpine"},
         tool["grounded_arguments"], aliases=trusted_argument_aliases("proxmox_database_create", tool))
     assert valid, error

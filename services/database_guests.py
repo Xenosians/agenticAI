@@ -11,10 +11,11 @@ database guest here is:
 * the official image of a known engine at a pinned tag (never ``latest``);
 * unprivileged, in the lab pool, tagged ``janus-db`` and ``db-<engine>`` so the database inventory and
   the change guard recognise it;
-* on the guest NAT subnet 10.77.0.0/24, which the tailnet bridge routes, with a fixed address;
+* on the deployment's guest subnet (the machine profile's ``guests.subnet``), which the tailnet bridge
+  routes, with a fixed address;
 * with its data on its own mount point, so backups and restores carry the data.
 
-Live findings (hummingbird, PVE 9.2 / pve-container 6.1.20) that shape the steps:
+Provider findings (PVE 9.2 / pve-container 6.1.20) that shape the steps:
 
 * 20 Nov: a create carrying ``tags`` was refused (HTTP 403, VM.Config.Options on ``/vms/<id>``). PVE's
   ``assert_tag_permissions`` checks ``/vms/<id>`` without the pool, and a guest that does not exist yet
@@ -38,7 +39,6 @@ import ipaddress
 import os
 import re
 
-BRIDGED_SUBNET = ipaddress.ip_network("10.77.0.0/24")
 TAG_PATTERN = re.compile(r"[0-9][0-9A-Za-z._-]{0,63}")
 HOSTNAME = re.compile(r"[a-z][a-z0-9-]{0,61}[a-z0-9]")
 NODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -153,9 +153,13 @@ def environment_names(value: str | None) -> dict[str, str]:
 
 
 def database_guest_plan(*, engine: str, version: str, hostname: str, node: str, vmid: int, storage: str,
-                        template_storage: str, pool: str, vnet: str, address: str, gateway: str, disk_gib: int,
-                        memory_mib: int, cores: int, data_gib: int | None = None) -> dict:
-    """The exact pull, create and configure requests for one database guest, validated; nothing is sent."""
+                        template_storage: str, pool: str, vnet: str, subnet: str, address: str, gateway: str,
+                        disk_gib: int, memory_mib: int, cores: int, data_gib: int | None = None) -> dict:
+    """The exact pull, create and configure requests for one database guest, validated; nothing is sent.
+
+    ``subnet`` is the deployment's guest subnet (the machine profile's ``guests.subnet``): the guest's address
+    and gateway must both lie inside it.
+    """
     spec = DATABASE_ENGINES.get(engine)
     if spec is None:
         raise DatabaseGuestRefused(f"The database engine is one of {', '.join(sorted(DATABASE_ENGINES))}.")
@@ -181,11 +185,12 @@ def database_guest_plan(*, engine: str, version: str, hostname: str, node: str, 
     try:
         interface = ipaddress.ip_interface(address)
         gateway_address = ipaddress.ip_address(gateway)
+        network = ipaddress.ip_network(subnet)
     except ValueError:
         raise DatabaseGuestRefused("Give the guest's address with its prefix and the gateway address.") from None
-    if interface.network != BRIDGED_SUBNET or gateway_address not in BRIDGED_SUBNET or \
-            interface.ip in (BRIDGED_SUBNET.network_address, BRIDGED_SUBNET.broadcast_address, gateway_address):
-        raise DatabaseGuestRefused(f"A database guest gets a free host address in {BRIDGED_SUBNET}, the subnet "
+    if interface.network != network or gateway_address not in network or \
+            interface.ip in (network.network_address, network.broadcast_address, gateway_address):
+        raise DatabaseGuestRefused(f"A database guest gets a free host address in {network}, the subnet "
                                    "the tailnet bridge routes, with that subnet's gateway.")
     reference = f"{spec.image}:{version}"
     template = oci_template_volume(template_storage, reference)

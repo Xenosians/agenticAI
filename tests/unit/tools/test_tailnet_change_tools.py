@@ -59,21 +59,21 @@ def test_every_new_tool_is_an_approval_gated_mutation_and_removals_need_the_type
 
 
 def test_route_approval_is_proposed_frozen_executed_and_read_back(tailnet):
-    # The live bridge (owner decision item 2): hummingbird's advertised guest subnet is approved.
-    result, frozen = _propose("network_tailnet_device_set", device="hummingbird", routes=["10.77.0.0/24"])
+    # The live bridge (owner decision item 2): fixture-node's advertised guest subnet is approved.
+    result, frozen = _propose("network_tailnet_device_set", device="fixture-node", routes=["10.250.0.0/24"])
     assert result["risk"] == "medium" and tailnet.writes == []
-    assert frozen == {"device": "hummingbird", "routes": ["10.77.0.0/24"], "setting": "routes",
-                      "device_id": HUMMINGBIRD["nodeId"], "device_name": "hummingbird", "device_tags": [],
+    assert frozen == {"device": "fixture-node", "routes": ["10.250.0.0/24"], "setting": "routes",
+                      "device_id": HUMMINGBIRD["nodeId"], "device_name": "fixture-node", "device_tags": [],
                       "previous": {"enabled_routes": []}}
     text = format_approval_required("network_tailnet_device_set", frozen, "a1b2c3d4")
-    assert "routes of tailnet device hummingbird to 10.77.0.0/24 (now enabled routes none)" in text
+    assert "routes of tailnet device fixture-node to 10.250.0.0/24 (now enabled routes none)" in text
     assert "reach those subnets" in text and "a1b2c3d4" in text
     server = Server()
     register_networking_tools(server, None, tailnet.service())
     receipt = server.tools["network_tailnet_device_set"](**frozen)
     assert (receipt.ok, receipt.status, receipt.verification_ok, receipt.retry_safe) == (True, "executed", True, False)
     assert len(tailnet.writes) == 1
-    assert "Janus read it back: enabled routes 10.77.0.0/24." in format_tool_result(
+    assert "Janus read it back: enabled routes 10.250.0.0/24." in format_tool_result(
         "network_tailnet_device_set", receipt.model_dump())
     # The same approval run again finds the device moved and sends nothing.
     again = server.tools["network_tailnet_device_set"](**frozen)
@@ -81,23 +81,23 @@ def test_route_approval_is_proposed_frozen_executed_and_read_back(tailnet):
 
 
 def test_two_settings_in_one_request_are_refused_before_approval(tailnet):
-    refused = _policy("network_tailnet_device_set", device="janus-router-lab", authorized=False,
+    refused = _policy("network_tailnet_device_set", device="fixture-router", authorized=False,
                       new_name="lab-two")
     assert (refused["ok"], refused["status"]) == (False, "denied") and "one setting" in refused["error"]
 
 
 def test_deauthorizing_is_high_risk_and_says_the_device_loses_access(tailnet):
-    result, frozen = _propose("network_tailnet_device_set", device="janus-router-lab", authorized=False)
+    result, frozen = _propose("network_tailnet_device_set", device="fixture-router", authorized=False)
     assert result["risk"] == "high"
     assert "loses tailnet access at once" in format_approval_required("network_tailnet_device_set", frozen, "x")
 
 
 def test_device_removal_freezes_the_device_and_is_confirmed_by_its_name(tailnet):
-    _, frozen = _propose("network_tailnet_device_remove", device="janus-router-lab")
-    assert "remove" not in frozen and frozen["device_name"] == "janus-router-lab"
-    assert frozen["device_tags"] == ["tag:janus-lab"]
+    _, frozen = _propose("network_tailnet_device_remove", device="fixture-router")
+    assert "remove" not in frozen and frozen["device_name"] == "fixture-router"
+    assert frozen["device_tags"] == ["tag:test-lab-guest"]
     from agent.approvals import confirmation_text
-    assert confirmation_text("network_tailnet_device_remove", frozen) == "janus-router-lab"
+    assert confirmation_text("network_tailnet_device_remove", frozen) == "fixture-router"
     server = Server()
     register_networking_tools(server, None, tailnet.service())
     receipt = server.tools["network_tailnet_device_remove"](**frozen)
@@ -106,19 +106,19 @@ def test_device_removal_freezes_the_device_and_is_confirmed_by_its_name(tailnet)
 
 def test_dns_change_freezes_the_previous_value_and_split_dns_sets_one_domain(tailnet):
     _, frozen = _propose("network_tailnet_dns_set", split_dns_domain="lab.internal",
-                         split_dns_nameservers=["10.77.0.1"])
+                         split_dns_nameservers=["10.250.0.1"])
     assert frozen["setting"] == "split_dns" and frozen["previous"] == {"domain": "lab.internal", "nameservers": None}
     text = format_approval_required("network_tailnet_dns_set", frozen, "x")
-    assert "lab.internal -> 10.77.0.1" in text
+    assert "lab.internal -> 10.250.0.1" in text
     server = Server()
     register_networking_tools(server, None, tailnet.service())
     receipt = server.tools["network_tailnet_dns_set"](**frozen)
-    assert receipt.ok and tailnet.split == {"lab.internal": ["10.77.0.1"]}
+    assert receipt.ok and tailnet.split == {"lab.internal": ["10.250.0.1"]}
 
 
 def test_key_revocation_is_confirmed_by_the_key_id_and_never_janus_own(tailnet):
     _, frozen = _propose("network_tailnet_key_revoke", key_id="kAAAA1111CNTRL")
-    assert frozen["key_tags"] == ["tag:janus-lab"]
+    assert frozen["key_tags"] == ["tag:test-lab-guest"]
     server = Server()
     register_networking_tools(server, None, tailnet.service())
     receipt = server.tools["network_tailnet_key_revoke"](**frozen)

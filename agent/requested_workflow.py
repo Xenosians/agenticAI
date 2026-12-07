@@ -12,7 +12,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from subagents.core.definitions.registry import AgentRegistry
-from subagents.core.definitions.types import SpecialistRequest
+from subagents.core.definitions.types import SemanticIntent, SpecialistRequest
 
 
 StepId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,79}$")]
@@ -176,6 +176,63 @@ def validate_requested_plan(
             source_carrier=carriers[step.after_success_of] if step.after_success_of is not None else None,
         )
         carriers[step.id] = delegation.agent_name
+
+
+def reviewed_workflow_plan(
+    contract: RequestedWorkflowContract, registry: AgentRegistry,
+) -> tuple[list[SpecialistRequest], dict[str, tuple[str, ...]]]:
+    """The exact plan the owner reviewed, built from the contract and trusted metadata.
+
+    A saved workflow is the owner's own selection of operations, order,
+    dependencies and targets; asking a model to re-derive that plan only added
+    ways to lose it (live 6 Dec 2026: 11 of 14 reviewed runs refused with
+    "Proposed targets/operation differ from the reviewed workflow"). No model
+    output participates here. This builds scope only: every step still passes
+    the same semantic intent contract, SemanticGuard, ToolGateway policy,
+    grounding and approval as an ordinary delegation, and a change still needs
+    the owner's approval.
+
+    The carrier of a dependent step is the specialist that owns its source step,
+    as the durable continuation engine expects.
+    """
+    from tools.capability_contract import build_capability_contract
+    from tools.registry import get_tool
+
+    owners = admit_requested_workflow(contract, registry)
+    registered = [agent.name for agent in registry.list_agents()]
+    plan: list[SpecialistRequest] = []
+    carried_by: dict[str, str] = {}
+    for step in contract.steps:
+        metadata = build_capability_contract(step.capability, get_tool(step.capability))
+        # Several specialists may own one capability (a provider-specific one and
+        # a provider-neutral fallback); the first one the deployment registered
+        # carries the step. Deterministic, and the operators' order decides.
+        agent_name = next(
+            (name for name in registered if name in owners[step.capability]), owners[step.capability][0]
+        )
+        words = step.capability.replace("_", " ")
+        targets = ", ".join(
+            f"{name.replace('_', ' ')} {values[0]}"
+            for name, values in step.grounded_arguments.items()
+        )
+        plan.append(SpecialistRequest(
+            agent_name=agent_name,
+            instructions=(
+                f"Reviewed workflow step {step.id}: {words}" + (f" for {targets}" if targets else "") + "."
+            ),
+            semantic_intent=SemanticIntent(
+                summary=f"Reviewed workflow step {step.id}: {words}",
+                effect=metadata.effect,
+                allowed_tools=[step.capability],
+                allowed_arguments={name: list(values) for name, values in step.grounded_arguments.items()},
+                max_tool_calls=1,
+                clarification_required=False,
+            ),
+            condition=None,
+            after_success_of=carried_by.get(step.after_success_of) if step.after_success_of else None,
+        ))
+        carried_by[step.id] = agent_name
+    return plan, owners
 
 
 def requested_workflow_prompt(contract: RequestedWorkflowContract) -> str:

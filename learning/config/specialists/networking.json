@@ -990,11 +990,11 @@
     },
     {
       "tool_name": "network_tailnet_device_set",
-      "user_request": "Approve the 10.77.0.0/24 route that hummingbird advertises on the tailnet.",
+      "user_request": "Approve the 10.250.0.0/24 route that fixture-node advertises on the tailnet.",
       "arguments": {
-        "device": "hummingbird",
+        "device": "fixture-node",
         "routes": [
-          "10.77.0.0/24"
+          "10.250.0.0/24"
         ]
       },
       "tags": [
@@ -1033,11 +1033,11 @@
     },
     {
       "tool_name": "network_tailnet_device_set",
-      "user_request": "Tag the tailnet device build-runner with tag:janus-lab.",
+      "user_request": "Tag the tailnet device build-runner with tag:test-lab-guest.",
       "arguments": {
         "device": "build-runner",
         "tags": [
-          "tag:janus-lab"
+          "tag:test-lab-guest"
         ]
       },
       "tags": [
@@ -1048,9 +1048,9 @@
     },
     {
       "tool_name": "network_tailnet_device_set",
-      "user_request": "Rename tailnet device janus-router-lab to lab-router.",
+      "user_request": "Rename tailnet device fixture-router to lab-router.",
       "arguments": {
-        "device": "janus-router-lab",
+        "device": "fixture-router",
         "new_name": "lab-router"
       },
       "tags": [
@@ -1151,11 +1151,11 @@
     },
     {
       "tool_name": "network_tailnet_dns_set",
-      "user_request": "Send lab.internal lookups on the tailnet to 10.77.0.1 with split DNS.",
+      "user_request": "Send lab.internal lookups on the tailnet to 10.250.0.1 with split DNS.",
       "arguments": {
         "split_dns_domain": "lab.internal",
         "split_dns_nameservers": [
-          "10.77.0.1"
+          "10.250.0.1"
         ]
       },
       "tags": [

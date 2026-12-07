@@ -18,7 +18,7 @@ class Tailnet:
     def devices(self):
         return {"ok": True, "status": "success", "provider": "tailscale", "observed_at": "2026-11-16T05:00:00+00:00",
                 "data": {"count": 1, "truncated": False, "summary": {"online": 1, "offline": 0, "with_issues": 0},
-                         "devices": [{"name": "hummingbird", "issues": []}]}}
+                         "devices": [{"name": "fixture-node", "issues": []}]}}
 
     def dns_settings(self):
         return {"ok": True, "status": "success", "provider": "tailscale", "observed_at": "2026-11-16T05:00:01+00:00",

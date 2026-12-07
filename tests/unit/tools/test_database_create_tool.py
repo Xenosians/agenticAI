@@ -14,15 +14,18 @@ from tools.proxmox.mcp import register_proxmox_tools
 from tools.registry import TOOLS, format_approval_required
 
 ASKED = {"node": NODE, "engine": "postgresql", "version": "17-alpine", "hostname": "db-orders"}
+PLACEMENT = {"subnet": "10.250.0.0/24", "gateway": "10.250.0.1", "vnet": "fixturev", "pool": "janus",
+             "image_storage": "local", "disk_storage": "fixture-storage", "template_storage": "local",
+             "vm_hosts": (100, 149), "database_hosts": (20, 99), "nameservers": ("1.1.1.1", "9.9.9.9")}
 
 
 class BridgedCluster(Cluster):
-    """The trainer already holds 10.77.0.10 and one database guest holds .20."""
+    """The trainer already holds 10.250.0.10 and one database guest holds .20."""
 
     def __init__(self):
         super().__init__()
-        self.existing = {991: "name=eth0,bridge=janusnat,ip=10.77.0.10/24,gw=10.77.0.1",
-                         992: "name=eth0,bridge=janusnat,ip=10.77.0.20/24,gw=10.77.0.1"}
+        self.existing = {991: "name=eth0,bridge=fixturev,ip=10.250.0.10/24,gw=10.250.0.1",
+                         992: "name=eth0,bridge=fixturev,ip=10.250.0.20/24,gw=10.250.0.1"}
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path.removeprefix("/api2/json")
@@ -47,6 +50,14 @@ class Server:
         return lambda function: self.tools.setdefault(function.__name__, function)
 
 
+@pytest.fixture(autouse=True)
+def machine_profile(monkeypatch):
+    """This deployment's guest placement, as its pinned machine profile declares it (FR-106)."""
+    from services.lua_adapters import profile
+
+    monkeypatch.setattr(profile, "guest_policy", lambda: PLACEMENT)
+
+
 @pytest.fixture
 def cluster(monkeypatch):
     fake = BridgedCluster()
@@ -64,12 +75,12 @@ def test_the_policy_freezes_a_plan_with_the_next_vmid_and_the_first_free_bridge_
     assert error is None and resolved is not None
     plan = resolved["plan"]
     assert resolved["allocated_vmid"] == 120 == plan["vmid"]
-    assert plan["address"] == "10.77.0.21" and plan["create"]["pool"] == "janus"
+    assert plan["address"] == "10.250.0.21" and plan["create"]["pool"] == "janus"
     # Tags follow the create (live 20 Nov: a pool token may not tag a guest that does not exist yet).
     assert "tags" not in plan["create"] and plan["tags"] == "janus-db,db-postgresql"
     text = format_approval_required("proxmox_database_create", resolved, "a1b2c3d4")
     assert "db-orders (LXC 120)" in text and "docker.io/library/postgres:17-alpine" in text
-    assert "10.77.0.21:5432" in text and "No password is sent" in text
+    assert "10.250.0.21:5432" in text and "No password is sent" in text
     # 23 Nov: one approval covers create, start and the health read; the approval says so.
     assert "starts it" in text
     assert cluster.posts == []
@@ -110,7 +121,7 @@ def test_the_approved_plan_is_created_started_and_its_login_kept_for_the_account
     assert [path for path, _ in cluster.posts] == [f"/nodes/{NODE}/storage/local/oci-registry-pull",
                                                    f"/nodes/{NODE}/lxc", f"/nodes/{NODE}/lxc/120/status/start"]
     login = owner_store.get("owner-a", NODE, 120)
-    assert login is not None and login["username"] == "postgres" and login["address"] == "10.77.0.21"
+    assert login is not None and login["username"] == "postgres" and login["address"] == "10.250.0.21"
     # The password is in the account's store only: never in the receipt or a request.
     assert login["password"] not in repr(receipt.model_dump()) and login["password"] not in repr(cluster.puts)
     assert owner_store.list("owner-b") == []
@@ -153,9 +164,9 @@ class DeletingService:
 @pytest.mark.parametrize("outcome, kept", [("executed", False), ("outcome_unknown", True), ("conflict", True)])
 def test_a_deleted_database_guest_takes_its_stored_login_with_it(owner_store, outcome, kept):
     # 23 Nov 2026: a governed delete left the deleted guest's login in the account's store.
-    owner_store.save("owner-a", node=NODE, vmid=120, name="db-orders", engine="postgresql", address="10.77.0.21",
+    owner_store.save("owner-a", node=NODE, vmid=120, name="db-orders", engine="postgresql", address="10.250.0.21",
                      port=5432, username="postgres", password="p" * 32)
-    owner_store.save("owner-a", node=NODE, vmid=121, name="db-wiki", engine="mariadb", address="10.77.0.22",
+    owner_store.save("owner-a", node=NODE, vmid=121, name="db-wiki", engine="mariadb", address="10.250.0.22",
                      port=3306, username="root", password="q" * 32)
     server = Server()
     register_proxmox_tools(server, DeletingService(outcome))  # type: ignore[arg-type]

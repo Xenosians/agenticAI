@@ -734,13 +734,20 @@ class Orchestrator:
 
         def specialist_task(index: int) -> AgentTask:
             delegation = delegations[index]
+            task_context = {"conversation_context": conversation_context}
+            if workflow_contract is not None:
+                # A reviewed workflow has an exact, typed step for this worker.
+                # Preserve the whole user request for context, while giving the
+                # specialist its own step so it does not propose calls for the
+                # other steps in the same request.
+                task_context["requested_workflow_step"] = workflow_contract.steps[index]
             return AgentTask(
                 task_id=task_ids[index],
                 agent_name=delegation.agent_name,
                 user_request=step_grounding.get(index, grounding),
                 instructions=delegation.instructions,
                 semantic_intent=delegation.semantic_intent,
-                context={"conversation_context": conversation_context},
+                context=task_context,
             )
 
         def start_reads_from(index: int) -> None:

@@ -20,7 +20,7 @@ from services.proxmox import ProxmoxConfig, ProxmoxService
 TOKEN_ID = "reporter@pam!readonly"
 TOKEN_SECRET = "fixture-token-secret"
 
-# The live hummingbird shape (PVE 9.2), with documentation-range values.
+# The live fixture-node shape (PVE 9.2), with documentation-range values.
 NETWORK = [
     {"iface": "vmbr0", "type": "bridge", "method": "static", "method6": "manual", "families": ["inet"],
      "autostart": 1, "priority": 4, "bridge_ports": "nic0", "bridge_stp": "off", "bridge_fd": "0",

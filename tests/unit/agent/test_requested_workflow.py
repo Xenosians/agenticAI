@@ -13,6 +13,7 @@ from agent.requested_workflow import (
     RequestedWorkflowContract,
     admit_requested_workflow,
     requested_workflow_prompt,
+    reviewed_workflow_plan,
     validate_requested_plan,
     validate_requested_step,
     verify_workflow_binding,
@@ -447,3 +448,36 @@ def test_prompt_contains_exact_reviewed_scope_and_does_not_grant_approval():
     assert json.loads(prompt[prompt.index("{\"version\""):]) == contract.model_dump()
     assert "grants no permission or approval" in prompt
     assert "individual approvals still apply" in prompt
+
+
+def test_the_reviewed_plan_is_built_from_the_contract_without_model_output(registry):
+    contract = RequestedWorkflowContract.model_validate(account_ticket_payload())
+    plan, owners = reviewed_workflow_plan(contract, registry)
+    assert [item.agent_name for item in plan] == ["account-specialist", "jira-specialist"]
+    assert [item.after_success_of for item in plan] == [None, "account-specialist"]
+    assert [item.semantic_intent.allowed_arguments for item in plan] == [
+        {"given_name": ["Mvp"], "family_name": ["Fixture"]}, {"project_key": ["SUP"]}]
+    assert all(item.semantic_intent.max_tool_calls == 1 for item in plan)
+    assert all(item.condition is None and not item.semantic_intent.clarification_required for item in plan)
+    # The plan is exactly the reviewed scope: the same validation an ordinary
+    # model proposal passes accepts it, so nothing here skips a later guard.
+    validate_requested_plan(contract, plan, owners)
+
+
+def test_the_reviewed_plan_carries_a_dual_owned_step_once_from_the_first_registered_owner(registry):
+    registry.register(AgentDefinition(name="ticket-specialist", description="ticket-specialist",
+                                      model="fixture", tools=["ticket_create", "ticket_get"]))
+    contract = RequestedWorkflowContract.model_validate(account_ticket_payload())
+    plan, _ = reviewed_workflow_plan(contract, registry)
+    assert [item.agent_name for item in plan] == ["account-specialist", "jira-specialist"]
+    assert plan[1].after_success_of == "account-specialist"
+
+
+def test_a_reviewed_graph_the_durable_engine_cannot_run_is_refused_before_planning(registry):
+    contract = contract_for(
+        step(arguments={"given_name": ["Mvp"]}),
+        step("ticket_create", step_id="ticket", arguments={"project_key": ["SUP"]}, after="identity"),
+        step("notify_user", step_id="notify"),
+    )
+    with pytest.raises(ValueError, match="durable continuation"):
+        reviewed_workflow_plan(contract, registry)

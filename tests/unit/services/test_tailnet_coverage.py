@@ -15,24 +15,24 @@ from services.tailnet_coverage import tailnet_coverage
 
 DEVICES = {"count": 4, "truncated": False, "devices": [
     {"name": "Blackhawk", "dns_name": "blackhawk.tail1234.ts.net", "online": True},
-    {"name": "hummingbird", "dns_name": "hummingbird.tail1234.ts.net", "online": True},
-    {"name": "janus-router-lab", "dns_name": "janus-router-lab.tail1234.ts.net", "online": True},
+    {"name": "fixture-node", "dns_name": "fixture-node.tail1234.ts.net", "online": True},
+    {"name": "fixture-router", "dns_name": "fixture-router.fixture.ts.net", "online": True},
     {"name": "Redmi Note 11", "dns_name": "redmi-note-11.tail1234.ts.net", "online": False},
 ]}
 MACHINES = {"truncated": False,
-            "nodes": [{"node": "hummingbird", "status": "online"}],
-            "guests": [{"vmid": 990, "node": "hummingbird", "type": "lxc", "name": "janus-lab",
+            "nodes": [{"node": "fixture-node", "status": "online"}],
+            "guests": [{"vmid": 990, "node": "fixture-node", "type": "lxc", "name": "test-lab-guest",
                         "status": "running"}]}
 
 
 def test_the_live_lab_shape_reads_node_on_and_guest_off_the_tailnet():
     data = tailnet_coverage(MACHINES, DEVICES)
     assert data["schema"] == "tailnet-coverage.v1" and data["match"] == "name" and data["complete"] is True
-    assert data["nodes"] == [{"node": "hummingbird", "status": "online",
-                              "tailnet_devices": [{"name": "hummingbird", "online": True}], "issues": []}]
-    assert data["guests"] == [{"vmid": 990, "node": "hummingbird", "type": "lxc", "name": "janus-lab",
+    assert data["nodes"] == [{"node": "fixture-node", "status": "online",
+                              "tailnet_devices": [{"name": "fixture-node", "online": True}], "issues": []}]
+    assert data["guests"] == [{"vmid": 990, "node": "fixture-node", "type": "lxc", "name": "test-lab-guest",
                                "status": "running", "tailnet_devices": [], "issues": ["no_tailnet_device"]}]
-    assert data["devices_outside_proxmox"] == ["Blackhawk", "janus-router-lab", "Redmi Note 11"]
+    assert data["devices_outside_proxmox"] == ["Blackhawk", "fixture-router", "Redmi Note 11"]
     assert data["summary"] == {"nodes": 1, "nodes_with_device": 1, "guests": 1, "guests_with_device": 0,
                                "device_offline": 0, "devices_outside_proxmox": 3}
 
@@ -89,7 +89,7 @@ def test_machines_reads_nodes_and_guests_from_one_cluster_read_without_templates
             {"type": "node", "node": "pve-a", "status": "online", "id": "node/pve-a"},
             {"type": "qemu", "vmid": 101, "node": "pve-a", "name": "web", "status": "running"},
             {"type": "qemu", "vmid": 9000, "node": "pve-a", "name": "tmpl", "status": "stopped", "template": 1},
-            {"type": "lxc", "vmid": 990, "node": "pve-a", "name": "janus-lab", "status": "running"},
+            {"type": "lxc", "vmid": 990, "node": "pve-a", "name": "test-lab-guest", "status": "running"},
             {"type": "storage", "storage": "local", "node": "pve-a", "status": "available"},
         ]}, request=request)
 
@@ -99,7 +99,7 @@ def test_machines_reads_nodes_and_guests_from_one_cluster_read_without_templates
     assert calls == [("/api2/json/cluster/resources", {})]
     assert data == {"truncated": False, "nodes": [{"node": "pve-a", "status": "online"}],
                     "guests": [{"vmid": 101, "node": "pve-a", "type": "qemu", "name": "web", "status": "running"},
-                               {"vmid": 990, "node": "pve-a", "type": "lxc", "name": "janus-lab",
+                               {"vmid": 990, "node": "pve-a", "type": "lxc", "name": "test-lab-guest",
                                 "status": "running"}]}
     assert MAX_ROWS >= 1
 

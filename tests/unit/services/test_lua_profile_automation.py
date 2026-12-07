@@ -16,12 +16,12 @@ from services.lua_adapters.runtime import LuaAdapterError
 BLOCK = """
     automation = {
       enabled = true,
-      lab_subnet = "10.77.0.0/24",
-      ci = {vmid = 102, host = "10.77.0.101", user = "ubuntu",
+      lab_subnet = "10.250.0.0/24",
+      ci = {vmid = 102, host = "10.250.0.101", user = "ubuntu",
             repositories = {ai = "Example/agentic-ai", backend = "Example/agentic-backend"}},
-      scans = {kali_vmid = 104, kali_host = "10.77.0.103", user = "kali",
-               targets = {{vmid = 101, address = "10.77.0.100"}, {vmid = 102, address = "10.77.0.101"},
-                          {vmid = 103, address = "10.77.0.102"}}},
+      scans = {kali_vmid = 104, kali_host = "10.250.0.103", user = "kali",
+               targets = {{vmid = 101, address = "10.250.0.100"}, {vmid = 102, address = "10.250.0.101"},
+                          {vmid = 103, address = "10.250.0.102"}}},
       yields = {101},
     },
 """
@@ -56,18 +56,18 @@ def test_a_profile_without_the_block_or_with_the_switch_off_runs_no_personal_aut
 def test_the_enabled_block_is_the_lab_this_machine_automates(install):
     install()
     assert profile.automation_policy() == {
-        "lab_subnet": "10.77.0.0/24",
-        "ci": {"vmid": 102, "host": "10.77.0.101", "user": "ubuntu",
+        "lab_subnet": "10.250.0.0/24",
+        "ci": {"vmid": 102, "host": "10.250.0.101", "user": "ubuntu",
                "repositories": {"ai": "Example/agentic-ai", "backend": "Example/agentic-backend"}},
-        "scans": {"kali_vmid": 104, "kali_host": "10.77.0.103", "user": "kali",
-                  "targets": {101: "10.77.0.100", 102: "10.77.0.101", 103: "10.77.0.102"}},
+        "scans": {"kali_vmid": 104, "kali_host": "10.250.0.103", "user": "kali",
+                  "targets": {101: "10.250.0.100", 102: "10.250.0.101", 103: "10.250.0.102"}},
         "yields": (101,),
     }
 
 
 def test_each_part_of_the_block_is_optional(install):
-    install(block='automation = {enabled = true, lab_subnet = "10.77.0.0/24"},')
-    assert profile.automation_policy() == {"lab_subnet": "10.77.0.0/24", "ci": None, "scans": None, "yields": ()}
+    install(block='automation = {enabled = true, lab_subnet = "10.250.0.0/24"},')
+    assert profile.automation_policy() == {"lab_subnet": "10.250.0.0/24", "ci": None, "scans": None, "yields": ()}
 
 
 def test_the_block_is_not_a_settings_section(install):
@@ -77,22 +77,22 @@ def test_the_block_is_not_a_settings_section(install):
 
 @pytest.mark.parametrize("old, new", [
     ('enabled = true', 'enabled = "yes"'),                                   # the switch is a boolean
-    ('lab_subnet = "10.77.0.0/24"', 'lab_subnet = "8.8.8.0/24"'),             # a lab is a private network
-    ('lab_subnet = "10.77.0.0/24"', 'lab_subnet = "10.77.0.1/24"'),           # an exact network
-    ('lab_subnet = "10.77.0.0/24"', 'lab_subnet = "fd00::/64"'),              # IPv4 lab
-    ('host = "10.77.0.101"', 'host = "192.168.1.10"'),                        # outside the lab subnet
-    ('host = "10.77.0.101"', 'host = "10.77.0.255"'),                         # the subnet's broadcast address
-    ('host = "10.77.0.101"', 'host = "ci.example.org"'),                      # an address, not a name
+    ('lab_subnet = "10.250.0.0/24"', 'lab_subnet = "8.8.8.0/24"'),             # a lab is a private network
+    ('lab_subnet = "10.250.0.0/24"', 'lab_subnet = "10.250.0.1/24"'),           # an exact network
+    ('lab_subnet = "10.250.0.0/24"', 'lab_subnet = "fd00::/64"'),              # IPv4 lab
+    ('host = "10.250.0.101"', 'host = "192.168.1.10"'),                        # outside the lab subnet
+    ('host = "10.250.0.101"', 'host = "10.250.0.255"'),                         # the subnet's broadcast address
+    ('host = "10.250.0.101"', 'host = "ci.example.org"'),                      # an address, not a name
     ('vmid = 102, host', 'vmid = "102", host'),                               # VM ids are integers
     ('vmid = 102, host', 'vmid = 99, host'),                                  # Proxmox VM ids start at 100
     ('user = "ubuntu"', 'user = "ubuntu; rm -rf /"'),                         # a plain account name
     ('ai = "Example/agentic-ai"', 'ai = "https://github.com/Example/x"'),    # owner/name only
     ('ai = "Example/agentic-ai"', 'docs = "Example/agentic-ai"'),            # a suite Janus has
     ('kali_vmid = 104', 'kali_vmid = 101'),                                   # Kali never scans itself
-    ('kali_host = "10.77.0.103"', 'kali_host = "10.77.0.100"'),
-    ('{vmid = 103, address = "10.77.0.102"}', '{vmid = 103, address = "10.77.0.101"}'),   # one VM per address
-    ('{vmid = 103, address = "10.77.0.102"}', '{vmid = 102, address = "10.77.0.102"}'),   # one address per VM
-    ('{vmid = 102, address = "10.77.0.101"}', '{vmid = 102, address = "10.77.0.104"}'),   # CI VM's address agrees
+    ('kali_host = "10.250.0.103"', 'kali_host = "10.250.0.100"'),
+    ('{vmid = 103, address = "10.250.0.102"}', '{vmid = 103, address = "10.250.0.101"}'),   # one VM per address
+    ('{vmid = 103, address = "10.250.0.102"}', '{vmid = 102, address = "10.250.0.102"}'),   # one address per VM
+    ('{vmid = 102, address = "10.250.0.101"}', '{vmid = 102, address = "10.250.0.104"}'),   # CI VM's address agrees
     ('yields = {101}', 'yields = {"101"}'),
     ('yields = {101}', 'yields = {101, 101}'),
     ('yields = {101}', 'yield = {101}'),                                      # unknown keys are refused

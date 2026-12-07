@@ -138,7 +138,7 @@ class ContinualAutomationSettings(BaseModel):
         gt=0.0,
     )
 
-    # A registered remote training machine (the Proxmox janus-trainer
+    # A registered remote training machine (for example, a Proxmox container
     # container), written by its first boot. Proxmox comes first: it gets
     # every specialist that fits it, on every tick (owner decision 1,
     # 18 November 2026). None keeps all training on this machine.

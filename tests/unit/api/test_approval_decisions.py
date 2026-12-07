@@ -135,7 +135,7 @@ def test_a_destructive_approval_needs_the_exact_guest_name_typed(approval_api, m
     store.create(
         "delete",
         "proxmox_guest_delete",
-        {"node": "hummingbird", "vmid": 990, "expected_type": "lxc", "expected_name": "janus-lab"},
+        {"node": "fixture-node", "vmid": 990, "expected_type": "lxc", "expected_name": "test-lab-guest"},
         "high",
     )
 
@@ -153,13 +153,13 @@ def test_a_destructive_approval_needs_the_exact_guest_name_typed(approval_api, m
     assert mcp.calls == []
 
     typed = client.post("/v1/approvals/delete/approve", headers=HEADERS,
-                        json={"confirm_name": "janus-lab"})
+                        json={"confirm_name": "test-lab-guest"})
     assert typed.status_code == 200
     assert typed.json()["execution_status"] == "succeeded"
     assert store.get("delete").status == "approved"
     assert mcp.calls == [("proxmox_guest_delete",
-                          {"node": "hummingbird", "vmid": 990, "expected_type": "lxc",
-                           "expected_name": "janus-lab"})]
+                          {"node": "fixture-node", "vmid": 990, "expected_type": "lxc",
+                           "expected_name": "test-lab-guest"})]
 
 
 def test_openapi_declares_rejection_as_a_processed_typed_outcome():

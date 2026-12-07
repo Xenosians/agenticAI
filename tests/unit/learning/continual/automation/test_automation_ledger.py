@@ -25,9 +25,9 @@ def test_every_automatic_action_is_appended_with_its_reason_and_survives_a_resta
 def test_the_ledger_never_keeps_a_secret_or_an_endless_reason(tmp_path):
     ledger = AutomationLedger(tmp_path / "automation")
     row = ledger.record("lab_vm_started", subject="102", reason="x" * 5000,
-                        details={"token_secret": "s3cret", "password": "p", "vmid": 102, "node": "hummingbird"})
+                        details={"token_secret": "s3cret", "password": "p", "vmid": 102, "node": "fixture-node"})
     assert len(row["reason"]) <= 300
-    assert row["details"] == {"vmid": 102, "node": "hummingbird"}
+    assert row["details"] == {"vmid": 102, "node": "fixture-node"}
     text = (tmp_path / "automation" / "ledger.jsonl").read_text(encoding="utf-8")
     assert "s3cret" not in text and "password" not in text
 
@@ -338,11 +338,11 @@ def test_a_failing_ci_pass_never_stops_the_cycle(tmp_path, monkeypatch):
     assert specialists.cycles == 1
 
 
-LAB = {"lab_subnet": "10.77.0.0/24",
-       "ci": {"vmid": 102, "host": "10.77.0.101", "user": "ubuntu",
+LAB = {"lab_subnet": "10.250.0.0/24",
+       "ci": {"vmid": 102, "host": "10.250.0.101", "user": "ubuntu",
               "repositories": {"ai": "Example/agentic-ai", "backend": "Example/agentic-backend"}},
-       "scans": {"kali_vmid": 104, "kali_host": "10.77.0.103", "user": "kali",
-                 "targets": {101: "10.77.0.100", 102: "10.77.0.101", 103: "10.77.0.102"}},
+       "scans": {"kali_vmid": 104, "kali_host": "10.250.0.103", "user": "kali",
+                 "targets": {101: "10.250.0.100", 102: "10.250.0.101", 103: "10.250.0.102"}},
        "yields": (101,)}
 
 
@@ -573,7 +573,7 @@ def test_a_restart_keeps_the_scan_rhythm_instead_of_scanning_at_once(tmp_path, m
     an_hour_ago = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     service.ledger.path.parent.mkdir(parents=True, exist_ok=True)
     with service.ledger.path.open("a", encoding="utf-8") as handle:
-        handle.write('{"action": "lab_scan_done", "at": "' + an_hour_ago + '", "subject": "101 10.77.0.100", '
+        handle.write('{"action": "lab_scan_done", "at": "' + an_hour_ago + '", "subject": "101 10.250.0.100", '
                      '"reason": "1 open services", "id": "x1", "undo": null, "details": {}}\n')
     asyncio.run(service.run_cycle())
     assert service.lab_scanner.targets == []                  # scanned an hour ago: not again after a restart
@@ -793,7 +793,7 @@ def test_the_turn_survives_a_restart_from_the_ledger(tmp_path, monkeypatch):
     service, runtime, _specialists = build(tmp_path, monkeypatch)
     monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: [])
     service.ci_runner = None
-    service.ledger.record("lab_scan_done", subject="102 10.77.0.101", reason="1 open services, 0 new, 0 resolved")
+    service.ledger.record("lab_scan_done", subject="102 10.250.0.101", reason="1 open services, 0 new, 0 resolved")
     # The recorded scans are one interval old: the next scan is due (the rhythm survives restarts).
     _one_interval_later(monkeypatch, service_module)
     scans = Scans()
@@ -954,7 +954,7 @@ def test_a_target_that_never_answered_twice_rests_and_its_turn_goes_to_the_next(
     monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: [])
     service.ci_runner = None
     for _ in range(2):
-        service.ledger.record("lab_scan_error", subject="103 10.77.0.102", reason="exit 255: the target did not answer")
+        service.ledger.record("lab_scan_error", subject="103 10.250.0.102", reason="exit 255: the target did not answer")
     # The recorded scans are one interval old: the next scan is due (the rhythm survives restarts).
     _one_interval_later(monkeypatch, service_module)
     scans = SilentTarget()
@@ -980,9 +980,9 @@ def test_one_unanswered_scan_or_an_answer_in_between_does_not_rest_the_target(tm
     service, runtime, _specialists = build(tmp_path, monkeypatch)
     monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: [])
     service.ci_runner = None
-    service.ledger.record("lab_scan_error", subject="103 10.77.0.102", reason="exit 255: the target did not answer")
-    service.ledger.record("lab_scan_done", subject="103 10.77.0.102", reason="1 open services, 0 new, 0 resolved")
-    service.ledger.record("lab_scan_error", subject="103 10.77.0.102", reason="exit 255: the target did not answer")
+    service.ledger.record("lab_scan_error", subject="103 10.250.0.102", reason="exit 255: the target did not answer")
+    service.ledger.record("lab_scan_done", subject="103 10.250.0.102", reason="1 open services, 0 new, 0 resolved")
+    service.ledger.record("lab_scan_error", subject="103 10.250.0.102", reason="exit 255: the target did not answer")
     # The recorded scans are one interval old: the next scan is due (the rhythm survives restarts).
     _one_interval_later(monkeypatch, service_module)
     scans = SilentTarget()
@@ -1007,7 +1007,7 @@ def test_a_rested_target_is_tried_again_after_the_rest(tmp_path, monkeypatch):
     monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: [])
     service.ci_runner = None
     for _ in range(2):
-        service.ledger.record("lab_scan_error", subject="103 10.77.0.102", reason="exit 255: the target did not answer")
+        service.ledger.record("lab_scan_error", subject="103 10.250.0.102", reason="exit 255: the target did not answer")
     later = datetime.now(timezone.utc) + timedelta(seconds=service_module.SCAN_REST_SECONDS + 60)
     monkeypatch.setattr(service_module, "_scan_clock", lambda: later)
     scans = SilentTarget()

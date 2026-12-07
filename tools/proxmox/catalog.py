@@ -1,4 +1,5 @@
 """Proxmox VE capabilities: bounded reads, approval-gated power actions and approval-gated guest changes."""
+import ipaddress
 import json
 from typing import Any
 
@@ -991,24 +992,43 @@ def _delete_policy(node: str, vmid: int):
 
 
 # Database guests from official OCI images (owner decision 20 Nov 2026, ~14:10 WIB, item 5). The guest
-# lives in the lab pool on the subnet the tailnet bridge routes; the policy picks its VMID and its free
-# address from Proxmox itself and freezes the whole plan, so the approval shows exactly what runs.
-DATABASE_POOL = "janus"
-DATABASE_VNET = "janusnat"
-DATABASE_GATEWAY = "10.77.0.1"
-DATABASE_TEMPLATE_STORAGE = "local"
-# Addresses .20-.99 of the bridged subnet are for database guests (.10 is the trainer, .1 the gateway).
-DATABASE_ADDRESSES = range(20, 100)
+# lives in the deployment's pool on the subnet the tailnet bridge routes; the policy picks its VMID and its
+# free address from Proxmox itself and freezes the whole plan, so the approval shows exactly what runs. The
+# pool, VNet, gateway, storages, subnet and address ranges come from the machine profile's `guests` block
+# (FR-106): product code names none of them.
 
 
-def _used_bridge_addresses(service, node: str) -> set[str]:
-    """Every 10.77.0.x a guest's config already names, read from Proxmox (never guessed)."""
-    return service.guest_addresses(node, "10.77.0.0/24")
+def _guest_placement() -> dict[str, Any]:
+    """Where this machine's guests are placed (the profile's `guests` block), or a refusal naming it."""
+    from services.lua_adapters.profile import guest_policy
+
+    placement = guest_policy()
+    if placement is None:
+        raise ValueError("This machine's profile does not declare where guests are placed (links.guests); "
+                         "nothing was planned.")
+    return placement
+
+
+def _free_address(placement: dict[str, Any], used: set[str]) -> str:
+    """The first free address of one configured host range, from the deployment's subnet."""
+    subnet = ipaddress.ip_network(placement["subnet"])
+    first, last = placement["database_hosts"]
+    free = next((str(subnet[host]) for host in range(first, last + 1) if str(subnet[host]) not in used), None)
+    if free is None:
+        raise ValueError(f"Every database address in {subnet} host {first}-{last} is in use; remove a database "
+                         "guest first.")
+    return free
+
+
+def _used_bridge_addresses(service, node: str, placement: dict[str, Any]) -> set[str]:
+    """Every address in the deployment's guest subnet a guest's config already names, read from Proxmox."""
+    return service.guest_addresses(node, placement["subnet"])
 
 
 def _read_database_create(service, arguments: dict) -> dict[str, Any]:
     from services.database_guests import DatabaseGuestRefused, database_guest_plan, default_hostname
 
+    placement = _guest_placement()
     # A hostname the request leaves out is derived (owner 1 Dec 2026, context bridging): the engine and the
     # version's major number, frozen as a trusted value and shown in the approval.
     hostname = arguments.get("hostname") or default_hostname(str(arguments.get("engine") or ""),
@@ -1017,19 +1037,17 @@ def _read_database_create(service, arguments: dict) -> dict[str, Any]:
     vmid = frozen.get("allocated_vmid") or arguments.get("vmid")
     if type(vmid) is not int:
         raise ValueError("Proxmox did not name a free VMID for the database guest.")
-    used = _used_bridge_addresses(service, arguments["node"])
-    free = next((f"10.77.0.{host}" for host in DATABASE_ADDRESSES if f"10.77.0.{host}" not in used), None)
-    if free is None:
-        raise ValueError("Every database address in 10.77.0.20-99 is in use; remove a database guest first.")
+    used = _used_bridge_addresses(service, arguments["node"], placement)
+    free = _free_address(placement, used)
     try:
         plan = database_guest_plan(
             engine=str(arguments.get("engine") or ""), version=str(arguments.get("version") or ""),
             hostname=hostname, node=arguments["node"], vmid=vmid,
-            storage=arguments.get("storage") or "local-lvm",
-            template_storage=DATABASE_TEMPLATE_STORAGE, pool=DATABASE_POOL, vnet=DATABASE_VNET,
-            address=f"{free}/24", gateway=DATABASE_GATEWAY, disk_gib=arguments.get("disk_gib") or 4,
-            memory_mib=arguments.get("memory_mib") or 1024, cores=arguments.get("cores") or 1,
-            data_gib=arguments.get("data_gib"))
+            storage=arguments.get("storage") or placement["disk_storage"],
+            template_storage=placement["template_storage"], pool=placement["pool"], vnet=placement["vnet"],
+            subnet=placement["subnet"], address=f"{free}/24", gateway=placement["gateway"],
+            disk_gib=arguments.get("disk_gib") or 4, memory_mib=arguments.get("memory_mib") or 1024,
+            cores=arguments.get("cores") or 1, data_gib=arguments.get("data_gib"))
     except DatabaseGuestRefused as error:
         raise ValueError(str(error)) from None
     return {**frozen, "plan": plan}
@@ -1081,23 +1099,25 @@ def _vm_ssh_key_file():
 
 
 def _read_image_download(service, arguments: dict) -> dict[str, Any]:
-    from services.vm_profiles import IMAGE_STORAGE, VmProfileRefused, image
+    from services.vm_profiles import VmProfileRefused, image
 
+    placement = _guest_placement()
     try:
         picked = image(str(arguments.get("image") or ""))
     except VmProfileRefused as error:
         raise ValueError(str(error)) from None
+    volume = picked.volume(placement["image_storage"])
     service.nodes()  # the node must answer before anything is approved
     catalogue = service.vm_profile_catalogue(arguments["node"])["data"]
     row = next(row for row in catalogue["images"] if row["image"] == picked.key)
     if row["stored"]:
-        raise ValueError(f"The image {picked.volume} is already stored on node {arguments['node']}; nothing to "
+        raise ValueError(f"The image {volume} is already stored on node {arguments['node']}; nothing to "
                          "download.")
     free = catalogue["image_storage_free_bytes"]
     needed = picked.size_bytes * (4 if picked.compression else 1) + 2 * 2**30
     if not isinstance(free, (int, float)) or free < needed:
-        raise ValueError(f"Storage {IMAGE_STORAGE} has {(free or 0) / 2**30:.1f} GiB free; the image needs about "
-                         f"{needed / 2**30:.1f} GiB.")
+        raise ValueError(f"Storage {placement['image_storage']} has {(free or 0) / 2**30:.1f} GiB free; the image "
+                         f"needs about {needed / 2**30:.1f} GiB.")
     return {}
 
 
@@ -1117,10 +1137,11 @@ def _image_download_approval(arguments: dict[str, Any]) -> str:
     picked = IMAGES.get(str(arguments.get("image")))
     if picked is None:
         return f"Download image {arguments.get('image')} on Proxmox node {arguments.get('node')}."
+    volume = picked.volume(_guest_placement()["image_storage"])
     unpack = (f" Proxmox checks the {picked.compression} file's SHA-256 first, then unpacks it."
               if picked.compression else "")
     return (f"Download the official {picked.vendor} image {picked.filename} ({picked.size_bytes / 2**30:.2f} GiB) "
-            f"to {picked.volume} on Proxmox node {arguments.get('node')}, from {picked.url}. Proxmox verifies the "
+            f"to {volume} on Proxmox node {arguments.get('node')}, from {picked.url}. Proxmox verifies the "
             f"TLS certificate and stores the file only if its SHA-256 is {picked.sha256}.{unpack} Nothing else "
             "changes; a VM uses the image only through its own approval.")
 
@@ -1147,6 +1168,7 @@ def _read_vm_create(service, arguments: dict) -> dict[str, Any]:
         vm_plan,
     )
 
+    placement = _guest_placement()
     try:
         chosen = profile(str(arguments.get("profile") or ""))
         picked = image(chosen.image)
@@ -1159,18 +1181,20 @@ def _read_vm_create(service, arguments: dict) -> dict[str, Any]:
         raise ValueError("Proxmox did not name a free VMID for the VM.")
     catalogue = service.vm_profile_catalogue(arguments["node"])["data"]
     if not next(row["stored"] for row in catalogue["images"] if row["image"] == picked.key):
-        raise ValueError(f"The image {picked.volume} is not stored yet; run proxmox_image_download {picked.key} on "
-                         f"node {arguments['node']} first.")
+        raise ValueError(f"The image {picked.volume(placement['image_storage'])} is not stored yet; run "
+                         f"proxmox_image_download {picked.key} on node {arguments['node']} first.")
     names = {guest.get("name") for guest in service.guests()["data"]["guests"]}
     name = arguments.get("name") or default_name(chosen.key, names, vmid)
     if name in names:
         raise ValueError(f"A guest named {name} already exists; choose another name.")
-    address = free_address(_used_bridge_addresses(service, arguments["node"]))
+    address = free_address(placement, _used_bridge_addresses(service, arguments["node"], placement))
     if address is None:
-        raise ValueError("Every VM address in 10.77.0.100-149 is in use; remove a VM first.")
+        first, last = placement["vm_hosts"]
+        raise ValueError(f"Every VM address in {placement['subnet']} host {first}-{last} is in use; remove a VM "
+                         "first.")
     try:
-        plan = vm_plan(profile_key=chosen.key, node=arguments["node"], vmid=vmid, name=name, address=address,
-                       ssh_public_keys=keys)
+        plan = vm_plan(placement, profile_key=chosen.key, node=arguments["node"], vmid=vmid, name=name,
+                       address=address, ssh_public_keys=keys)
     except VmProfileRefused as error:
         raise ValueError(str(error)) from None
     return {**frozen, "plan": plan}
@@ -1199,10 +1223,10 @@ def _vm_create_approval(arguments: dict[str, Any]) -> str:
         if plan.get("isolated") else ""
     return (f"Create VM {plan.get('vmid')} ({plan.get('name')}) on Proxmox node {plan.get('node')}: {plan.get('title')}"
             f", {plan.get('cores')} core(s), {plan.get('memory_mib')} MiB memory, {plan.get('disk_gib')} GiB disk "
-            f"on local-lvm, in pool {create.get('pool')}, tagged {plan.get('tags')}, at {plan.get('address')} on "
-            f"the janusnat network (gateway {plan.get('gateway')}), from {plan.get('image_volume')} (SHA-256 "
-            f"{plan.get('image_sha256')}).{login}{isolated} It stays stopped and does not start at boot; starting it "
-            "is its own approval.")
+            f"on {plan.get('disk_storage')}, in pool {create.get('pool')}, tagged {plan.get('tags')}, at "
+            f"{plan.get('address')} on the {plan.get('vnet')} network (gateway {plan.get('gateway')}), from "
+            f"{plan.get('image_volume')} (SHA-256 {plan.get('image_sha256')}).{login}{isolated} It stays stopped and "
+            "does not start at boot; starting it is its own approval.")
 
 
 PROXMOX_CHANGE_TOOLS = {
@@ -1368,7 +1392,8 @@ PROXMOX_CHANGE_TOOLS = {
                                                                   "<major version>."},
                         "vmid": {"type": "int", "description": "Optional free VMID; omit and Janus uses Proxmox's "
                                                                "next free one."},
-                        "storage": {"type": "str", "description": "Optional disk storage; default local-lvm."},
+                        "storage": {"type": "str", "description": "Optional disk storage; defaults to the machine "
+                                                                  "profile's disk storage."},
                         "cores": {"type": "int", "description": "Optional CPU cores (default 1)."},
                         "memory_mib": {"type": "int", "description": "Optional memory in MiB (default 1024)."},
                         "disk_gib": {"type": "int", "description": "Optional root disk GiB (default 4)."},

@@ -1,4 +1,4 @@
-"""Typing the janus-trainer container's first boot through its Proxmox console.
+"""Typing a configured training container's first boot through its Proxmox console.
 
 Owner decision (19 November 2026): "Through the container's console over the Proxmox API: Janus creates
 it with a root-shell console, types the script (the key is never echoed), then switches the console back

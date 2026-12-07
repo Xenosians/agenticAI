@@ -10,7 +10,7 @@ The fake cluster answers like Proxmox VE 9.2 did live:
   then lists as ``local:vztmpl/<normalized reference>.tar``; a new guest is listed without a name for a
   few seconds (inventory lag), so it is confirmed from its own config.
 * 20 Nov, live matrix: a create that carried ``tags`` failed with HTTP 403 "Permission check failed
-  (/vms/101, VM.Config.Options)". Read 23 Nov from hummingbird's PVE sources: ``assert_tag_permissions``
+  (/vms/101, VM.Config.Options)". Read 23 Nov from fixture-node's PVE sources: ``assert_tag_permissions``
   checks ``/vms/<id>`` without the pool, and a guest that does not exist yet inherits nothing from the
   pool; once created in the pool, the same tags are accepted.
 * 23 Nov, PVE sources: ``restore_oci_archive`` sets ``env`` (and the entrypoint) from the image, replacing
@@ -41,7 +41,7 @@ from services.database_guests import (
 )
 from services.proxmox import ProxmoxConfig, ProxmoxService
 
-NODE = "hummingbird"
+NODE = "fixture-node"
 # The official images' own environment, as restore_oci_archive copies it into the config.
 IMAGE_ENV = {
     "postgres": "PATH=/usr/local/bin:/usr/bin:/bin\0GOSU_VERSION=1.17\0LANG=en_US.utf8\0PG_MAJOR=17\0"
@@ -163,8 +163,9 @@ class Reachable:
 
 def plan(**changes):
     values = dict(engine="postgresql", version="17-alpine", hostname="db-pg-1", node=NODE, vmid=120,
-                  storage="local-lvm", template_storage="local", pool="janus", vnet="janusnat",
-                  address="10.77.0.20/24", gateway="10.77.0.1", disk_gib=8, memory_mib=1024, cores=1)
+                  storage="fixture-storage", template_storage="local", pool="janus", vnet="fixturev",
+                  subnet="10.250.0.0/24", address="10.250.0.20/24", gateway="10.250.0.1", disk_gib=8,
+                  memory_mib=1024, cores=1)
     values.update(changes)
     return database_guest_plan(**values)
 
@@ -203,10 +204,10 @@ def test_the_create_request_carries_no_tags_and_no_secret_and_the_tags_follow_in
     # Live 20 Nov: tags on the create are refused for a pool-scoped token; they are set afterwards.
     assert "tags" not in create_form and the_plan["tags"] == "janus-db,db-postgresql"
     assert create_form["pool"] == "janus"
-    assert create_form["net0"] == "name=eth0,bridge=janusnat,ip=10.77.0.20/24,gw=10.77.0.1,firewall=1"
-    assert create_form["rootfs"] == "local-lvm:8" and create_form["unprivileged"] == "1"
+    assert create_form["net0"] == "name=eth0,bridge=fixturev,ip=10.250.0.20/24,gw=10.250.0.1,firewall=1"
+    assert create_form["rootfs"] == "fixture-storage:8" and create_form["unprivileged"] == "1"
     # The data directory is a mount point, so a backup and a restore carry the data with the guest.
-    assert create_form["mp0"] == "local-lvm:8,mp=/var/lib/postgresql/data,backup=1"
+    assert create_form["mp0"] == "fixture-storage:8,mp=/var/lib/postgresql/data,backup=1"
     assert the_plan["port"] == 5432 and the_plan["superuser"] == "postgres"
     # No env and nothing secret in the request or the plan: restore_oci_archive replaces env anyway.
     assert "env" not in create_form
@@ -214,7 +215,7 @@ def test_the_create_request_carries_no_tags_and_no_secret_and_the_tags_follow_in
 
 
 def test_an_address_outside_the_bridged_subnet_is_refused():
-    with pytest.raises(DatabaseGuestRefused, match="10.77.0.0/24"):
+    with pytest.raises(DatabaseGuestRefused, match="10.250.0.0/24"):
         plan(engine="mariadb", version="11.8", address="192.168.1.20/24", gateway="192.168.1.1")
 
 
@@ -279,11 +280,11 @@ def test_pull_create_configure_start_and_health_in_one_approved_change():
     env = environment_names(cluster.guests[120]["config"]["env"])
     assert env["PG_MAJOR"] == "17" and env["POSTGRES_PASSWORD"].startswith("SCRAM-SHA-256$")
     assert cluster.guests[120]["status"] == "running"
-    assert reachable.asked == [("10.77.0.20", 5432)]
+    assert reachable.asked == [("10.250.0.20", 5432)]
     assert receipt["template_pulled"] is True and receipt["vmid"] == 120 and receipt["name"] == "db-pg-1"
     assert receipt["observed_status"] == "running" and receipt["health"] == "accepting_connections"
     assert receipt["tags"] == "janus-db,db-postgresql" and receipt["type"] == "lxc"
-    assert receipt["address"] == "10.77.0.20" and receipt["port"] == 5432
+    assert receipt["address"] == "10.250.0.20" and receipt["port"] == 5432
     # The password never appears in the receipt or any request.
     assert PASSWORD not in repr(receipt) and PASSWORD not in repr(cluster.posts + cluster.puts)
 
@@ -291,7 +292,7 @@ def test_pull_create_configure_start_and_health_in_one_approved_change():
 def test_a_template_already_on_the_storage_is_not_pulled_again():
     cluster = Cluster(templates={"local:vztmpl/mariadb_11.8.tar"})
     receipt = create(cluster, plan(engine="mariadb", version="11.8", hostname="db-m-1", vmid=121,
-                                   address="10.77.0.21/24"))
+                                   address="10.250.0.21/24"))
     assert receipt["ok"] and receipt["template_pulled"] is False, receipt
     assert [path for path, _ in cluster.posts] == [f"/nodes/{NODE}/lxc", f"/nodes/{NODE}/lxc/121/status/start"]
     assert environment_names(cluster.guests[121]["config"]["env"])["MARIADB_ROOT_PASSWORD_HASH"].startswith("*")

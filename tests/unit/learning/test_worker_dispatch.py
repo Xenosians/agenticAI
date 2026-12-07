@@ -9,7 +9,7 @@ def worker(name, *, kind, device, ram_gib, gpu_gib=0.0, busy=False, available=Tr
                   available=available, weekly_hours_left=weekly_hours_left)
 
 
-PROXMOX = worker("janus-trainer", kind="proxmox", device="cpu", ram_gib=3.5)
+PROXMOX = worker("fixture-training-guest", kind="proxmox", device="cpu", ram_gib=3.5)
 LAPTOP = worker("local-gpu", kind="local", device="cuda", ram_gib=12, gpu_gib=3.2)
 KAGGLE = worker("kaggle", kind="kaggle", device="cuda", ram_gib=29, gpu_gib=15, weekly_hours_left=20)
 
@@ -31,19 +31,19 @@ def test_qlora_lets_a_small_gpu_train_a_model_whose_weights_exceed_it():
 
 def test_proxmox_is_chosen_first_for_a_job_it_can_run():
     plan = assign([("access", 1.4 / 3, ["sft", "dpo"])], [LAPTOP, PROXMOX, KAGGLE])
-    assert plan == {"access": "janus-trainer"}
+    assert plan == {"access": "fixture-training-guest"}
 
 
 def test_different_jobs_run_side_by_side_on_different_machines():
     jobs = [("access", 0.47, ["sft"]), ("account", 0.47, ["sft"]), ("hub", 6.2, ["sft", "dpo", "ppo"])]
     plan = assign(jobs, [PROXMOX, LAPTOP, KAGGLE])
-    assert plan["access"] == "janus-trainer"
+    assert plan["access"] == "fixture-training-guest"
     assert plan["account"] == "local-gpu"          # Proxmox is taken by access; the idle laptop GPU helps
     assert plan["hub"] == "kaggle"                 # the 3B hub's PPO needs more than the laptop's free memory
 
 
 def test_a_busy_or_unavailable_worker_gets_nothing_and_a_job_may_wait():
-    plan = assign([("access", 0.47, ["sft"])], [worker("janus-trainer", kind="proxmox", device="cpu", ram_gib=3.5,
+    plan = assign([("access", 0.47, ["sft"])], [worker("fixture-training-guest", kind="proxmox", device="cpu", ram_gib=3.5,
                                                       busy=True)])
     assert plan == {"access": None}
 

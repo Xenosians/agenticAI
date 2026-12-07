@@ -1,4 +1,4 @@
-"""The janus-control container: the request Janus sends Proxmox, its first boot and its unit."""
+"""The fixture-control-guest container: the request Janus sends Proxmox, its first boot and its unit."""
 import os
 import subprocess
 import sys
@@ -6,55 +6,59 @@ from pathlib import Path
 
 import pytest
 
-from learning.control_guest import (CONTROL_PROFILE, CONTROL_TAGS, ControlGuestError, bootstrap_script,
+from learning.control_guest import (ControlGuestError, bootstrap_script,
                                     build_control_package, container_arguments, control_address, package_digest,
                                     service_unit)
+from learning.guest_profiles import GuestProfile
 
 
-KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMdV8iaJ0lYvGbM3hJmW0sQyJ7dU6m8rM2r6QJ0Z1aBc janus-control"
+KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMdV8iaJ0lYvGbM3hJmW0sQyJ7dU6m8rM2r6QJ0Z1aBc fixture-control"
 TEMPLATE = "local:vztmpl/ubuntu-24.04-standard_24.04-2_amd64.tar.zst"
+PROFILE = GuestProfile("control", "fixture-control", 2, 2048, 1024, 16, "fixture-disk", "fixture-pool",
+                       "tag:fixture-control", 11, ("192.0.2.53",))
 
 
 def test_the_container_matches_what_the_owner_approved():
-    arguments = container_arguments(template=TEMPLATE, public_key=KEY, vnet="janusnat", cidr="10.77.0.0/24")
-    assert arguments["hostname"] == "janus-control"
+    arguments = container_arguments(template=TEMPLATE, public_key=KEY, vnet="fixturev", cidr="10.250.0.0/24",
+                                    profile=PROFILE)
+    assert arguments["hostname"] == "fixture-control"
     assert (arguments["cores"], arguments["memory_mib"], arguments["swap_mib"]) == (2, 2048, 1024)
-    assert (arguments["storage"], arguments["disk_gib"]) == ("local-lvm", 16)
-    assert arguments["pool"] == "janus"
+    assert (arguments["storage"], arguments["disk_gib"]) == ("fixture-disk", 16)
+    assert arguments["pool"] == "fixture-pool"
     assert arguments["nesting"] is True
-    assert arguments["net0"] == "name=eth0,bridge=janusnat,ip=10.77.0.11/24,gw=10.77.0.1,firewall=1"
-    assert arguments["nameserver"] == "1.1.1.1 9.9.9.9"
+    assert arguments["net0"] == "name=eth0,bridge=fixturev,ip=10.250.0.11/24,gw=10.250.0.1,firewall=1"
+    assert arguments["nameserver"] == "192.0.2.53"
     assert arguments["console_mode"] == "shell"
     assert arguments["ssh_public_keys"] == KEY
-    assert "tags" not in arguments and CONTROL_TAGS == "janus-control"
+    assert "tags" not in arguments
     assert arguments["on_boot"] is True
     assert "password" not in arguments
-    assert CONTROL_PROFILE["hostname"] == "janus-control"
 
 
 def test_only_an_ubuntu_template_and_a_public_key_are_accepted():
     with pytest.raises(ControlGuestError):
         container_arguments(template="local:vztmpl/debian-13-standard_13.6-1_amd64.tar.zst",
-                            public_key=KEY, vnet="janusnat", cidr="10.77.0.0/24")
+                            public_key=KEY, vnet="fixturev", cidr="10.250.0.0/24", profile=PROFILE)
     with pytest.raises(ControlGuestError):
         container_arguments(template=TEMPLATE, public_key="-----BEGIN OPENSSH " + "PRIVATE KEY-----",
-                            vnet="janusnat", cidr="10.77.0.0/24")
+                            vnet="fixturev", cidr="10.250.0.0/24", profile=PROFILE)
     with pytest.raises(ControlGuestError):
-        container_arguments(template=TEMPLATE, public_key=KEY, vnet="not a vnet", cidr="10.77.0.0/24")
+        container_arguments(template=TEMPLATE, public_key=KEY, vnet="not a vnet", cidr="10.250.0.0/24",
+                            profile=PROFILE)
 
 
-@pytest.mark.parametrize("cidr", ["8.8.8.0/24", "10.77.0.0/16", "fd00::/64"])
+@pytest.mark.parametrize("cidr", ["8.8.8.0/24", "10.250.0.0/16", "fd00::/64"])
 def test_the_nat_subnet_is_one_private_ipv4_slash_24(cidr):
     with pytest.raises(ControlGuestError):
-        control_address(cidr)
+        control_address(cidr, profile=PROFILE)
 
 
 def test_first_boot_enrols_the_tailnet_and_prepares_the_service_account():
-    script = bootstrap_script(auth_key_file="/run/janus/ts-key")
+    script = bootstrap_script(auth_key_file="/run/janus/ts-key", profile=PROFILE)
     assert "FLAGS=\"--tun=userspace-networking\"" in script
     assert script.index("userspace-networking") < script.index("systemctl restart tailscaled")
-    assert "tailscale up --auth-key=file:/run/janus/ts-key --advertise-tags=tag:janus-control " \
-           "--hostname=janus-control" in script
+    assert "tailscale up --auth-key=file:/run/janus/ts-key --advertise-tags=tag:fixture-control " \
+           "--hostname=fixture-control" in script
     assert "--ssh" not in script
     assert "rm -f /run/janus/ts-key" in script
     assert "useradd --system --create-home --home-dir /var/lib/janus" in script

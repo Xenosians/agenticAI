@@ -108,17 +108,17 @@ def test_dns_settings_read_in_words():
 def test_tailnet_devices_read_in_words():
     text = TOOLS["network_tailnet_devices"]["result_formatter"]({"ok": True, "data": {
         "count": 2, "truncated": False, "devices": [
-            {"name": "janus-router-lab", "dns_name": "janus-router-lab.tail1234.ts.net", "os": "linux",
+            {"name": "fixture-router", "dns_name": "fixture-router.fixture.ts.net", "os": "linux",
              "client_version": "1.104.4", "update_available": False, "online": True, "last_seen": None,
              "key_expires": None, "key_expiry_disabled": True, "key_expires_in_days": None, "authorized": True,
-             "shared_from_another_tailnet": False, "tags": ["tag:janus-lab"]},
+             "shared_from_another_tailnet": False, "tags": ["tag:test-lab-guest"]},
             {"name": "laptop", "dns_name": "laptop.tail1234.ts.net", "os": "windows", "client_version": "1.90.1",
              "update_available": True, "online": False, "last_seen": "2026-10-28T09:00:00Z",
              "key_expires": "2026-11-05T00:00:00Z", "key_expiry_disabled": False, "key_expires_in_days": 3,
              "authorized": True, "shared_from_another_tailnet": False, "tags": []}]}})
     assert text.splitlines() == [
         "2 device(s) on the tailnet:",
-        "janus-router-lab (linux, Tailscale 1.104.4): online; key never expires; tags tag:janus-lab",
+        "fixture-router (linux, Tailscale 1.104.4): online; key never expires; tags tag:test-lab-guest",
         "laptop (windows, Tailscale 1.90.1): offline since 2026-10-28; key expires in 3 days; update available",
     ]
 
@@ -139,7 +139,7 @@ def test_an_empty_listing_says_it_is_empty_instead_of_ending_on_a_colon():
 
 
 def _health_device(**changes):
-    device = {"name": "hummingbird", "dns_name": "hummingbird.tail1234.ts.net", "os": "linux",
+    device = {"name": "fixture-node", "dns_name": "fixture-node.tail1234.ts.net", "os": "linux",
               "client_version": "1.104.4", "update_available": False, "online": True, "last_seen": None,
               "key_expires": "2027-05-01T00:00:00Z", "key_expiry_disabled": False, "key_expires_in_days": 179,
               "authorized": True, "shared_from_another_tailnet": False, "tags": [], "blocks_incoming": False,
@@ -165,7 +165,7 @@ def test_tailnet_device_health_reads_in_words():
                            issues=["waiting_for_approval", "routes_waiting_for_approval"])]}})
     assert text.splitlines() == [
         "3 device(s) on the tailnet: 2 online, 1 offline; 2 need attention.",
-        "hummingbird (linux, Tailscale 1.104.4): online; key expires in 179 days; direct connections possible, "
+        "fixture-node (linux, Tailscale 1.104.4): online; key expires in 179 days; direct connections possible, "
         "nearest relay Singapore 27.2 ms",
         "kiosk (linux, Tailscale 1.104.4): online; key expires in 179 days; tailnet lock reports a problem; "
         "blocks incoming connections; UDP blocked, so traffic goes through a relay; "
@@ -213,7 +213,7 @@ def test_the_tailnet_policy_reads_in_words_with_users_and_addresses_masked():
                        "ports": ["5432", "22"], "app_capabilities": 0}],
             "ssh": [{"action": "check", "sources": ["autogroup:member"], "destinations": ["autogroup:self"],
                      "users": ["autogroup:nonroot", "root"]}],
-            "tag_owners": [{"tag": "tag:janus-lab", "owners": ["autogroup:admin"]}],
+            "tag_owners": [{"tag": "tag:test-lab-guest", "owners": ["autogroup:admin"]}],
             "groups": [{"name": "group:ops", "members": 2}], "hosts": 1, "tests": 2, "other_sections": ["nodeAttrs"],
             "summary": {"rules": 2, "ssh_rules": 1, "tags": 1, "groups": 1, "open_to_all_members": True}}
     lines = formatter({"ok": True, "data": data}).splitlines()
@@ -223,7 +223,7 @@ def test_the_tailnet_policy_reads_in_words_with_users_and_addresses_masked():
         "Every member can reach every device on every port (a rule allows autogroup:member to * on all ports).",
         "Access: grant autogroup:member -> * (all ports); acl group:ops, a user -> tag:db:5432, an address:22.",
         "SSH: check autogroup:member -> autogroup:self as autogroup:nonroot, root.",
-        "Tag owners: tag:janus-lab by autogroup:admin.",
+        "Tag owners: tag:test-lab-guest by autogroup:admin.",
         "Groups: group:ops (2 members).",
         "Also set: nodeAttrs.",
         "Words: autogroup:member = every member of the tailnet; * = any user, device or address; check = SSH asks "
@@ -260,7 +260,7 @@ def test_device_posture_reads_in_words_and_names_what_needs_attention():
     formatter = TOOLS["network_tailnet_posture"]["result_formatter"]
     devices = [{"name": "Blackhawk", "os": "windows", "os_version": "10.0.26300.9974", "tailscale_version": "1.104.4",
                 "auto_update": True, "release_track": "stable", "state_encrypted": False, "other_attributes": 0},
-               {"name": "janus-router-lab", "os": "linux", "os_version": "6.18.58.1-microsoft-standard-WSL2",
+               {"name": "fixture-router", "os": "linux", "os_version": "6.18.58.1-microsoft-standard-WSL2",
                 "tailscale_version": "1.104.4", "auto_update": False, "release_track": "stable",
                 "state_encrypted": False, "other_attributes": 2},
                {"name": "old-phone", "os": None, "os_version": None, "tailscale_version": None, "auto_update": None,
@@ -273,7 +273,7 @@ def test_device_posture_reads_in_words_and_names_what_needs_attention():
         "Posture of 3 tailnet device(s): 1 with Tailscale auto-update off, 2 storing Tailscale state unencrypted.",
         "Blackhawk: windows 10.0.26300.9974, Tailscale 1.104.4 (stable); auto-update on; "
         "Tailscale state stored unencrypted.",
-        "janus-router-lab: linux 6.18.58.1-microsoft-standard-WSL2, Tailscale 1.104.4 (stable); auto-update off; "
+        "fixture-router: linux 6.18.58.1-microsoft-standard-WSL2, Tailscale 1.104.4 (stable); auto-update off; "
         "Tailscale state stored unencrypted; 2 other attribute(s).",
         "old-phone: posture could not be read.",
     ]
@@ -296,14 +296,14 @@ def test_tailnet_coverage_joins_proxmox_and_the_tailnet_and_names_each_sides_fai
         def devices(self):
             return {"ok": True, "status": "success", "provider": "tailscale", "data": {
                 "count": 2, "truncated": False, "devices": [
-                    {"name": "hummingbird", "dns_name": "hummingbird.tail1234.ts.net", "online": True},
+                    {"name": "fixture-node", "dns_name": "fixture-node.tail1234.ts.net", "online": True},
                     {"name": "Blackhawk", "dns_name": "blackhawk.tail1234.ts.net", "online": True}]}}
 
     class Proxmox:
         def machines(self):
             return {"ok": True, "status": "success", "provider": "proxmox", "data": {
-                "truncated": False, "nodes": [{"node": "hummingbird", "status": "online"}],
-                "guests": [{"vmid": 990, "node": "hummingbird", "type": "lxc", "name": "janus-lab",
+                "truncated": False, "nodes": [{"node": "fixture-node", "status": "online"}],
+                "guests": [{"vmid": 990, "node": "fixture-node", "type": "lxc", "name": "test-lab-guest",
                             "status": "running"}]}}
 
     class Refusing:
@@ -319,8 +319,8 @@ def test_tailnet_coverage_joins_proxmox_and_the_tailnet_and_names_each_sides_fai
     assert text.splitlines() == [
         "Tailnet coverage, matched by name: 1 of 1 Proxmox node(s) and 0 of 1 guest(s) have a tailnet device "
         "named like them.",
-        "hummingbird (node, online): tailnet device hummingbird (online).",
-        "janus-lab (LXC 990 on hummingbird, running): no tailnet device named like it.",
+        "fixture-node (node, online): tailnet device fixture-node (online).",
+        "test-lab-guest (LXC 990 on fixture-node, running): no tailnet device named like it.",
         "Tailnet devices named like no Proxmox node or guest: Blackhawk.",
         "A machine may be on the tailnet under another name; names are the only link Janus reads.",
     ]

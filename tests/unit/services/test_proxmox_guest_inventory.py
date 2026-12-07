@@ -19,7 +19,7 @@ def test_guest_inventory_lists_real_guests_with_tags_from_one_cluster_read():
     calls = []
     service = service_for([
         {"type": "node", "node": "pve-a", "status": "online", "id": "node/pve-a"},
-        {"type": "lxc", "vmid": 990, "node": "pve-a", "name": "janus-lab", "status": "stopped", "tags": "janus"},
+        {"type": "lxc", "vmid": 990, "node": "pve-a", "name": "test-lab-guest", "status": "stopped", "tags": "janus"},
         {"type": "qemu", "vmid": 120, "node": "pve-b", "name": "db-postgres", "status": "running",
          "tags": "db-postgresql;janus"},
         {"type": "qemu", "vmid": 9000, "node": "pve-a", "name": "tmpl", "status": "stopped", "template": 1},
@@ -32,7 +32,7 @@ def test_guest_inventory_lists_real_guests_with_tags_from_one_cluster_read():
     assert calls == [("/api2/json/cluster/resources", {})]
     assert data == {"truncated": False, "nodes": ["pve-a"], "guests": [
         {"vmid": 101, "node": "pve-a", "type": "lxc", "name": None, "status": "running", "tags": []},
-        {"vmid": 990, "node": "pve-a", "type": "lxc", "name": "janus-lab", "status": "stopped", "tags": ["janus"]},
+        {"vmid": 990, "node": "pve-a", "type": "lxc", "name": "test-lab-guest", "status": "stopped", "tags": ["janus"]},
         {"vmid": 120, "node": "pve-b", "type": "qemu", "name": "db-postgres", "status": "running",
          "tags": ["db-postgresql", "janus"]},
     ]}
@@ -51,12 +51,12 @@ def test_guest_inventory_refuses_a_malformed_answer(row):
 def test_guest_placement_reads_one_guests_pool_and_tags_for_the_change_guard():
     calls = []
     service = service_for([
-        {"type": "lxc", "vmid": 990, "node": "pve-a", "name": "janus-lab", "status": "stopped", "tags": "janus-lab"},
+        {"type": "lxc", "vmid": 990, "node": "pve-a", "name": "test-lab-guest", "status": "stopped", "tags": "test-lab-guest"},
         {"type": "qemu", "vmid": 120, "node": "pve-b", "name": "db", "status": "running", "pool": "janus",
          "tags": "db-postgresql;janus-db"},
     ], calls)
 
-    assert service.guest_placement("pve-a", 990) == {"pool": None, "tags": ["janus-lab"]}
+    assert service.guest_placement("pve-a", 990) == {"pool": None, "tags": ["test-lab-guest"]}
     assert service.guest_placement("pve-b", 120) == {"pool": "janus", "tags": ["db-postgresql", "janus-db"]}
     assert calls == [("/api2/json/cluster/resources", {"type": "vm"})] * 2
 

@@ -234,6 +234,9 @@ class DeterministicCandidateSelector:
         # quoted values read as content: if the words around them identify the operation, that compact packet is
         # used. A request that matched before keeps the same selection (a quoted command keeps its evidence).
         selection = self._select(user_request, registry)
+        workspace_execution = self._workspace_execution_context(user_request, selection, registry)
+        if workspace_execution is not None:
+            return workspace_execution
         around = _without_quoted_values(user_request)
         if selection.fallback_required and around != user_request:
             outside = self._select(around, registry)
@@ -247,6 +250,56 @@ class DeterministicCandidateSelector:
             if named is not None:
                 return named
         return selection
+
+    def _workspace_execution_context(self, user_request: str, selection: CandidateSet,
+                                    registry: AgentRegistry) -> CandidateSet | None:
+        """Resolve explicit workspace execution away from the isolated CLI sandbox.
+
+        Both CLI and workspace capabilities can run a named program. An explicit request to run or execute in the
+        workspace selects the governed workspace process contract even when the owner-only CLI agent is disabled.
+        Keep specific semantic workspace operations such as project tests/builds when their identity matches.
+        """
+        if not re.search(r"\b(?:run|execute|launch)\b", user_request, re.IGNORECASE):
+            return None
+        if not re.search(r"\bworkspace\b", user_request, re.IGNORECASE):
+            return None
+        process = get_tool("process_exec")
+        if not isinstance(process, dict) or process.get("resource_type") != "workspace.process":
+            return None
+        owners = sorted((agent for agent in registry.list_agents() if "process_exec" in agent.tools),
+                        key=lambda agent: agent.name)
+        if not owners:
+            return None
+
+        context_terms = _terms(user_request)
+        generic_context = _terms("run execute launch workspace process action")
+        semantic_candidates = {}
+        for candidate in selection.candidates:
+            capabilities = []
+            for name in candidate.capability_names:
+                tool = get_tool(name) or {}
+                if tool.get("resource_type", "").startswith("cli."):
+                    continue
+                identity = _terms(" ".join((name, tool.get("resource_type", ""),
+                                             tool.get("operation_kind", ""), tool.get("permission", ""))))
+                if context_terms & identity - generic_context:
+                    capabilities.append(name)
+            if capabilities:
+                semantic_candidates[candidate.agent_name] = capabilities
+        capabilities_by_agent = semantic_candidates or {agent.name: ["process_exec"] for agent in owners}
+        candidates = [Candidate(agent, tuple(capabilities))
+                      for agent, capabilities in sorted(capabilities_by_agent.items())]
+        result = validate_candidate_set(CandidateSet(
+            tuple(candidates),
+            confidence=max(selection.confidence, 0.8),
+            widening_count=selection.widening_count,
+            fallback_required=False,
+            reason="workspace_execution_context",
+        ), registry)
+        packet = render_router_catalog(build_candidate_agent_specs(result, registry))
+        if estimate_text_tokens(packet) > self.max_packet_tokens:
+            return None
+        return result
 
     def _named_program(self, user_request: str, registry: AgentRegistry) -> CandidateSet | None:
         """The specialist of the one capability whose trusted search terms the request names in a program position.

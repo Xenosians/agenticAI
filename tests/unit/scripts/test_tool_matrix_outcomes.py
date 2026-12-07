@@ -10,6 +10,29 @@ from scripts import tool_matrix as matrix
 CASE = ("read", "read_tool", "Read a fixture", None)
 
 
+def test_the_live_tailnet_targets_are_loaded_from_a_private_validated_profile(tmp_path):
+    path = tmp_path / "tool-matrix.json"
+    path.write_text(json.dumps({"lab_tag": "tag:fixture-lab", "trainer_tag": "tag:fixture-worker",
+                                "router": "fixture-router", "dns_ip": "10.250.0.1"}))
+    path.chmod(0o600)
+    assert matrix.load_tailnet_targets(path) == {
+        "lab_tag": "tag:fixture-lab", "trainer_tag": "tag:fixture-worker",
+        "router": "fixture-router", "dns_ip": "10.250.0.1"}
+    assert matrix.load_tailnet_targets(tmp_path / "missing.json") is None
+
+
+def test_live_tailnet_case_prompts_have_no_deployment_target_defaults():
+    cases = {case[0]: case[2] for case in matrix.build_cases("10191234", "FIX")}
+    assert "{tailnet_lab_tag}" in cases["network-tailnet-grant-add"]
+    assert "{tailnet_router}" in cases["network-tailnet-device-set"]
+    assert "{tailnet_dns_ip}" in cases["network-tailnet-dns-set"]
+
+
+def test_cli_json_prompt_braces_survive_context_formatting():
+    prompt = next(case[2] for case in matrix.build_cases("10191234", "FIX") if case[0] == "cli-run")
+    assert prompt.format() == 'Use jq to get the name field from {"name": "matrix"}.'
+
+
 def summary(verdict, *, tools=("read_tool",), full_scope=True):
     return matrix.acceptance_summary({"read": {"tool": "read_tool", "verdict": verdict}},
                                      [CASE], registered_tools=tools, full_scope=full_scope)
@@ -129,7 +152,7 @@ def test_lost_submission_is_recorded_and_resume_never_creates_a_replacement(tmp_
             pass
     monkeypatch.setattr(matrix, "BrowserPathClient", Client)
     monkeypatch.setattr(matrix, "source_identity", lambda: {"ai": {"head": "test-source"}})
-    monkeypatch.setattr(matrix, "build_cases", lambda *args: [CASE])
+    monkeypatch.setattr(matrix, "build_cases", lambda *args, **kwargs: [CASE])
     monkeypatch.setattr(matrix, "dotenv_values", lambda *args: {
         "ACCEPTANCE_EMAIL": "operator@example.invalid", "ACCEPTANCE_PASSWORD": "fixture-only"})
     monkeypatch.setattr(matrix, "discover_fixtures", lambda *args: None)
@@ -280,7 +303,7 @@ def test_every_case_runs_inside_the_chosen_profile_and_the_account_is_restored(t
         metric("CONTROL_ROUTING", "local"), metric("SPECIALIST_REASONING", "local", role="jira-specialist")])
     monkeypatch.setattr(matrix, "_assert_history_roundtrip", lambda *args, **kwargs: None)
     monkeypatch.setattr(matrix, "source_identity", lambda: {"ai": {"head": "test-source"}})
-    monkeypatch.setattr(matrix, "build_cases", lambda *args: [CASE])
+    monkeypatch.setattr(matrix, "build_cases", lambda *args, **kwargs: [CASE])
     monkeypatch.setattr(matrix, "dotenv_values", lambda *args: {
         "ACCEPTANCE_EMAIL": "operator@example.invalid", "ACCEPTANCE_PASSWORD": "fixture-only"})
     monkeypatch.setattr(matrix, "discover_fixtures", lambda *args: None)
@@ -352,7 +375,9 @@ def test_every_run_placeholder_in_a_prompt_is_filled_by_the_run_context():
     for case in uses_run:
         assert "10191234" in case[2].format(**{"run": "10191234", "proxmox_node": "n", "proxmox_vmid": "1",
                                                "proxmox_template": "t", "proxmox_disk_storage": "s",
-                                               "proxmox_created_vmid": "2", "proxmox_backup_volume": "v"})
+                                               "proxmox_created_vmid": "2", "proxmox_backup_volume": "v",
+                                               "tailnet_lab_tag": "tag:fixture-lab", "tailnet_trainer_tag": "tag:fixture-worker",
+                                               "tailnet_router": "fixture-router", "tailnet_dns_ip": "10.250.0.1"})
 
 
 def test_a_destructive_proposal_is_approved_with_the_name_it_shows():
@@ -386,8 +411,9 @@ def test_every_tailnet_and_database_change_case_is_undone_in_the_same_run():
 
 def test_the_device_removal_case_is_skipped_without_a_named_disposable_device(monkeypatch):
     monkeypatch.delenv("ACCEPTANCE_TAILNET_DEVICE", raising=False)
-    monkeypatch.setattr(matrix, "mint_tailnet_matrix_key", lambda: {"tailnet_matrix_key": "kMATRIX1CNTRL"})
-    context = {"other_ticket": "X", "ticket_priority": "P", "service_desk": "S", "request_type": "R"}
+    monkeypatch.setattr(matrix, "mint_tailnet_matrix_key", lambda tag: {"tailnet_matrix_key": "kMATRIX1CNTRL"})
+    context = {"other_ticket": "X", "ticket_priority": "P", "service_desk": "S", "request_type": "R",
+               "tailnet_lab_tag": "tag:fixture-lab"}
     matrix.discover_fixtures(context)
     assert context["tailnet_matrix_key"] == "kMATRIX1CNTRL" and "tailnet_matrix_device" not in context
     with pytest.raises(KeyError):
@@ -396,7 +422,7 @@ def test_the_device_removal_case_is_skipped_without_a_named_disposable_device(mo
 
 def test_the_matrix_key_comes_from_the_backend_client_and_is_never_kept(monkeypatch):
     # The matrix is its own process: it must read the client the running AI uses (the backend .env),
-    # mint one single-use key for tag:janus-lab, and keep only its id.
+    # mint one single-use key for the configured lab tag, and keep only its id.
     seen = {}
 
     class Key:
@@ -416,10 +442,10 @@ def test_the_matrix_key_comes_from_the_backend_client_and_is_never_kept(monkeypa
         if str(path).endswith("itsm_backend/.env") else {})
     monkeypatch.setattr(tailnet, "build_tailnet_service",
                         lambda settings: Service() if settings.tailscale_client_id == "id" else None)
-    assert matrix.mint_tailnet_matrix_key() == {"tailnet_matrix_key": "kMATRIX2CNTRL"}
-    assert seen["tag"] == "tag:janus-lab" and seen["expiry_seconds"] == 1800 and seen["closed"] is True
+    assert matrix.mint_tailnet_matrix_key("tag:fixture-lab") == {"tailnet_matrix_key": "kMATRIX2CNTRL"}
+    assert seen["tag"] == "tag:fixture-lab" and seen["expiry_seconds"] == 1800 and seen["closed"] is True
     monkeypatch.setattr(matrix, "dotenv_values", lambda path: {})
-    assert matrix.mint_tailnet_matrix_key() == {}
+    assert matrix.mint_tailnet_matrix_key("tag:fixture-lab") == {}
 
 
 def test_created_guests_are_remembered_for_their_cleanup_cases():
@@ -523,7 +549,7 @@ def test_a_rejected_proposal_passes_only_on_its_rejection_record_with_nothing_ru
     monkeypatch.setattr(matrix, "BrowserPathClient", _rejecting_client(record, decisions))
     monkeypatch.setattr(matrix, "_assert_history_roundtrip", lambda *args, **kwargs: None)
     monkeypatch.setattr(matrix, "source_identity", lambda: {"ai": {"head": "test-source"}})
-    monkeypatch.setattr(matrix, "build_cases", lambda *args: [REJECT_CASE])
+    monkeypatch.setattr(matrix, "build_cases", lambda *args, **kwargs: [REJECT_CASE])
     monkeypatch.setattr(matrix, "dotenv_values", lambda *args: {
         "ACCEPTANCE_EMAIL": "operator@example.invalid", "ACCEPTANCE_PASSWORD": "fixture-only"})
     monkeypatch.setattr(matrix, "discover_fixtures", lambda *args: None)
@@ -610,7 +636,7 @@ def test_proposals_only_mints_no_tailnet_key(monkeypatch):
     """Minting an enrolment key is a real change outside the approval path; a proposals-only run names a fixture
     id in the revoke request instead (the proposal is rejected, so the id is never used)."""
     minted = []
-    monkeypatch.setattr(matrix, "mint_tailnet_matrix_key", lambda: minted.append(1) or {"tailnet_matrix_key": "k"})
+    monkeypatch.setattr(matrix, "mint_tailnet_matrix_key", lambda tag: minted.append(1) or {"tailnet_matrix_key": "k"})
     monkeypatch.setattr(matrix, "jira_admin_client", lambda: (_ for _ in ()).throw(AssertionError("no Jira read")))
     context = {"other_ticket": "SUP-1", "ticket_priority": "Low", "service_desk": "SUP", "request_type": "Help"}
     matrix.discover_fixtures(context, False)
@@ -625,6 +651,14 @@ def test_a_proposal_refused_for_a_fixture_an_earlier_rejection_never_made_is_not
     assert matrix.fixture_absent_in_proposals_only("reject", first) is True
     branch = {"status": "denied", "error": "Local Git branch 'matrix-1' does not exist."}
     assert matrix.fixture_absent_in_proposals_only("reject", branch) is True
+    # A proposal-only run deliberately does not create the prerequisite state for these later cases.
+    for error in (
+        "There is no grant tag:lab -> tag:lab : 22 in the policy.",
+        "There is no key kMATRIXPROPOSAL1 on the tailnet.",
+        "router already has that setting; nothing would change.",
+        "Git commit requires at least one staged change.",
+    ):
+        assert matrix.fixture_absent_in_proposals_only("auto-reject", {"status": "denied", "error": error})
     # Only in proposals-only runs (the approve value is "reject"), only for a refusal before the card, and only for
     # a missing target: any other refusal or failure is still a failure.
     assert matrix.fixture_absent_in_proposals_only(True, first) is False
@@ -672,7 +706,7 @@ def test_an_existing_ticket_reads_its_own_fixtures_and_never_links_to_itself(mon
 
     monkeypatch.setattr(matrix, "jira_admin_client", Client)
     monkeypatch.setattr(matrix, "available_status", lambda key: "In Progress" if key == "SUP-27" else None)
-    monkeypatch.setattr(matrix, "mint_tailnet_matrix_key", lambda: {})
+    monkeypatch.setattr(matrix, "mint_tailnet_matrix_key", lambda tag: {})
     context = {"ticket": "SUP-27", "service_desk": "SUP", "request_type": "Help"}
     matrix.discover_fixtures(context, False)
     assert context["other_ticket"] == "SUP-26"

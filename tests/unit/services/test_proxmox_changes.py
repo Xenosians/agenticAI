@@ -24,12 +24,12 @@ class FakeCluster:
 
     def __init__(self, *, digests=None, task_polls=1, exitstatus="OK", inventory_lag=False):
         self.guests = {
-            990: {"type": "lxc", "node": "pve-a", "name": "janus-lab", "status": "stopped",
+            990: {"type": "lxc", "node": "pve-a", "name": "test-lab-guest", "status": "stopped",
                   "config": {"cores": 1, "memory": 128, "onboot": 0, "tags": "lab",
-                             "rootfs": "local-lvm:vm-990-disk-0,size=1G"}},
+                             "rootfs": "fixture-storage:vm-990-disk-0,size=1G"}},
             101: {"type": "qemu", "node": "pve-a", "name": "db", "status": "running",
                   "config": {"cores": 4, "memory": "current=4096", "onboot": 1,
-                             "scsi0": "local-lvm:vm-101-disk-0,size=8G"}},
+                             "scsi0": "fixture-storage:vm-101-disk-0,size=8G"}},
         }
         self.digests = dict(digests or {990: "d990", 101: "d101"})
         self.snapshots = {990: [{"name": "current", "parent": None}], 101: [{"name": "current"}]}
@@ -149,7 +149,7 @@ class FakeCluster:
             vmid = int(body["vmid"])
             if "restore" in body:
                 self.guests[vmid] = {"type": "lxc", "node": "pve-a", "name": body.get("hostname"),
-                                     "status": "stopped", "config": {"rootfs": "local-lvm:vm-x,size=1G"}}
+                                     "status": "stopped", "config": {"rootfs": "fixture-storage:vm-x,size=1G"}}
             else:
                 self.created_forms.append(dict(body))
                 self.guests[vmid] = {"type": "lxc", "node": "pve-a", "name": body.get("hostname"),
@@ -194,7 +194,7 @@ def run(fake, call):
 def test_set_resources_writes_once_and_reads_the_new_values_back():
     fake = FakeCluster()
     receipt = run(fake, lambda service, clock: service.guest_set_resources(
-        "pve-a", 990, cores=2, memory_mib=256, expected_type="lxc", expected_name="janus-lab",
+        "pve-a", 990, cores=2, memory_mib=256, expected_type="lxc", expected_name="test-lab-guest",
         expected_digest="d990", sleep=clock.sleep, clock=clock.monotonic))
     assert (receipt["ok"], receipt["status"], receipt["verification_ok"]) == (True, "executed", True)
     # Proxmox accepted the write, so resending it is never "safe" (as for power actions).
@@ -207,7 +207,7 @@ def test_set_resources_writes_once_and_reads_the_new_values_back():
 def test_a_concurrently_changed_configuration_is_refused_before_any_write():
     fake = FakeCluster()
     receipt = run(fake, lambda service, clock: service.guest_set_resources(
-        "pve-a", 990, cores=2, memory_mib=None, expected_type="lxc", expected_name="janus-lab",
+        "pve-a", 990, cores=2, memory_mib=None, expected_type="lxc", expected_name="test-lab-guest",
         expected_digest="stale", sleep=clock.sleep, clock=clock.monotonic))
     assert (receipt["ok"], receipt["status"], receipt["retry_safe"]) == (False, "conflict", True)
     assert "configuration changed" in receipt["error"]
@@ -217,7 +217,7 @@ def test_a_concurrently_changed_configuration_is_refused_before_any_write():
 def test_set_options_normalizes_tags_and_verifies_start_at_boot():
     fake = FakeCluster()
     receipt = run(fake, lambda service, clock: service.guest_set_options(
-        "pve-a", 990, tags="db, prod, db", on_boot=True, expected_type="lxc", expected_name="janus-lab",
+        "pve-a", 990, tags="db, prod, db", on_boot=True, expected_type="lxc", expected_name="test-lab-guest",
         expected_digest="d990", sleep=clock.sleep, clock=clock.monotonic))
     assert (receipt["ok"], receipt["verification_ok"]) == (True, True)
     assert receipt["tags"] == "db,prod" and receipt["on_boot"] is True
@@ -244,7 +244,7 @@ class TagsInProxmoxOrder:
 def test_set_options_compares_tags_as_a_set_not_as_typed_text():
     fake = FakeCluster()
     receipt = run(TagsInProxmoxOrder(fake), lambda service, clock: service.guest_set_options(
-        "pve-a", 990, tags="lab,matrix", on_boot=None, expected_type="lxc", expected_name="janus-lab",
+        "pve-a", 990, tags="lab,matrix", on_boot=None, expected_type="lxc", expected_name="test-lab-guest",
         expected_digest="d990", sleep=clock.sleep, clock=clock.monotonic))
     assert (receipt["ok"], receipt["verification_ok"], receipt["status"]) == (True, True, "executed")
     assert receipt["observed"]["tags"] == "matrix;lab"
@@ -255,7 +255,7 @@ def test_a_containers_console_returns_to_a_login_prompt_and_is_read_back():
     fake = FakeCluster()
     fake.guests[990]["config"]["cmode"] = "shell"
     receipt = run(fake, lambda service, clock: service.guest_set_options(
-        "pve-a", 990, tags=None, on_boot=None, console_mode="tty", expected_type="lxc", expected_name="janus-lab",
+        "pve-a", 990, tags=None, on_boot=None, console_mode="tty", expected_type="lxc", expected_name="test-lab-guest",
         expected_digest="d990", sleep=clock.sleep, clock=clock.monotonic))
     assert (receipt["ok"], receipt["verification_ok"]) == (True, True)
     assert receipt["observed"]["console_mode"] == "tty"
@@ -279,7 +279,7 @@ def test_grow_only_disk_resize_reads_the_new_size_back():
 def test_a_disk_that_is_not_part_of_the_guest_is_refused_before_any_write():
     fake = FakeCluster()
     receipt = run(fake, lambda service, clock: service.guest_resize_disk(
-        "pve-a", 990, disk="scsi9", grow_gib=4, expected_type="lxc", expected_name="janus-lab",
+        "pve-a", 990, disk="scsi9", grow_gib=4, expected_type="lxc", expected_name="test-lab-guest",
         expected_digest="d990", sleep=clock.sleep, clock=clock.monotonic))
     assert (receipt["ok"], receipt["status"]) == (False, "conflict")
     assert fake.writes() == []
@@ -289,7 +289,7 @@ def test_snapshot_create_follows_its_task_and_confirms_the_snapshot_is_listed():
     fake = FakeCluster(task_polls=2)
     receipt = run(fake, lambda service, clock: service.guest_snapshot_create(
         "pve-a", 990, snapshot="before-upgrade", description="test", expected_type="lxc",
-        expected_name="janus-lab", sleep=clock.sleep, clock=clock.monotonic))
+        expected_name="test-lab-guest", sleep=clock.sleep, clock=clock.monotonic))
     assert (receipt["ok"], receipt["verification_ok"]) == (True, True)
     assert receipt["upid"] == UPID and receipt["task_exit_status"] == "OK"
     assert [row["name"] for row in fake.snapshots[990]] == ["current", "before-upgrade"]
@@ -299,7 +299,7 @@ def test_snapshot_delete_is_confirmed_gone():
     fake = FakeCluster()
     fake.snapshots[990].append({"name": "old"})
     receipt = run(fake, lambda service, clock: service.guest_snapshot_delete(
-        "pve-a", 990, snapshot="old", expected_type="lxc", expected_name="janus-lab",
+        "pve-a", 990, snapshot="old", expected_type="lxc", expected_name="test-lab-guest",
         sleep=clock.sleep, clock=clock.monotonic))
     assert (receipt["ok"], receipt["verification_ok"]) == (True, True)
     assert [row["name"] for row in fake.snapshots[990]] == ["current"]
@@ -309,7 +309,7 @@ def test_rollback_is_confirmed_by_the_current_state_following_the_snapshot():
     fake = FakeCluster()
     fake.snapshots[990].append({"name": "known-good"})
     receipt = run(fake, lambda service, clock: service.guest_snapshot_rollback(
-        "pve-a", 990, snapshot="known-good", expected_type="lxc", expected_name="janus-lab",
+        "pve-a", 990, snapshot="known-good", expected_type="lxc", expected_name="test-lab-guest",
         sleep=clock.sleep, clock=clock.monotonic))
     assert (receipt["ok"], receipt["verification_ok"]) == (True, True)
     assert receipt["current_parent"] == "known-good"
@@ -323,7 +323,7 @@ def test_delete_refuses_a_running_guest_and_deletes_a_stopped_one():
     assert fake.writes() == []
 
     receipt = run(fake, lambda service, clock: service.guest_delete(
-        "pve-a", 990, expected_type="lxc", expected_name="janus-lab", sleep=clock.sleep, clock=clock.monotonic))
+        "pve-a", 990, expected_type="lxc", expected_name="test-lab-guest", sleep=clock.sleep, clock=clock.monotonic))
     assert (receipt["ok"], receipt["verification_ok"], receipt["deleted"]) == (True, True, True)
     assert 990 not in fake.guests
 
@@ -332,17 +332,17 @@ def test_create_builds_the_container_and_confirms_it():
     fake = FakeCluster()
     receipt = run(fake, lambda service, clock: service.guest_create_lxc(
         "pve-a", 993, hostname="lab-2", template="local:vztmpl/alpine-3.23-default_20260116_amd64.tar.xz",
-        cores=1, memory_mib=128, disk_gib=2, storage="local-lvm", pool="janus", description=None,
+        cores=1, memory_mib=128, disk_gib=2, storage="fixture-storage", pool="janus", description=None,
         sleep=clock.sleep, clock=clock.monotonic))
     assert (receipt["ok"], receipt["verification_ok"]) == (True, True)
     assert fake.guests[993]["name"] == "lab-2" and fake.guests[993]["type"] == "lxc"
     # Without the optional settings the request is exactly the minimal container.
     assert fake.created_forms == [{"vmid": "993", "ostemplate": "local:vztmpl/alpine-3.23-default_20260116_amd64.tar.xz",
-                                   "hostname": "lab-2", "cores": "1", "memory": "128", "rootfs": "local-lvm:2",
+                                   "hostname": "lab-2", "cores": "1", "memory": "128", "rootfs": "fixture-storage:2",
                                    "unprivileged": "1", "pool": "janus"}]
 
 
-PUBLIC_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMdV8iaJ0lYvGbM3hJmW0sQyJ7dU6m8rM2r6QJ0Z1aBc janus-trainer"
+PUBLIC_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMdV8iaJ0lYvGbM3hJmW0sQyJ7dU6m8rM2r6QJ0Z1aBc fixture-training-guest"
 
 
 def test_create_sends_the_approved_container_settings_and_nothing_else():
@@ -350,18 +350,18 @@ def test_create_sends_the_approved_container_settings_and_nothing_else():
     # nameservers, a public SSH key, nesting for systemd, a root-shell console for first boot, start at boot.
     fake = FakeCluster()
     receipt = run(fake, lambda service, clock: service.guest_create_lxc(
-        "pve-a", 991, hostname="janus-trainer", template="local:vztmpl/debian-13-standard_13.6-1_amd64.tar.zst",
-        cores=4, memory_mib=3584, disk_gib=48, storage="local-lvm", pool=None, description="Janus training worker",
-        swap_mib=4096, net0="name=eth0,bridge=janusnat,ip=10.77.0.10/24,gw=10.77.0.1,firewall=1",
+        "pve-a", 991, hostname="fixture-training-guest", template="local:vztmpl/debian-13-standard_13.6-1_amd64.tar.zst",
+        cores=4, memory_mib=3584, disk_gib=48, storage="fixture-storage", pool=None, description="Janus training worker",
+        swap_mib=4096, net0="name=eth0,bridge=fixturev,ip=10.250.0.10/24,gw=10.250.0.1,firewall=1",
         nameserver="1.1.1.1 9.9.9.9", ssh_public_keys=PUBLIC_KEY, nesting=True, console_mode="shell",
-        on_boot=True, tags="janus-trainer", sleep=clock.sleep, clock=clock.monotonic))
+        on_boot=True, tags="fixture-training-guest", sleep=clock.sleep, clock=clock.monotonic))
     assert (receipt["ok"], receipt["verification_ok"]) == (True, True)
     form = fake.created_forms[0]
     assert {key: form[key] for key in ("swap", "net0", "nameserver", "ssh-public-keys", "features", "cmode",
                                        "onboot", "tags")} == {
-        "swap": "4096", "net0": "name=eth0,bridge=janusnat,ip=10.77.0.10/24,gw=10.77.0.1,firewall=1",
+        "swap": "4096", "net0": "name=eth0,bridge=fixturev,ip=10.250.0.10/24,gw=10.250.0.1,firewall=1",
         "nameserver": "1.1.1.1 9.9.9.9", "ssh-public-keys": PUBLIC_KEY, "features": "nesting=1", "cmode": "shell",
-        "onboot": "1", "tags": "janus-trainer"}
+        "onboot": "1", "tags": "fixture-training-guest"}
     assert form["unprivileged"] == "1" and "password" not in form
 
 
@@ -369,7 +369,7 @@ def test_create_sends_the_approved_container_settings_and_nothing_else():
     ("ssh_public_keys", "-----BEGIN OPENSSH " + "PRIVATE KEY-----"),        # only a public key is ever sent
     ("ssh_public_keys", PUBLIC_KEY + "\nssh-rsa AAAAB3Nza second"),        # one key, one line
     ("net0", "name=eth0,bridge=vmbr0,ip=dhcp;rm -rf /"),
-    ("net0", "name=eth0,bridge=janusnat,ip=10.77.0.10/24,hwaddr=AA:BB"),    # only the fields Janus sets
+    ("net0", "name=eth0,bridge=fixturev,ip=10.250.0.10/24,hwaddr=AA:BB"),    # only the fields Janus sets
     ("nameserver", "1.1.1.1 evil.example"),
     ("console_mode", "console"),
     ("swap_mib", -1),
@@ -377,8 +377,8 @@ def test_create_sends_the_approved_container_settings_and_nothing_else():
 ])
 def test_create_refuses_settings_outside_their_shape_before_any_request(field, value):
     fake = FakeCluster()
-    arguments = dict(hostname="janus-trainer", template="local:vztmpl/debian-13-standard_13.6-1_amd64.tar.zst",
-                     cores=4, memory_mib=3584, disk_gib=48, storage="local-lvm", pool=None, description=None)
+    arguments = dict(hostname="fixture-training-guest", template="local:vztmpl/debian-13-standard_13.6-1_amd64.tar.zst",
+                     cores=4, memory_mib=3584, disk_gib=48, storage="fixture-storage", pool=None, description=None)
     arguments[field] = value
     service, client = service_for(fake)
     try:
@@ -393,7 +393,7 @@ def test_clone_creates_the_new_guest_and_confirms_its_name():
     fake = FakeCluster()
     receipt = run(fake, lambda service, clock: service.guest_clone(
         "pve-a", 990, newid=994, name="lab-clone", full=True, pool=None, expected_type="lxc",
-        expected_name="janus-lab", sleep=clock.sleep, clock=clock.monotonic))
+        expected_name="test-lab-guest", sleep=clock.sleep, clock=clock.monotonic))
     assert (receipt["ok"], receipt["verification_ok"]) == (True, True)
     assert fake.guests[994]["name"] == "lab-clone"
 
@@ -404,11 +404,11 @@ def test_clone_creates_the_new_guest_and_confirms_its_name():
 NEW_GUEST_CASES = {
     "create": (993, lambda service, clock: service.guest_create_lxc(
         "pve-a", 993, hostname="lab-2", template="local:vztmpl/alpine-3.23-default_20260116_amd64.tar.xz",
-        cores=1, memory_mib=128, disk_gib=2, storage="local-lvm", pool="janus", description=None,
+        cores=1, memory_mib=128, disk_gib=2, storage="fixture-storage", pool="janus", description=None,
         sleep=clock.sleep, clock=clock.monotonic)),
     "clone": (994, lambda service, clock: service.guest_clone(
         "pve-a", 990, newid=994, name="lab-clone", full=True, pool=None, expected_type="lxc",
-        expected_name="janus-lab", sleep=clock.sleep, clock=clock.monotonic)),
+        expected_name="test-lab-guest", sleep=clock.sleep, clock=clock.monotonic)),
     "restore": (995, lambda service, clock: service.backup_restore(
         "pve-a", volume="local:backup/vzdump-lxc-990-2026_11_17.tar.zst", newid=995, name="restored",
         storage=None, pool=None, sleep=clock.sleep, clock=clock.monotonic)),
@@ -450,7 +450,7 @@ def test_a_new_guest_whose_own_config_names_another_guest_is_a_failure(case):
 def test_backup_starts_one_run_and_confirms_a_new_volume():
     fake = FakeCluster()
     receipt = run(fake, lambda service, clock: service.backup_now(
-        "pve-a", 990, storage="local", expected_type="lxc", expected_name="janus-lab",
+        "pve-a", 990, storage="local", expected_type="lxc", expected_name="test-lab-guest",
         sleep=clock.sleep, clock=clock.monotonic))
     assert (receipt["ok"], receipt["verification_ok"]) == (True, True)
     assert receipt["new_backups"] == 1 and receipt["storage"] == "local"
@@ -460,7 +460,7 @@ def test_restore_creates_a_new_guest_and_never_overwrites_one():
     fake = FakeCluster()
     receipt = run(fake, lambda service, clock: service.backup_restore(
         "pve-a", volume="local:backup/vzdump-lxc-990-2026_11_17.tar.zst", newid=995, name="restored",
-        storage="local-lvm", pool=None, sleep=clock.sleep, clock=clock.monotonic))
+        storage="fixture-storage", pool=None, sleep=clock.sleep, clock=clock.monotonic))
     assert (receipt["ok"], receipt["verification_ok"]) == (True, True)
     assert fake.guests[995]["name"] == "restored"
 
@@ -492,14 +492,14 @@ def test_an_unanswered_change_keeps_the_approved_target_and_nothing_is_retried()
     try:
         receipt = service.guest_snapshot_create(
             "pve-a", 990, snapshot="before-upgrade", description=None, expected_type="lxc",
-            expected_name="janus-lab", sleep=Clock().sleep, clock=Clock().monotonic)
+            expected_name="test-lab-guest", sleep=Clock().sleep, clock=Clock().monotonic)
     finally:
         client.close()
     assert (receipt["ok"], receipt["status"], receipt["retry_safe"]) == (False, "outcome_unknown", False)
     assert "fixture-token-secret" not in repr(receipt)
 
 
-@pytest.mark.parametrize("expected_type,expected_name", [("qemu", "janus-lab"), ("lxc", "other")])
+@pytest.mark.parametrize("expected_type,expected_name", [("qemu", "test-lab-guest"), ("lxc", "other")])
 def test_a_guest_that_no_longer_matches_the_approval_is_not_touched(expected_type, expected_name):
     fake = FakeCluster()
     receipt = run(fake, lambda service, clock: service.guest_snapshot_create(
@@ -521,26 +521,26 @@ def _readback_fails(fake, path_test):
 
 READBACK_CASES = {
     "set_resources": (lambda path: path.endswith("/config"), lambda service, clock: service.guest_set_resources(
-        "pve-a", 990, cores=2, memory_mib=None, expected_type="lxc", expected_name="janus-lab",
+        "pve-a", 990, cores=2, memory_mib=None, expected_type="lxc", expected_name="test-lab-guest",
         expected_digest="d990", sleep=clock.sleep, clock=clock.monotonic)),
     "set_options": (lambda path: path.endswith("/config"), lambda service, clock: service.guest_set_options(
-        "pve-a", 990, tags="db", on_boot=None, expected_type="lxc", expected_name="janus-lab",
+        "pve-a", 990, tags="db", on_boot=None, expected_type="lxc", expected_name="test-lab-guest",
         expected_digest="d990", sleep=clock.sleep, clock=clock.monotonic)),
     "resize_disk": (lambda path: path.endswith("/config"), lambda service, clock: service.guest_resize_disk(
         "pve-a", 101, disk="scsi0", grow_gib=4, expected_type="qemu", expected_name="db",
         expected_digest="d101", sleep=clock.sleep, clock=clock.monotonic)),
     "rollback": (lambda path: path.endswith("/snapshot"), lambda service, clock: service.guest_snapshot_rollback(
-        "pve-a", 990, snapshot="known-good", expected_type="lxc", expected_name="janus-lab",
+        "pve-a", 990, snapshot="known-good", expected_type="lxc", expected_name="test-lab-guest",
         sleep=clock.sleep, clock=clock.monotonic)),
     "create": (lambda path: path.endswith("/cluster/resources"), lambda service, clock: service.guest_create_lxc(
         "pve-a", 993, hostname="lab-2", template="local:vztmpl/alpine-3.23-default_20260116_amd64.tar.xz",
-        cores=1, memory_mib=128, disk_gib=2, storage="local-lvm", pool=None, description=None,
+        cores=1, memory_mib=128, disk_gib=2, storage="fixture-storage", pool=None, description=None,
         sleep=clock.sleep, clock=clock.monotonic)),
     "clone": (lambda path: path.endswith("/cluster/resources"), lambda service, clock: service.guest_clone(
         "pve-a", 990, newid=994, name="lab-clone", full=True, pool=None, expected_type="lxc",
-        expected_name="janus-lab", sleep=clock.sleep, clock=clock.monotonic)),
+        expected_name="test-lab-guest", sleep=clock.sleep, clock=clock.monotonic)),
     "backup": (lambda path: path.endswith("/content"), lambda service, clock: service.backup_now(
-        "pve-a", 990, storage="local", expected_type="lxc", expected_name="janus-lab",
+        "pve-a", 990, storage="local", expected_type="lxc", expected_name="test-lab-guest",
         sleep=clock.sleep, clock=clock.monotonic)),
     "restore": (lambda path: path.endswith("/cluster/resources"), lambda service, clock: service.backup_restore(
         "pve-a", volume="local:backup/vzdump-lxc-990-2026_11_17.tar.zst", newid=995, name="restored",

@@ -16,7 +16,7 @@ from services.tailnet_policy_change import apply_grant_change, prepare_grant_cha
 from services.tailnet_policy_edit import GrantSpec, add_grant, parse_hujson
 
 TEXT = '// policy\n{\n\t"grants": [\n\t\t{"src": ["autogroup:member"], "dst": ["*"], "ip": ["*"]},\n\t],\n}\n'
-LAB = GrantSpec(("tag:janus-lab",), ("tag:janus-lab",), ("22",))
+LAB = GrantSpec(("tag:test-lab-guest",), ("tag:test-lab-guest",), ("22",))
 
 
 def sha(text: str) -> str:
@@ -77,7 +77,7 @@ def test_the_proposal_freezes_the_version_and_both_digests_and_writes_nothing():
     assert prepared["ok"] is True and tailnet.writes == []
     assert prepared["frozen"] == {"expected_etag": '"v1"', "policy_sha256": sha(TEXT),
                                   "new_policy_sha256": sha(add_grant(TEXT, LAB))}
-    assert prepared["grant"] == "tag:janus-lab -> tag:janus-lab : 22"
+    assert prepared["grant"] == "tag:test-lab-guest -> tag:test-lab-guest : 22"
 
 
 @pytest.mark.parametrize("tailnet,words", [
@@ -100,8 +100,8 @@ def test_the_approved_change_is_written_with_if_match_and_read_back():
     result = apply_grant_change(tailnet.service(), "add", LAB, **frozen(tailnet))
     assert (result["ok"], result["status"], result["changed"], result["verification_ok"]) == \
         (True, "executed", True, True)
-    assert result["retry_safe"] is False and result["grant"] == "tag:janus-lab -> tag:janus-lab : 22"
-    assert parse_hujson(tailnet.text)["grants"][-1] == {"src": ["tag:janus-lab"], "dst": ["tag:janus-lab"],
+    assert result["retry_safe"] is False and result["grant"] == "tag:test-lab-guest -> tag:test-lab-guest : 22"
+    assert parse_hujson(tailnet.text)["grants"][-1] == {"src": ["tag:test-lab-guest"], "dst": ["tag:test-lab-guest"],
                                                         "ip": ["22"]}
     assert tailnet.writes == [add_grant(TEXT, LAB)]
     # And the same grant removed again leaves the policy text exactly as it was.

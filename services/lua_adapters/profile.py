@@ -1,6 +1,6 @@
 """Read reviewed machine links and codec references without giving Lua secrets.
 
-The pinned machine profile can declare six link families, seven named plugin
+The pinned machine profile can declare the deployment's link families, seven named plugin
 artifacts and an optional generic event mapper. The isolated worker evaluates
 the declarations; the host resolves protected credential references afterwards.
 Declared Settings sections replace stale deployment values rather than merging
@@ -29,6 +29,8 @@ LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 HOST = re.compile(rf"(?=.{{1,253}}\Z){LABEL}(?:\.{LABEL})*")
 KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 TEXT = re.compile(r"[^\x00-\x1f\x7f]{1,512}")
+GUEST_KEYS = {"subnet", "gateway", "vnet", "pool", "image_storage", "disk_storage", "template_storage",
+              "vm_hosts", "database_hosts", "nameservers"}
 SECTIONS = {
     "directory": {"host", "port", "tls", "ca_file", "server_name", "base_dn", "account_container", "email_domain",
                   "groups", "read", "write"},
@@ -40,6 +42,7 @@ SECTIONS = {
     "models": {"hub", "profiles", "allowed_origins", "insecure_http_origins"},
     "sources": {"allowed_origins", "insecure_http_origins", "private_networks", "user_sites"},
     "automation": {"enabled", "lab_subnet", "ci", "scans", "yields"},
+    "guests": GUEST_KEYS,
 }
 PLUGIN_IDS = frozenset({"model.local", "model.openai", "model.anthropic", "model.harness",
                         "connection.default", "source.default", "tool.default",
@@ -59,6 +62,7 @@ CONTROLLED_FIELDS = {
     "models": {"hub_model_key", "model_profiles"},
     "sources": set(),  # Read by the knowledge crawler through source_policy(), never Settings.
     "automation": set(),  # Read by the owner's lab automation through automation_policy(), never Settings.
+    "guests": set(),  # Read by the VM and database tools through guest_policy(), never Settings.
 }
 
 
@@ -446,6 +450,77 @@ def source_policy() -> dict:
     return {"allowed_origins": allowed, "insecure_http_origins": insecure,
             "private_networks": [_private_network(item) for item in networks],
             "user_sites": _flag(section.get("user_sites", False))}
+
+
+# ---- where this deployment's guests are placed (FR-106) -------------------------------------------------------
+# Owner, 4 Dec 2026 (answer ~13:45): "the VM-create/database tools read their network from the customer's own
+# profile". A deployment declares its subnet, gateway, VNet, pool, storages, address ranges and nameservers here;
+# absent, guest creation stays off and no product code carries a lab's values.
+
+STORAGE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
+VNET = re.compile(r"[a-z][a-z0-9]{1,7}")
+MAX_NAMESERVERS = 3
+
+
+def _host_range(value) -> tuple[int, int]:
+    """A low-high pair of host numbers inside one /24 (the gateway and the network are checked by the caller)."""
+    if type(value) is not list or len(value) != 2 or any(type(item) is not int for item in value):
+        raise _invalid()
+    first, last = value
+    if not 2 <= first <= last <= 254:
+        raise _invalid()
+    return first, last
+
+
+def guest_policy() -> dict | None:
+    """Where this machine's guests are placed, or None: guest creation is unavailable.
+
+    Declared as the profile's ``guests`` block. The block is checked whole (a malformed value refuses the
+    profile, never places half a guest somewhere): one private IPv4 /24, its gateway, one SDN VNet id, one pool,
+    three Proxmox storage names and two disjoint host-number ranges, and one to three IPv4 nameservers.
+    """
+    section = _section(load_links().declared, "guests")
+    if section == {} or section == []:
+        return None
+    if set(section) != GUEST_KEYS:
+        raise _invalid()
+    subnet = ipaddress.ip_network(_private_network(section["subnet"]), strict=True)
+    if subnet.version != 4 or subnet.prefixlen != 24:
+        raise _invalid()
+    gateway = _lab_address(section["gateway"], subnet)
+    vnet = section["vnet"]
+    if type(vnet) is not str or not VNET.fullmatch(vnet):
+        raise _invalid()
+    for value in (section["pool"], section["image_storage"], section["disk_storage"], section["template_storage"]):
+        if type(value) is not str or not STORAGE.fullmatch(value):
+            raise _invalid()
+    vm_hosts = _host_range(section["vm_hosts"])
+    database_hosts = _host_range(section["database_hosts"])
+    if vm_hosts[0] <= database_hosts[1] and database_hosts[0] <= vm_hosts[1]:
+        raise _invalid()
+    gateway_host = int(ipaddress.ip_address(gateway))
+    for first, last in (vm_hosts, database_hosts):
+        if any(int(subnet.network_address) + host == gateway_host for host in range(first, last + 1)):
+            raise _invalid()
+    servers = section["nameservers"]
+    if type(servers) is not list or not 1 <= len(servers) <= MAX_NAMESERVERS or len(set(servers)) != len(servers):
+        raise _invalid()
+    addresses = []
+    for value in servers:
+        if type(value) is not str:
+            raise _invalid()
+        try:
+            address = ipaddress.IPv4Address(value)
+        except ValueError:
+            raise _invalid() from None
+        if address in (subnet.network_address, subnet.broadcast_address) or address.is_unspecified \
+                or address.is_multicast or address.is_link_local:
+            raise _invalid()
+        addresses.append(str(address))
+    return {"subnet": str(subnet), "gateway": gateway, "vnet": vnet, "pool": section["pool"],
+            "image_storage": section["image_storage"], "disk_storage": section["disk_storage"],
+            "template_storage": section["template_storage"], "vm_hosts": vm_hosts,
+            "database_hosts": database_hosts, "nameservers": tuple(addresses)}
 
 
 # ---- the owner's personal lab automation ---------------------------------------------------------------------

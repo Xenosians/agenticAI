@@ -47,7 +47,7 @@ VALID_EFFECTS = {
 def _bound_argument_hint(owned: list[str], allowed_arguments: dict) -> str:
     """Which of the listed capabilities take every bound argument, from trusted parameters only (names, never values).
 
-    Live 6 Dec 2026: "Is the Proxmox node hummingbird healthy?" listed three node reads with node bound; told only to
+    Live 6 Dec 2026: "Is the Proxmox node fixture-node healthy?" listed three node reads with node bound; told only to
     keep one, the repair kept the one that takes no argument, with node still bound, and was refused again.
     """
     bound = sorted(name for name in allowed_arguments if isinstance(name, str))

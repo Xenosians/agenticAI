@@ -167,7 +167,7 @@ def test_status_shows_the_promotion_switch_and_each_promoted_specialists_canary(
 
 def test_the_proxmox_trainer_is_tended_on_every_tick_even_while_this_machine_is_busy(tmp_path, monkeypatch):
     # Proxmox first (owner decision 1): sending it work needs neither this GPU nor an idle machine.
-    dispatched = SpecialistCycleResult(specialist="account", outcome="dispatched", reason="janus-trainer")
+    dispatched = SpecialistCycleResult(specialist="account", outcome="dispatched", reason="fixture-training-guest")
     service, runtime, specialists = build(tmp_path, monkeypatch, results=[finished()], remote_results=[dispatched])
     service.settings = service.settings.model_copy(update={"single_gpu_idle_only": True,
                                                            "idle_seconds_before_training": 60.0})
@@ -175,7 +175,7 @@ def test_the_proxmox_trainer_is_tended_on_every_tick_even_while_this_machine_is_
     assert asyncio.run(service.run_cycle()) is None
     assert (specialists.tended, specialists.cycles) == (1, 0)
     assert service.status()["latest_remote_dispatch"]["outcome"] == "dispatched"
-    assert service.status()["latest_remote_dispatch"]["worker"] == "janus-trainer"
+    assert service.status()["latest_remote_dispatch"]["worker"] == "fixture-training-guest"
 
 
 def test_the_trainer_is_left_alone_while_specialist_training_is_off(tmp_path, monkeypatch):
@@ -195,8 +195,8 @@ def test_a_failing_remote_worker_never_stops_the_local_cycle(tmp_path, monkeypat
 
 
 def test_the_registered_trainer_is_read_from_the_environment(monkeypatch, tmp_path):
-    monkeypatch.setenv("CONTINUAL_REMOTE_WORKER_FILE", str(tmp_path / "janus-trainer.json"))
-    assert ContinualAutomationSettings.from_env().remote_worker_file == tmp_path / "janus-trainer.json"
+    monkeypatch.setenv("CONTINUAL_REMOTE_WORKER_FILE", str(tmp_path / "fixture-training-guest.json"))
+    assert ContinualAutomationSettings.from_env().remote_worker_file == tmp_path / "fixture-training-guest.json"
     monkeypatch.delenv("CONTINUAL_REMOTE_WORKER_FILE")
     assert ContinualAutomationSettings.from_env().remote_worker_file is None
 
@@ -341,7 +341,7 @@ def test_without_a_store_file_no_model_is_synced(tmp_path, monkeypatch):
 
 
 def with_store_file(service, tmp_path):
-    service.settings = service.settings.model_copy(update={"model_store_file": tmp_path / "janus-data.json"})
+    service.settings = service.settings.model_copy(update={"model_store_file": tmp_path / "fixture-store-guest.json"})
     return service
 
 

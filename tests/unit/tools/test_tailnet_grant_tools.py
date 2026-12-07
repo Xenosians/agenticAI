@@ -16,7 +16,7 @@ from tools.registry import TOOLS, format_approval_required, format_tool_result
 
 TEXT = '// policy\n{\n\t"grants": [\n\t\t{"src": ["autogroup:member"], "dst": ["*"], "ip": ["*"]},\n\t],\n}\n'
 GRANT_TOOLS = ("network_tailnet_grant_add", "network_tailnet_grant_remove")
-ASKED = {"sources": ["tag:janus-lab"], "destinations": ["tag:janus-lab"], "ports": ["22"]}
+ASKED = {"sources": ["tag:test-lab-guest"], "destinations": ["tag:test-lab-guest"], "ports": ["22"]}
 
 
 class Policy:
@@ -70,7 +70,7 @@ def test_the_policy_freezes_the_change_and_the_gateway_binding_accepts_it(policy
     resolved, error = resolve_policy_execution_arguments(
         tool_name="network_tailnet_grant_add", tool=tool, original_arguments=dict(ASKED), policy_result=result)
     assert error is None
-    assert resolved["grant"] == "tag:janus-lab -> tag:janus-lab : 22"
+    assert resolved["grant"] == "tag:test-lab-guest -> tag:test-lab-guest : 22"
     assert set(resolved) == set(ASKED) | {"expected_etag", "policy_sha256", "new_policy_sha256", "grant"}
 
 
@@ -83,13 +83,13 @@ def test_a_refused_change_needs_no_approval(policy):
 
 
 def test_the_approval_names_the_exact_grant_and_what_janus_checks():
-    arguments = {**ASKED, "grant": "tag:janus-lab -> tag:janus-lab : 22", "expected_etag": '"v1"',
+    arguments = {**ASKED, "grant": "tag:test-lab-guest -> tag:test-lab-guest : 22", "expected_etag": '"v1"',
                  "policy_sha256": "a" * 64, "new_policy_sha256": "b" * 64}
     add = format_approval_required("network_tailnet_grant_add", arguments, "a1b2c3d4")
-    assert "Add the tailnet grant tag:janus-lab -> tag:janus-lab : 22" in add and "a1b2c3d4" in add
+    assert "Add the tailnet grant tag:test-lab-guest -> tag:test-lab-guest : 22" in add and "a1b2c3d4" in add
     assert "validated" in add and "concurrent" in add
     remove = format_approval_required("network_tailnet_grant_remove", arguments, "a1b2c3d4")
-    assert "Remove the tailnet grant tag:janus-lab -> tag:janus-lab : 22" in remove
+    assert "Remove the tailnet grant tag:test-lab-guest -> tag:test-lab-guest : 22" in remove
     assert "lose" in remove
 
 
@@ -107,7 +107,7 @@ def test_the_mcp_tool_writes_the_approved_change_and_reports_the_receipt(policy)
     assert (result.ok, result.status, result.verification_ok, result.retry_safe) == (True, "executed", True, False)
     assert policy.writes == 1
     text = format_tool_result("network_tailnet_grant_add", result.model_dump())
-    assert "tag:janus-lab -> tag:janus-lab : 22" in text and "read the policy back" in text
+    assert "tag:test-lab-guest -> tag:test-lab-guest : 22" in text and "read the policy back" in text
     # A replay of the same approval finds the policy moved and writes nothing.
     again = server.tools["network_tailnet_grant_add"](**frozen)
     assert (again.ok, again.status) == (False, "conflict") and policy.writes == 1

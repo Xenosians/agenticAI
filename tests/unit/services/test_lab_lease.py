@@ -6,12 +6,12 @@ import pytest
 from learning.continual.automation.ledger import AutomationLedger
 from services.lab_lease import LabLeases, LeaseRefused
 
-NODE = "hummingbird"
+NODE = "fixture-node"
 GIB = 2**30
 
 
 class Proxmox:
-    """A fake Proxmox: lab VMs 101-104 tagged janus-vm, the trainer 991 tagged janus-trainer."""
+    """A fake Proxmox: lab VMs 101-104 tagged janus-vm, the trainer 991 tagged fixture-training-guest."""
 
     def __init__(self, *, free_gib=4.0, running=(), fail=None):
         self.guests = {vmid: {"vmid": vmid, "node": NODE, "type": "qemu", "name": name, "tags": tags,
@@ -21,7 +21,7 @@ class Proxmox:
                            (102, "janus-ci-build", ["janus-ci-build", "janus-vm"], 2048),
                            (103, "janus-network-dash", ["janus-network-dash", "janus-vm"], 2048),
                            (104, "janus-pentest", ["janus-pentest", "janus-vm"], 2048),
-                           (991, "janus-trainer", ["janus-trainer"], 3072))}
+                           (991, "fixture-training-guest", ["fixture-training-guest"], 3072))}
         self.free_gib = free_gib
         self.fail = set(fail or ())
         # /cluster/resources lags a just-finished action by a few seconds (seen live, 3 Dec 2026).
@@ -267,7 +267,7 @@ def test_the_ledger_says_how_each_vm_was_stopped(lab):
 
 
 def test_the_big_lab_vm_waits_until_the_node_has_its_memory(lab):
-    """VM 101 (4 GiB) on a node with 4 GiB free: refused, as live on hummingbird (4.1 GiB free, 3 Dec 2026)."""
+    """VM 101 (4 GiB) on a node with 4 GiB free: refused, as live on fixture-node (4.1 GiB free, 3 Dec 2026)."""
     leases, proxmox, _ledger, _clock = lab
     with pytest.raises(LeaseRefused) as refused:
         leases.acquire(101, purpose="x", minutes=30)
@@ -295,7 +295,7 @@ def test_an_unreadable_lab_vm_state_counts_as_running(lab, monkeypatch):
 def room_lab(tmp_path, *, free_gib, running=(101,)):
     proxmox, clock = Proxmox(free_gib=free_gib, running=running), Clock()
     proxmox.guests[101]["memory_mib"] = 1024              # live: VM 101 runs with 1 GiB
-    # Live hummingbird: stopping VM 101 frees its memory; the fake models that.
+    # Live fixture-node: stopping VM 101 frees its memory; the fake models that.
     real_power = proxmox.guest_power
 
     def power(node, vmid, action, *, expected_type, expected_name):

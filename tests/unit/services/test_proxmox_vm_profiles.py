@@ -24,8 +24,11 @@ from services.vm_profiles import (
 )
 
 UPID = "UPID:pve-a:000F1C2B:0A1B2C3D:6738A1B2:download:fedora:janus@pve!dashboard:"
-KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl janus-control"
+KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl fixture-control-guest"
 GIB = 2**30
+PLACEMENT = {"subnet": "10.250.0.0/24", "gateway": "10.250.0.1", "vnet": "fixturev", "pool": "janus",
+             "image_storage": "local", "disk_storage": "fixture-storage", "template_storage": "local",
+             "vm_hosts": (100, 149), "database_hosts": (20, 99), "nameservers": ("1.1.1.1", "9.9.9.9")}
 
 
 def ok(request, data):
@@ -33,7 +36,7 @@ def ok(request, data):
 
 
 class FakeNode:
-    """hummingbird as the key sees it: storage content, tasks, guests (no pool listing: no Pool.Audit)."""
+    """fixture-node as the key sees it: storage content, tasks, guests (no pool listing: no Pool.Audit)."""
 
     def __init__(self, *, stored=(), exitstatus="OK", avail_gib=72, refuse_tags=False, resize_status="OK"):
         self.stored = set(stored)
@@ -52,7 +55,7 @@ class FakeNode:
         if path == "/api2/json/nodes/pve-a/storage":
             return ok(request, [{"storage": "local", "type": "dir", "content": "iso,vztmpl,import,backup",
                                  "avail": self.avail, "total": 94 * GIB, "active": 1},
-                                {"storage": "local-lvm", "type": "lvmthin", "content": "images,rootdir",
+                                {"storage": "fixture-storage", "type": "lvmthin", "content": "images,rootdir",
                                  "avail": 340 * GIB, "total": 351 * GIB, "active": 1}])
         if path == "/api2/json/nodes/pve-a/storage/local/content":
             wanted = body.get("content")
@@ -72,10 +75,10 @@ class FakeNode:
             vmid = int(body["vmid"])
             config = {key: value for key, value in body.items() if key not in ("vmid", "pool")}
             if "import-from" in config.get("scsi0", ""):
-                config["scsi0"] = f"local-lvm:vm-{vmid}-disk-0,discard=on,iothread=1,size=5G,ssd=1"
+                config["scsi0"] = f"fixture-storage:vm-{vmid}-disk-0,discard=on,iothread=1,size=5G,ssd=1"
             elif "scsi0" in config:
                 size = config["scsi0"].split(":", 1)[1].split(",", 1)[0]
-                config["scsi0"] = f"local-lvm:vm-{vmid}-disk-0,discard=on,iothread=1,size={size}G,ssd=1"
+                config["scsi0"] = f"fixture-storage:vm-{vmid}-disk-0,discard=on,iothread=1,size={size}G,ssd=1"
             self.vms[vmid] = {"name": body["name"], "config": config}
             return ok(request, UPID.replace("download:fedora", f"qmcreate:{vmid}"))
         parts = path.strip("/").split("/")
@@ -109,13 +112,21 @@ def service_for(fake):
     return ProxmoxService(ProxmoxConfig("https://pve.example.test", "janus@pve!dashboard", "secret"), client)
 
 
+@pytest.fixture(autouse=True)
+def machine_profile(monkeypatch):
+    """This deployment's guest placement, as its pinned machine profile declares it (FR-106)."""
+    from services.lua_adapters import profile
+
+    monkeypatch.setattr(profile, "guest_policy", lambda: PLACEMENT)
+
+
 def no_sleep(seconds):
     return None
 
 
-def plan(profile_key="ai-server", vmid=900, address="10.77.0.100", keys=(KEY,)):
-    return vm_plan(profile_key=profile_key, node="pve-a", vmid=vmid, name=f"janus-{profile_key}", address=address,
-                   ssh_public_keys=list(keys) if keys else None)
+def plan(profile_key="ai-server", vmid=900, address="10.250.0.100", keys=(KEY,)):
+    return vm_plan(PLACEMENT, profile_key=profile_key, node="pve-a", vmid=vmid, name=f"janus-{profile_key}",
+                   address=address, ssh_public_keys=list(keys) if keys else None)
 
 
 # -- the pinned catalogue ----------------------------------------------------------------------------------
@@ -136,9 +147,9 @@ def test_every_profile_names_a_pinned_official_image_with_a_full_sha256():
 def test_a_cloud_image_vm_imports_its_disk_and_logs_in_only_with_ssh_keys():
     frozen = plan()
     create = frozen["create"]
-    assert create["scsi0"].startswith("local-lvm:0,import-from=local:import/Fedora-Cloud-Base-Generic-45-1.4")
-    assert create["ide2"] == "local-lvm:cloudinit" and unquote(create["sshkeys"]) == KEY
-    assert create["ipconfig0"] == "ip=10.77.0.100/24,gw=10.77.0.1" and create["nameserver"] == "1.1.1.1 9.9.9.9"
+    assert create["scsi0"].startswith("fixture-storage:0,import-from=local:import/Fedora-Cloud-Base-Generic-45-1.4")
+    assert create["ide2"] == "fixture-storage:cloudinit" and unquote(create["sshkeys"]) == KEY
+    assert create["ipconfig0"] == "ip=10.250.0.100/24,gw=10.250.0.1" and create["nameserver"] == "1.1.1.1 9.9.9.9"
     assert "cipassword" not in create and create["onboot"] == "0" and create["pool"] == "janus"
     # Tags follow the create: Proxmox checks them before the new VM is in the pool.
     assert "tags" not in create and "start" not in create
@@ -154,21 +165,21 @@ def test_an_installer_vm_boots_its_iso_and_the_pentest_vm_starts_unplugged():
     assert dash["boot"] == "order=ide2;scsi0" and "link_down" not in dash["net0"] and "sshkeys" not in dash
     kali = plan(profile_key="pentest", keys=None)
     assert kali["create"]["net0"].endswith(",link_down=1") and kali["isolated"] is True
-    assert kali["resize_disk"] is None and kali["create"]["scsi0"].startswith("local-lvm:32,")
+    assert kali["resize_disk"] is None and kali["create"]["scsi0"].startswith("fixture-storage:32,")
     with pytest.raises(VmProfileRefused):
         plan(profile_key="palo-alto")
 
 
-@pytest.mark.parametrize("address", ["10.77.0.20", "10.77.0.10", "10.77.0.150", "10.78.0.100", "not-an-ip"])
+@pytest.mark.parametrize("address", ["10.250.0.20", "10.250.0.10", "10.250.0.150", "10.78.0.100", "not-an-ip"])
 def test_a_vm_address_comes_only_from_the_vm_range(address):
     with pytest.raises(VmProfileRefused):
         plan(address=address)
 
 
 def test_the_first_free_vm_address_and_a_name_that_is_not_taken():
-    assert free_address({"10.77.0.10", "10.77.0.11"}) == "10.77.0.100"
-    assert free_address({"10.77.0.100", "10.77.0.101"}) == "10.77.0.102"
-    assert free_address({f"10.77.0.{host}" for host in range(100, 150)}) is None
+    assert free_address(PLACEMENT, {"10.250.0.10", "10.250.0.11"}) == "10.250.0.100"
+    assert free_address(PLACEMENT, {"10.250.0.100", "10.250.0.101"}) == "10.250.0.102"
+    assert free_address(PLACEMENT, {f"10.250.0.{host}" for host in range(100, 150)}) is None
     assert default_name("pentest", set(), 903) == "janus-pentest"
     assert default_name("pentest", {"janus-pentest"}, 903) == "janus-pentest-903"
 
@@ -192,7 +203,7 @@ def test_an_image_is_downloaded_once_with_proxmox_checking_the_pinned_sha256():
     assert path.endswith("/storage/local/download-url")
     assert form == {"content": "import", "filename": image.filename, "url": image.url, "checksum": image.sha256,
                     "checksum-algorithm": "sha256", "verify-certificates": "1"}
-    assert receipt["volume"] == image.volume and receipt["sha256"] == image.sha256
+    assert receipt["volume"] == image.volume("local") and receipt["sha256"] == image.sha256
 
 
 def test_a_compressed_iso_is_decompressed_by_proxmox_after_the_checksum():
@@ -205,7 +216,7 @@ def test_a_compressed_iso_is_decompressed_by_proxmox_after_the_checksum():
 
 def test_an_image_already_stored_is_not_downloaded_again():
     image = IMAGES["kali-2026.3-installer"]
-    fake = FakeNode(stored=[image.volume])
+    fake = FakeNode(stored=[image.volume("local")])
     receipt = service_for(fake).image_download("pve-a", "kali-2026.3-installer", sleep=no_sleep)
     assert receipt["ok"] is True and receipt["status"] == "unchanged" and fake.writes() == []
 
@@ -229,7 +240,7 @@ def test_only_a_catalogue_image_can_be_downloaded():
 
 
 def test_the_image_catalogue_read_says_which_images_are_stored():
-    fake = FakeNode(stored=[IMAGES["opnsense-26.7"].volume])
+    fake = FakeNode(stored=[IMAGES["opnsense-26.7"].volume("local")])
     data = service_for(fake).vm_profile_catalogue("pve-a")["data"]
     stored = {row["image"]: row["stored"] for row in data["images"]}
     assert stored == {"fedora-cloud-45": False, "ubuntu-26.04-cloud": False, "opnsense-26.7": True,
@@ -241,7 +252,7 @@ def test_the_image_catalogue_read_says_which_images_are_stored():
 # -- creating a profile VM ---------------------------------------------------------------------------------
 
 def test_a_cloud_vm_is_created_stopped_then_tagged_then_its_disk_grown_and_read_back():
-    fake = FakeNode(stored=[IMAGES["fedora-cloud-45"].volume])
+    fake = FakeNode(stored=[IMAGES["fedora-cloud-45"].volume("local")])
     frozen = plan()
     receipt = service_for(fake).vm_create_from_plan(frozen, sleep=no_sleep)
     assert (receipt["ok"], receipt["status"], receipt["verification_ok"]) == (True, "executed", True), receipt
@@ -258,11 +269,11 @@ def test_a_cloud_vm_is_created_stopped_then_tagged_then_its_disk_grown_and_read_
     assert resize == {"disk": "scsi0", "size": "40G"}
     config = fake.vms[900]["config"]
     assert config["tags"] == "janus-ai-server;janus-vm" and "size=40G" in config["scsi0"]
-    assert receipt["type"] == "qemu" and receipt["name"] == "janus-ai-server" and receipt["address"] == "10.77.0.100"
+    assert receipt["type"] == "qemu" and receipt["name"] == "janus-ai-server" and receipt["address"] == "10.250.0.100"
 
 
 def test_an_installer_vm_is_created_and_tagged_without_a_resize():
-    fake = FakeNode(stored=[IMAGES["opnsense-26.7"].volume])
+    fake = FakeNode(stored=[IMAGES["opnsense-26.7"].volume("local")])
     receipt = service_for(fake).vm_create_from_plan(plan(profile_key="network-dash", keys=None), sleep=no_sleep)
     assert receipt["ok"] is True and receipt["status"] == "executed", receipt
     assert [path for _, path in fake.writes()] == ["/api2/json/nodes/pve-a/qemu",
@@ -277,19 +288,19 @@ def test_a_vm_needs_its_image_stored_first():
 
 
 def test_a_used_vmid_or_address_is_never_overwritten():
-    fake = FakeNode(stored=[IMAGES["fedora-cloud-45"].volume])
+    fake = FakeNode(stored=[IMAGES["fedora-cloud-45"].volume("local")])
     fake.vms[900] = {"name": "someone-else", "config": {}}
     receipt = service_for(fake).vm_create_from_plan(plan(), sleep=no_sleep)
     assert receipt["ok"] is False and receipt["status"] == "conflict" and fake.writes() == []
-    taken = FakeNode(stored=[IMAGES["fedora-cloud-45"].volume])
-    taken.vms[905] = {"name": "other", "config": {"ipconfig0": "ip=10.77.0.100/24,gw=10.77.0.1"}}
+    taken = FakeNode(stored=[IMAGES["fedora-cloud-45"].volume("local")])
+    taken.vms[905] = {"name": "other", "config": {"ipconfig0": "ip=10.250.0.100/24,gw=10.250.0.1"}}
     receipt = service_for(taken).vm_create_from_plan(plan(), sleep=no_sleep)
     assert receipt["ok"] is False and receipt["status"] == "conflict" and taken.writes() == []
-    assert "10.77.0.100" in receipt["error"]
+    assert "10.250.0.100" in receipt["error"]
 
 
 def test_a_tag_refusal_leaves_the_untagged_vm_and_says_so():
-    fake = FakeNode(stored=[IMAGES["fedora-cloud-45"].volume], refuse_tags=True)
+    fake = FakeNode(stored=[IMAGES["fedora-cloud-45"].volume("local")], refuse_tags=True)
     receipt = service_for(fake).vm_create_from_plan(plan(), sleep=no_sleep)
     assert receipt["ok"] is False and receipt["status"] == "failed"
     assert "VM 900 was created" in receipt["error"] and "not tagged" in receipt["error"]
@@ -297,7 +308,7 @@ def test_a_tag_refusal_leaves_the_untagged_vm_and_says_so():
 
 
 def test_a_failed_resize_leaves_a_working_vm_with_its_image_size_and_says_so():
-    fake = FakeNode(stored=[IMAGES["fedora-cloud-45"].volume], resize_status="no space left")
+    fake = FakeNode(stored=[IMAGES["fedora-cloud-45"].volume("local")], resize_status="no space left")
     receipt = service_for(fake).vm_create_from_plan(plan(), sleep=no_sleep)
     assert receipt["ok"] is False and receipt["status"] == "failed"
     assert "VM 900 was created and tagged" in receipt["error"] and "no space left" in receipt["error"]
@@ -317,7 +328,7 @@ def test_a_refused_create_names_the_parameters_proxmox_refused():
                                       request=request)
             return super().__call__(request)
 
-    fake = Refusing(stored=[IMAGES["fedora-cloud-45"].volume])
+    fake = Refusing(stored=[IMAGES["fedora-cloud-45"].volume("local")])
     receipt = service_for(fake).vm_create_from_plan(plan(), sleep=no_sleep)
     assert receipt["ok"] is False and receipt["status"] == "failed" and 900 not in fake.vms
     assert "Parameter verification failed" in receipt["error"]
@@ -328,7 +339,7 @@ def test_a_refused_create_names_the_parameters_proxmox_refused():
 def test_a_plan_that_was_not_built_from_a_profile_is_refused():
     frozen = plan()
     tampered = {**frozen, "create": {**frozen["create"], "args": "-device x"}}
-    fake = FakeNode(stored=[IMAGES["fedora-cloud-45"].volume])
+    fake = FakeNode(stored=[IMAGES["fedora-cloud-45"].volume("local")])
     with pytest.raises(ValueError, match="frozen plan"):
         service_for(fake).vm_create_from_plan(tampered, sleep=no_sleep)
     assert fake.writes() == []

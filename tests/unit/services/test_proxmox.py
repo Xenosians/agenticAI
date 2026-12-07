@@ -25,7 +25,7 @@ def test_cluster_nodes_guests_storage_and_tasks_use_fixed_lua_gated_requests():
         "/api2/json/nodes": [{"node": "pve-a", "status": "online", "maxcpu": 8, "cpu": 0.2}],
         "/api2/json/cluster/resources": [{"type": "qemu", "vmid": 101, "node": "pve-a",
                                           "name": "router-lab", "status": "running", "mem": 512}],
-        "/api2/json/nodes/pve-a/storage": [{"storage": "local-lvm", "type": "lvmthin",
+        "/api2/json/nodes/pve-a/storage": [{"storage": "fixture-storage", "type": "lvmthin",
                                              "active": 1, "used": 128, "total": 1024}],
         "/api2/json/nodes/pve-a/tasks": [{"upid": "UPID:pve-a:1:task", "type": "qmstart",
                                            "status": "OK", "starttime": 100, "endtime": 101}],

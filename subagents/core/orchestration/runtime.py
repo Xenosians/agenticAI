@@ -820,6 +820,30 @@ class AgentRuntime:
                 }
             )
 
+        # A persisted workflow contains several user-requested operations, but
+        # this specialist is responsible for exactly one reviewed step. Only
+        # the typed step built by Orchestrator from the validated contract is
+        # accepted here; free-form router instructions and caller dictionaries
+        # cannot supply this scope.
+        from agent.requested_workflow import RequestedWorkflowStep
+        reviewed_step = task.context.get("requested_workflow_step") if isinstance(task.context, dict) else None
+        if isinstance(reviewed_step, RequestedWorkflowStep):
+            step_context = {
+                "step_id": reviewed_step.id,
+                "capability": reviewed_step.capability,
+                "grounded_arguments": reviewed_step.grounded_arguments,
+            }
+            messages.append({
+                "role": "system" if selected_connection is not None else "user",
+                "content": (
+                    "EXACT USER-REVIEWED WORKFLOW STEP FOR THIS SPECIALIST:\n"
+                    "The original user request may describe multiple workflow steps. Handle only the one step "
+                    "below and return one call for its capability. These values define requested scope only; "
+                    "SemanticGuard, ToolGateway policy, grounding and approval remain required.\n"
+                    + json.dumps(step_context, ensure_ascii=False, sort_keys=True)
+                ),
+            })
+
         from agent.onboarding import VerifiedAccountEvidence, ticket_continuation_message
         evidence = task.context.get("verified_account") if isinstance(task.context, dict) else None
         intent = task.semantic_intent

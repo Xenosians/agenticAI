@@ -1,7 +1,7 @@
 """Every local model kept on Proxmox (owner, 2 Dec 2026: "besides outbound model, move all current and or future
 model on proxmox if they're not there yet"; "Keep the ones the laptop serves as a checked cache").
 
-The store is the S3 bucket on janus-data (Garage). Files are stored by content (``blobs/sha256/<hash>``), so an
+The store is the S3 bucket on fixture-store-guest (Garage). Files are stored by content (``blobs/sha256/<hash>``), so an
 object is never overwritten with other content; each model has a manifest (``models/<name>/manifest.json``) naming
 every file's size and SHA-256, and every manifest version is kept (``models/<name>/history/``) before the current
 one is replaced. The store only adds: nothing is deleted or overwritten, on either side. A weight file on the
@@ -31,7 +31,7 @@ def sha(data: bytes) -> str:
 
 
 def blob(data: bytes) -> str:
-    return f"/janus-models/blobs/sha256/{sha(data)}"
+    return f"/fixture-models/blobs/sha256/{sha(data)}"
 
 
 def test_the_signer_reproduces_aws_published_get_object_signature():
@@ -84,7 +84,7 @@ class FakeS3:
         contents = "".join(f"<Contents><Key>{key}</Key><Size>1</Size></Contents>" for key in page)
         token = f"<NextContinuationToken>{start + self.page_size}</NextContinuationToken>" if more else ""
         body = (f'<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/'
-                f'2006-03-01/"><Name>janus-models</Name><Prefix>{prefix}</Prefix><KeyCount>{len(page)}</KeyCount>'
+                f'2006-03-01/"><Name>fixture-models</Name><Prefix>{prefix}</Prefix><KeyCount>{len(page)}</KeyCount>'
                 f'<IsTruncated>{"true" if more else "false"}</IsTruncated>{contents}{token}</ListBucketResult>')
         return httpx.Response(200, content=body.encode(), headers={"content-type": "application/xml"})
 
@@ -111,10 +111,10 @@ class FakeS3:
         return [path for method, path in self.requests if method == "PUT"]
 
     def history(self, name: str) -> list[str]:
-        return sorted(key for key in self.objects if key.startswith(f"/janus-models/models/{name}/history/"))
+        return sorted(key for key in self.objects if key.startswith(f"/fixture-models/models/{name}/history/"))
 
 
-CONFIG = StoreConfig(endpoint="https://janus-data.example.ts.net", bucket="janus-models", region="garage",
+CONFIG = StoreConfig(endpoint="https://fixture-store-guest.example.ts.net", bucket="fixture-models", region="garage",
                      access_key="GK0123456789abcdef01234567", secret_key="s" * 64)
 
 
@@ -131,7 +131,7 @@ def model_folder(root: Path, name: str, files: dict[str, bytes]) -> Path:
 
 
 def current(fake: FakeS3, name: str) -> dict:
-    return json.loads(fake.objects[f"/janus-models/models/{name}/manifest.json"])
+    return json.loads(fake.objects[f"/fixture-models/models/{name}/manifest.json"])
 
 
 def test_a_model_folder_is_stored_by_content_with_its_manifest_written_last(tmp_path):
@@ -148,7 +148,7 @@ def test_a_model_folder_is_stored_by_content_with_its_manifest_written_last(tmp_
     # Every manifest version is kept; the current one goes last, so a folder without it is not stored.
     history = fake.history("Qwen3-0.6B")
     assert len(history) == 1 and json.loads(fake.objects[history[0]])["files"] == manifest["files"]
-    assert fake.puts()[-2:] == [history[0], "/janus-models/models/Qwen3-0.6B/manifest.json"]
+    assert fake.puts()[-2:] == [history[0], "/fixture-models/models/Qwen3-0.6B/manifest.json"]
 
 
 def test_identical_files_of_two_models_are_stored_once(tmp_path):
@@ -230,12 +230,12 @@ def test_an_interrupted_earlier_version_is_never_overwritten(tmp_path):
     s3 = store(fake)
     s3.put_model(folder)
     # A run that wrote history/000002 and stopped before the current manifest.
-    fake.objects["/janus-models/models/Qwen3-0.6B/history/000002.json"] = b'{"interrupted": true}'
+    fake.objects["/fixture-models/models/Qwen3-0.6B/history/000002.json"] = b'{"interrupted": true}'
     (folder / "config.json").write_bytes(b'{"a": 1}')
     s3.put_model(folder)
-    assert fake.objects["/janus-models/models/Qwen3-0.6B/history/000002.json"] == b'{"interrupted": true}'
+    assert fake.objects["/fixture-models/models/Qwen3-0.6B/history/000002.json"] == b'{"interrupted": true}'
     assert current(fake, "Qwen3-0.6B")["version"] == 3 and fake.overwritten == [
-        "/janus-models/models/Qwen3-0.6B/manifest.json"]
+        "/fixture-models/models/Qwen3-0.6B/manifest.json"]
 
 
 def test_verify_reads_every_blob_back_and_compares_the_hashes(tmp_path):
@@ -400,7 +400,7 @@ def test_sync_stops_starting_files_after_its_time_budget_and_the_next_pass_conti
     report = sync_models(store(fake), folders, between=lambda: None, budget_seconds=10,
                          clock=lambda: next(ticks))
     assert report["incomplete"] is True and report["uploaded"] == []
-    assert blob(b"1") in fake.objects and "/janus-models/models/A/manifest.json" not in fake.objects
+    assert blob(b"1") in fake.objects and "/fixture-models/models/A/manifest.json" not in fake.objects
     report = sync_models(store(fake), folders, between=lambda: None, budget_seconds=10)
     assert (report["incomplete"], report["uploaded"]) == (False, ["A"])
     assert fake.puts().count(blob(b"1")) == 1           # what the first pass sent is not sent again
@@ -425,10 +425,10 @@ def test_sync_stops_when_the_machine_is_needed_and_a_half_sent_folder_stays_unst
 
     with pytest.raises(Needed):
         sync_models(store(fake), {"A": models / "A", "B": models / "B"}, between=between)
-    assert "/janus-models/models/A/manifest.json" in fake.objects
+    assert "/fixture-models/models/A/manifest.json" in fake.objects
     # B's first file went up, but without its manifest B does not count as stored.
     assert blob(b"2") in fake.objects
-    assert "/janus-models/models/B/manifest.json" not in fake.objects
+    assert "/fixture-models/models/B/manifest.json" not in fake.objects
     assert store(fake).stored(models / "B") is False
 
 
@@ -503,12 +503,12 @@ def test_the_hash_cache_survives_another_process_writing_at_the_same_time(tmp_pa
 
 
 def test_the_store_file_is_private_and_names_a_tailnet_https_endpoint(tmp_path):
-    path = tmp_path / "janus-data.json"
-    path.write_text(json.dumps({"endpoint": "https://janus-data.taila64401.ts.net", "bucket": "janus-models",
+    path = tmp_path / "fixture-store-guest.json"
+    path.write_text(json.dumps({"endpoint": "https://fixture-store-guest.taila64401.ts.net", "bucket": "fixture-models",
                                 "region": "garage", "access_key": "GK0123456789abcdef01234567",
                                 "secret_key": "s" * 64}), encoding="utf-8")
     path.chmod(0o600)
-    assert load_store_config(path).bucket == "janus-models"
+    assert load_store_config(path).bucket == "fixture-models"
     path.chmod(0o644)
     assert load_store_config(path) is None                    # readable by others: refused
     path.chmod(0o600)
@@ -548,7 +548,7 @@ def test_the_store_lists_the_models_it_holds_from_their_current_manifests(tmp_pa
     # Kept manifest versions and content blobs are not models.
     assert all("history" not in name and not name.startswith("blobs") for name in names)
     # Every listing request is signed and names the models prefix only.
-    lists = [path for method, path in fake.requests if method == "GET" and path == "/janus-models"]
+    lists = [path for method, path in fake.requests if method == "GET" and path == "/fixture-models"]
     assert lists
 
 

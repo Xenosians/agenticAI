@@ -14,14 +14,14 @@ AGENT = AgentDefinition(
     max_steps=3,
     system_prompt="",
 )
-REQUEST = "Read current status for VMID 990 on node hummingbird."
+REQUEST = "Read current status for VMID 990 on node fixture-node."
 
 
 def intent(user=REQUEST, vmid="990"):
     parsed = parse_semantic_intent({
         "summary": user, "effect": "read",
         "allowed_tools": ["proxmox_guest_status"],
-        "allowed_arguments": {"node": ["hummingbird"], "vmid": [vmid]},
+        "allowed_arguments": {"node": ["fixture-node"], "vmid": [vmid]},
         "forbidden_tools": [], "forbidden_arguments": {},
         "max_tool_calls": 1, "clarification_required": False,
     }, agent=AGENT, user_request=user)
@@ -31,40 +31,40 @@ def intent(user=REQUEST, vmid="990"):
 
 def test_an_integer_vmid_named_in_the_request_is_grounded():
     valid, error = validate_grounded_arguments(
-        user_input=REQUEST, arguments={"node": "hummingbird", "vmid": 990}, grounded_arguments=["node", "vmid"])
+        user_input=REQUEST, arguments={"node": "fixture-node", "vmid": 990}, grounded_arguments=["node", "vmid"])
     assert (valid, error) == (True, None)
 
 
 def test_an_integer_vmid_absent_from_the_request_is_refused():
     valid, error = validate_grounded_arguments(
-        user_input=REQUEST, arguments={"node": "hummingbird", "vmid": 99}, grounded_arguments=["node", "vmid"])
+        user_input=REQUEST, arguments={"node": "fixture-node", "vmid": 99}, grounded_arguments=["node", "vmid"])
     assert valid is False and "99" in str(error)
     valid, _ = validate_grounded_arguments(
-        user_input="Read current status for VMID 9900 on node hummingbird.",
-        arguments={"node": "hummingbird", "vmid": 990}, grounded_arguments=["node", "vmid"])
+        user_input="Read current status for VMID 9900 on node fixture-node.",
+        arguments={"node": "fixture-node", "vmid": 990}, grounded_arguments=["node", "vmid"])
     assert valid is False
 
 
 def test_a_boolean_is_not_an_integer_target():
     valid, _ = validate_grounded_arguments(
-        user_input="Read VMID 1 on node hummingbird.",
-        arguments={"node": "hummingbird", "vmid": True}, grounded_arguments=["node", "vmid"])
+        user_input="Read VMID 1 on node fixture-node.",
+        arguments={"node": "fixture-node", "vmid": True}, grounded_arguments=["node", "vmid"])
     assert valid is False
 
 
 def test_semantic_guard_accepts_the_bound_integer_vmid_and_refuses_another():
     guard = SemanticGuard()
     allowed = guard.evaluate(agent=AGENT, intent=intent(), tool_name="proxmox_guest_status",
-                             arguments={"node": "hummingbird", "vmid": 990})
+                             arguments={"node": "fixture-node", "vmid": 990})
     assert allowed.allowed, allowed.decision_code
     refused = guard.evaluate(agent=AGENT, intent=intent(), tool_name="proxmox_guest_status",
-                             arguments={"node": "hummingbird", "vmid": 991})
+                             arguments={"node": "fixture-node", "vmid": 991})
     assert not refused.allowed
 
 
 def test_binding_restores_the_bound_vmid_as_the_tool_integer():
     result = bind_authoritative_grounded_arguments(
-        intent=intent(), tool_name="proxmox_guest_status", arguments={"node": "hummingbird", "vmid": "990"})
+        intent=intent(), tool_name="proxmox_guest_status", arguments={"node": "fixture-node", "vmid": "990"})
     assert result.arguments["vmid"] == 990
     assert type(result.arguments["vmid"]) is int
     tool = get_tool("proxmox_guest_status")

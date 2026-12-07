@@ -249,7 +249,7 @@ def test_a_changed_host_key_is_reported_as_such_and_stops_waiting_at_once(tmp_pa
 
 def test_an_unanswering_vm_is_still_reported_as_not_answering(tmp_path):
     ledger = AutomationLedger(tmp_path / "automation")
-    vm = Refusing("ssh: connect to host 10.77.0.101 port 22: Connection timed out")
+    vm = Refusing("ssh: connect to host 10.250.0.101 port 22: Connection timed out")
     ci = CiRunner(tmp_path / "ci", vmid=CI_VMID, repositories=[AI], leases=Leases(), ledger=ledger,
                   head=lambda name: SHA, remote=vm, sleep=lambda seconds: None)
     [result] = ci.run_pending()
@@ -258,7 +258,7 @@ def test_an_unanswering_vm_is_still_reported_as_not_answering(tmp_path):
 
 def test_a_refused_login_is_reported_as_refused(tmp_path):
     ledger = AutomationLedger(tmp_path / "automation")
-    vm = Refusing("ubuntu@10.77.0.101: Permission denied (publickey).")
+    vm = Refusing("ubuntu@10.250.0.101: Permission denied (publickey).")
     ci = CiRunner(tmp_path / "ci", vmid=CI_VMID, repositories=[AI], leases=Leases(), ledger=ledger,
                   head=lambda name: SHA, remote=vm, sleep=lambda seconds: None)
     [result] = ci.run_pending()

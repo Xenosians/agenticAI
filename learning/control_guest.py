@@ -1,17 +1,4 @@
-"""The ``janus-control`` Proxmox container (owner decision 26 November 2026).
-
-"a dedicated janus-control Ubuntu LXC, 2 cores, 2 GiB RAM, 16 GiB disk" on ``hummingbird``. It runs
-the learning control plane — the durable job store, the memory and the authenticated WebSocket hub —
-while GPU training and inference stay on the owner's machine. Like ``janus-trainer`` it reaches the
-internet through the ``janusnat`` SDN zone and is reached over the tailnet as ``tag:janus-control``.
-
-An unprivileged container has no ``/dev/net/tun``, so Tailscale runs in userspace. The daemon binds
-loopback and ``tailscale serve`` publishes it on the guest's HTTPS tailnet name; the host kernel never
-holds the tailnet address.
-
-This module only builds requests and the first-boot script. The live steps run through the governed
-Proxmox service with the owner's approval and are read back.
-"""
+"""Build a control-plane guest request from explicit deployment-local placement."""
 from __future__ import annotations
 
 import hashlib
@@ -21,13 +8,7 @@ import shlex
 import shutil
 from pathlib import Path
 
-CONTROL_PROFILE = {"hostname": "janus-control", "cores": 2, "memory_mib": 2048, "swap_mib": 1024,
-                   "disk_gib": 16, "storage": "local-lvm"}
-CONTROL_TAG = "tag:janus-control"
-CONTROL_TAGS = "janus-control"
-CONTROL_POOL = "janus"
-CONTROL_HOST = 11                                    # .11 of the NAT subnet; the gateway is .1
-NAMESERVERS = "1.1.1.1 9.9.9.9"                      # not the host's: it may resolve through its own tailnet
+from learning.guest_profiles import GuestProfile, get_guest_profile
 SERVICE_ROOT = "/opt/janus/control-plane"
 DATABASE = "/var/lib/janus/jobs.sqlite3"
 TOKENS = "/etc/janus/worker-tokens.json"
@@ -82,33 +63,36 @@ def _subnet(cidr: str) -> ipaddress.IPv4Network:
     return network
 
 
-def control_address(cidr: str) -> tuple[str, str]:
-    """The control plane's fixed address (with its prefix) and the gateway the NAT zone provides."""
+def control_address(cidr: str, *, profile: GuestProfile | None = None) -> tuple[str, str]:
+    """The configured control-plane address (with its prefix) and the NAT gateway."""
     hosts = list(_subnet(cidr).hosts())
-    return f"{hosts[CONTROL_HOST - 1]}/24", str(hosts[0])
+    host_number = get_guest_profile("control", profile).address_host
+    return f"{hosts[host_number - 1]}/24", str(hosts[0])
 
 
-def container_arguments(*, template: str, public_key: str, vnet: str, cidr: str) -> dict:
-    """Keyword arguments of ``ProxmoxService.guest_create_lxc`` for the approved control container."""
+def container_arguments(*, template: str, public_key: str, vnet: str, cidr: str,
+                        profile: GuestProfile | None = None) -> dict:
+    """Keyword arguments of ``ProxmoxService.guest_create_lxc`` for the configured control plane."""
     if not PUBLIC_KEY.match(public_key or ""):
         raise ControlGuestError("only an OpenSSH public key line is sent to Proxmox")
     if not NAME.match(vnet):
         raise ControlGuestError("the VNet name is 2-8 lowercase letters and digits")
     if not UBUNTU_TEMPLATE.match(template or ""):
         raise ControlGuestError("the control plane uses an Ubuntu standard template from the node's storage")
-    profile = CONTROL_PROFILE
-    address, gateway = control_address(cidr)
-    return {"hostname": profile["hostname"], "template": template, "cores": profile["cores"],
-            "memory_mib": profile["memory_mib"], "swap_mib": profile["swap_mib"], "disk_gib": profile["disk_gib"],
-            "storage": profile["storage"], "pool": CONTROL_POOL,
-            "description": "Janus learning control plane (owner decision 26 Nov 2026); removable any time",
-            "net0": f"name=eth0,bridge={vnet},ip={address},gw={gateway},firewall=1", "nameserver": NAMESERVERS,
+    profile = get_guest_profile("control", profile)
+    address, gateway = control_address(cidr, profile=profile)
+    return {"hostname": profile.hostname, "template": template, "cores": profile.cores,
+            "memory_mib": profile.memory_mib, "swap_mib": profile.swap_mib, "disk_gib": profile.disk_gib,
+            "storage": profile.storage, "pool": profile.pool,
+            "description": "Janus learning control plane; removable any time",
+            "net0": f"name=eth0,bridge={vnet},ip={address},gw={gateway},firewall=1",
+            "nameserver": " ".join(profile.nameservers),
             "ssh_public_keys": public_key, "nesting": True,
             # A root shell on the console until first boot is done; guest_set_options(console_mode="tty") ends it.
             "console_mode": "shell", "on_boot": True}
 
 
-def bootstrap_script(*, auth_key_file: str) -> str:
+def bootstrap_script(*, auth_key_file: str, profile: GuestProfile | None = None) -> str:
     """First boot inside the container: tailnet enrolment, Python, the janus service account and directories.
 
     The one-time auth key arrives as a file and is deleted after ``tailscale up``; nothing echoes it.
@@ -116,6 +100,7 @@ def bootstrap_script(*, auth_key_file: str) -> str:
     if not PATH.fullmatch(auth_key_file or "") or ".." in auth_key_file:
         raise ControlGuestError("the auth key file is one absolute path")
     key = shlex.quote(auth_key_file)
+    profile = get_guest_profile("control", profile)
     return "\n".join([
         "#!/bin/sh",
         "set -eu",
@@ -132,7 +117,7 @@ def bootstrap_script(*, auth_key_file: str) -> str:
         "else echo 'FLAGS=\"--tun=userspace-networking\"' >> /etc/default/tailscaled; fi",
         "systemctl enable tailscaled",
         "systemctl restart tailscaled",
-        f"tailscale up --auth-key=file:{auth_key_file} --advertise-tags={CONTROL_TAG} --hostname=janus-control",
+        f"tailscale up --auth-key=file:{auth_key_file} --advertise-tags={profile.tag} --hostname={profile.hostname}",
         f"rm -f {key}",
         "id janus >/dev/null 2>&1 || useradd --system --create-home --home-dir /var/lib/janus "
         "--shell /usr/sbin/nologin janus",
@@ -178,6 +163,5 @@ def service_unit(*, service_root: str = SERVICE_ROOT, database: str = DATABASE, 
     ]) + "\n"
 
 
-__all__ = ["CONTROL_PROFILE", "CONTROL_TAG", "CONTROL_TAGS", "CONTROL_POOL", "CONTROL_HOST",
-           "ControlGuestError", "bootstrap_script", "build_control_package", "container_arguments",
+__all__ = ["ControlGuestError", "bootstrap_script", "build_control_package", "container_arguments",
            "control_address", "package_digest", "service_unit"]

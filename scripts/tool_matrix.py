@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -46,10 +47,45 @@ from scripts.cross_repo_acceptance import (  # noqa: E402
 
 RUN = datetime.now(timezone.utc).strftime("%m%d%H%M")
 PROJECT = os.environ.get("ACCEPTANCE_JIRA_PROJECT_KEY", "SUP")
+TAILNET_TARGETS = Path.home() / ".config" / "janus-live" / "tool-matrix.json"
+
+
+def load_tailnet_targets(path: Path = TAILNET_TARGETS) -> dict[str, str] | None:
+    """Load machine-specific live-matrix targets from an owner-local, private file."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        info = path.stat()
+        if info.st_size > 4096:
+            raise ValueError("live tool-matrix profile is too large")
+        if os.name != "nt" and info.st_mode & 0o077:
+            raise ValueError("live tool-matrix profile must be owner-only (mode 0600)")
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError("live tool-matrix profile is unreadable or malformed") from error
+    fields = {"lab_tag", "trainer_tag", "router", "dns_ip"}
+    if type(value) is not dict or set(value) != fields or any(type(value[key]) is not str for key in fields):
+        raise ValueError("live tool-matrix profile must contain lab_tag, trainer_tag, router, and dns_ip")
+    tag = re.compile(r"tag:[a-z][a-z0-9-]{0,62}")
+    hostname = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
+    if not tag.fullmatch(value["lab_tag"]) or not tag.fullmatch(value["trainer_tag"]):
+        raise ValueError("live tool-matrix profile tags are invalid")
+    if not hostname.fullmatch(value["router"]):
+        raise ValueError("live tool-matrix profile router name is invalid")
+    try:
+        address = ipaddress.ip_address(value["dns_ip"])
+    except ValueError as error:
+        raise ValueError("live tool-matrix profile DNS address is invalid") from error
+    if not address.is_private or address.is_multicast or address.is_unspecified:
+        raise ValueError("live tool-matrix profile DNS address must be a private unicast address")
+    return value
 
 # (id, tool, prompt, approve, expected_terminal_after)
 # approve=None for reads; True to approve the proposal; "reject" to reject it.
-def build_cases(run: str, project: str, pool: str | None = None) -> list[tuple[str, str, str, object]]:
+def build_cases(run: str, project: str, pool: str | None = None,
+                tailnet: dict[str, str] | None = None) -> list[tuple[str, str, str, object]]:
     """Keep fixture identities stable when resuming the same evidence run.
 
     ``pool`` is the lab pool a new guest is asked for (the token's VM.Allocate is granted on
@@ -57,6 +93,8 @@ def build_cases(run: str, project: str, pool: str | None = None) -> list[tuple[s
     owner names no pool, exactly as the product allows.
     """
     in_pool = f" in pool {pool}" if pool else ""
+    tailnet = tailnet or {"lab_tag": "{tailnet_lab_tag}", "trainer_tag": "{tailnet_trainer_tag}",
+                          "router": "{tailnet_router}", "dns_ip": "{tailnet_dns_ip}"}
     return [
         # --- workspace / developer (reads) ---
         ("workspace-list", "workspace_list", "List the files at the root of the mvp repository.", None),
@@ -71,7 +109,7 @@ def build_cases(run: str, project: str, pool: str | None = None) -> list[tuple[s
         # --- local CLI agent (owner machine only; refuses with not_configured elsewhere) ---
         ("cli-lookup", "cli_lookup", "Which installed program can query JSON?", None),
         ("cli-usage", "cli_usage", "Show the usage text of jq.", None),
-        ("cli-run", "cli_run", 'Use jq to get the name field from {"name": "matrix"}.', "auto"),
+        ("cli-run", "cli_run", 'Use jq to get the name field from {{"name": "matrix"}}.', "auto"),
         ("git-status", "workspace_git_status", "What's the current Git status of mvp?", None),
         ("git-branches", "workspace_git_branches", "Which local Git branches exist in mvp?", None),
         ("git-log", "workspace_git_log", "Show me recent mvp Git commits.", None),
@@ -177,19 +215,19 @@ def build_cases(run: str, project: str, pool: str | None = None) -> list[tuple[s
         # Governed tailnet policy change (D2): one harmless grant is added and removed again in the
         # same run, so the policy file ends exactly as found (the removal types the grant).
         ("network-tailnet-grant-add", "network_tailnet_grant_add",
-         "Add a tailnet grant so tag:janus-lab can reach tag:janus-lab on port 22.", True),
+         f"Add a tailnet grant so {tailnet['lab_tag']} can reach {tailnet['lab_tag']} on port 22.", True),
         ("network-tailnet-grant-remove", "network_tailnet_grant_remove",
-         "Remove the tailnet grant that lets tag:janus-lab reach tag:janus-lab on port 22.", True),
+         f"Remove the tailnet grant that lets {tailnet['lab_tag']} reach {tailnet['lab_tag']} on port 22.", True),
         # Governed device, DNS and key changes (owner decision 20 Nov 2026, item 1), each undone in the same
-        # run so the tailnet ends as found: the lab router's tags gain tag:janus-trainer and return to
-        # tag:janus-lab; split DNS for a matrix-only domain is added and removed; the key-revoke and
+        # run so the tailnet ends as found: the configured router's tags change and are restored; split
+        # DNS for a matrix-only domain is added and removed; the key-revoke and
         # device-remove cases act only on the enrolment key and device the run itself made ({tailnet_*}).
         ("network-tailnet-device-set", "network_tailnet_device_set",
-         "Set the tags of tailnet device janus-router-lab to tag:janus-lab and tag:janus-trainer.", True),
+         f"Set the tags of tailnet device {tailnet['router']} to {tailnet['lab_tag']} and {tailnet['trainer_tag']}.", True),
         ("network-tailnet-device-restore", "network_tailnet_device_set",
-         "Set the tags of tailnet device janus-router-lab to tag:janus-lab.", True),
+         f"Set the tags of tailnet device {tailnet['router']} to {tailnet['lab_tag']}.", True),
         ("network-tailnet-dns-set", "network_tailnet_dns_set",
-         "Send matrix{run}.internal lookups on the tailnet to 10.77.0.1 with split DNS.", True),
+         f"Send matrix{{run}}.internal lookups on the tailnet to {tailnet['dns_ip']} with split DNS.", True),
         ("network-tailnet-dns-restore", "network_tailnet_dns_set",
          "Remove the split DNS for matrix{run}.internal from the tailnet.", True),
         ("network-tailnet-key-revoke", "network_tailnet_key_revoke",
@@ -390,22 +428,25 @@ def discover_fixtures(context: dict, mint_keys: bool = True) -> None:
                         break
     # --- tailnet fixtures ---
     # The key-revoke case revokes only a key this run minted: one unused, single-use, ephemeral
-    # enrolment key for tag:janus-lab that expires in 30 minutes anyway. No device ever joins with it.
+    # enrolment key for the configured lab tag that expires in 30 minutes anyway. No device joins with it.
     # The device-remove case runs only on a disposable device an operator names in
     # ACCEPTANCE_TAILNET_DEVICE; without one it is skipped, never pointed at a real machine.
     if "tailnet_matrix_key" not in context:
-        context.update(mint_tailnet_matrix_key() if mint_keys else {"tailnet_matrix_key": PROPOSAL_ONLY_KEY_ID})
+        context.update(mint_tailnet_matrix_key(context.get("tailnet_lab_tag")) if mint_keys
+                       else {"tailnet_matrix_key": PROPOSAL_ONLY_KEY_ID})
     device = os.environ.get("ACCEPTANCE_TAILNET_DEVICE")
     if device and "tailnet_matrix_device" not in context:
         context["tailnet_matrix_device"] = device
 
 
-def mint_tailnet_matrix_key() -> dict:
+def mint_tailnet_matrix_key(tag: str | None = None) -> dict:
     """One disposable enrolment key through Janus's own service (its id only; the key is discarded).
 
     The matrix is its own process: it reads the Tailscale client the running AI uses from the backend's
     .env (the file the stack loads), never from this shell's environment.
     """
+    if not tag or not re.fullmatch(r"tag:[a-z][a-z0-9-]{0,62}", tag):
+        return {}
     try:
         from config.settings import Settings
         from services.tailnet import build_tailnet_service
@@ -420,7 +461,7 @@ def mint_tailnet_matrix_key() -> dict:
     if service is None:
         return {}
     try:
-        key = service.create_enrolment_key(tag="tag:janus-lab", description=f"Janus matrix {RUN}",
+        key = service.create_enrolment_key(tag=tag, description=f"Janus matrix {RUN}",
                                            expiry_seconds=1800)
     except Exception:  # noqa: BLE001 - a missing fixture skips its case; it never fails the run
         return {}
@@ -591,7 +632,12 @@ def profile_request(args) -> dict | None:
 VERDICTS = ("pass", "fail", "plan_limited", "not_configured", "fixture_absent", "blocked", "skipped")
 
 # A refusal before the approval card because the named target does not exist.
-_ABSENT_TARGET = re.compile(r"\b(?:was not found|not found or is not accessible|does not exist)\b", re.IGNORECASE)
+_ABSENT_TARGET = re.compile(
+    r"\b(?:was not found|not found or is not accessible|does not exist|"
+    r"requires at least one staged change|there is no (?:grant|key)\b|"
+    r"already has that setting; nothing would change|already has that setting)\b",
+    re.IGNORECASE,
+)
 
 
 def environment_fixtures() -> dict:
@@ -809,20 +855,25 @@ def main() -> int:
     try:
         if args.only == []:
             raise ValueError("--only needs at least one case identity")
-        select_matrix_cases(shape(build_cases(RUN, PROJECT)), args.only or [])
+        tailnet_targets = load_tailnet_targets()
+        select_matrix_cases(shape(build_cases(RUN, PROJECT, tailnet=tailnet_targets)), args.only or [])
         requested_profile = profile_request(args)
     except ValueError as exc:
         parser.error(str(exc))
 
     identity = source_identity()
     execution_context = {"backend_url": args.backend_url.rstrip("/"), "login_env": str(args.login_env.resolve())}
+    if tailnet_targets is not None:
+        execution_context["tailnet_targets_sha256"] = hashlib.sha256(
+            json.dumps(tailnet_targets, sort_keys=True).encode()).hexdigest()
     if requested_profile is not None:
         execution_context["inference_profile"] = requested_profile
     report = load_matrix_report(args.report, resume=args.resume, identity=identity, run=RUN, project=PROJECT,
                                 execution_context=execution_context)
     RUN = report["run"]
     selected = select_matrix_cases(
-        shape(build_cases(RUN, PROJECT, os.environ.get("ACCEPTANCE_PROXMOX_POOL") or None)), args.only or [])
+        shape(build_cases(RUN, PROJECT, os.environ.get("ACCEPTANCE_PROXMOX_POOL") or None, tailnet_targets)),
+        args.only or [])
     if args.proposals_only:
         report.setdefault("mode", "proposals_only")
     args.report.parent.mkdir(parents=True, exist_ok=True)
@@ -841,6 +892,9 @@ def main() -> int:
     for key, value in environment_fixtures().items():
         if value and key not in context:
             context[key] = value
+    if tailnet_targets is not None:
+        for key, value in tailnet_targets.items():
+            context.setdefault(f"tailnet_{key}", value)
     # Notifications go to the signed-in lab user, a registered application user.
     context.setdefault("user_email", login["ACCEPTANCE_EMAIL"])
     # Disposable guest names carry the run's fixture identity, so a resumed report

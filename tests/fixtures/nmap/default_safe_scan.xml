@@ -2,10 +2,10 @@
 <!DOCTYPE nmaprun>
 <!-- A trimmed nmap 7.95 -oX report of a default+safe service scan (structure as nmap writes it; values made up
      for the parser test: one lab address, two open ports, one closed, one safe script output). -->
-<nmaprun scanner="nmap" args="nmap -n -Pn -sT -sV --script default and safe -T3 --max-rate 50 -oX - 10.77.0.101" start="1796256000" version="7.95" xmloutputversion="1.05">
+<nmaprun scanner="nmap" args="nmap -n -Pn -sT -sV --script default and safe -T3 --max-rate 50 -oX - 10.250.0.101" start="1796256000" version="7.95" xmloutputversion="1.05">
 <scaninfo type="connect" protocol="tcp" numservices="1000" services="1-1000"/>
 <host starttime="1796256001" endtime="1796256040"><status state="up" reason="user-set" reason_ttl="0"/>
-<address addr="10.77.0.101" addrtype="ipv4"/>
+<address addr="10.250.0.101" addrtype="ipv4"/>
 <hostnames></hostnames>
 <ports><extraports state="closed" count="997"><extrareasons reason="conn-refused" count="997" proto="tcp" ports="1-21,23-79,81-442,444-1000"/></extraports>
 <port protocol="tcp" portid="22"><state state="open" reason="syn-ack" reason_ttl="0"/><service name="ssh" product="OpenSSH" version="10.2p1 Ubuntu 3" extrainfo="Ubuntu Linux; protocol 2.0" ostype="Linux" method="probed" conf="10"><cpe>cpe:/a:openbsd:openssh:10.2p1</cpe></service><script id="ssh-hostkey" output="&#xa;  256 aa:bb (ED25519)"/></port>

@@ -1,6 +1,6 @@
 """Move a job folder to a worker, start it, and bring back its result.
 
-``SshTransport`` reaches a Linux worker (the Proxmox ``janus-trainer`` container, a second PC) with a
+``SshTransport`` reaches a configured Linux worker (a Proxmox container or second PC) with a
 dedicated key and a pinned host key; ``LocalTransport`` runs the same worker in a child process on this
 machine. Both run exactly ``python -m learning.worker.stages``; only the place differs.
 """

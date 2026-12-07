@@ -63,6 +63,7 @@ and a malformed host, port, origin or name.
 | `models` | `hub`, `profiles`, `allowed_origins`, `insecure_http_origins` | Hub model, local model profiles and the outbound model origins |
 | `sources` | `allowed_origins`, `insecure_http_origins`, `private_networks`, `user_sites` | What the knowledge crawler may read and where it may connect (see below) |
 | `automation` | `enabled`, `lab_subnet`, `ci`, `scans`, `yields` | The machine owner's own lab automation: CI and scans on lab VMs (see below); off unless declared |
+| `guests` | `subnet`, `gateway`, `vnet`, `pool`, `image_storage`, `disk_storage`, `template_storage`, `vm_hosts`, `database_hosts`, `nameservers` | Where this deployment's profile VMs and database guests are placed (see below); off unless declared |
 
 A declared section replaces every setting it controls, including ones it leaves
 out, which take their defaults. A stale host or credential left in the
@@ -129,6 +130,39 @@ retrieval only: crawled third-party text is never training data. A page the scan
 would refuse is withheld and counted rather than blocking the site. The dataset
 records each page's address and SHA-256.
 
+## Guest placement
+
+`guests` is where this deployment's new guests are placed: the profile VMs
+(`proxmox_vm_create`) and the database guests (`proxmox_database_create`). No
+subnet, gateway, VNet, pool, storage or address range is written in product code
+(FR-106); a deployment declares its own and the approval shows the exact values.
+Without the block, both creation tools refuse and nothing is sent.
+
+```lua
+guests = {
+  subnet = "10.20.0.0/24",          -- one private IPv4 /24
+  gateway = "10.20.0.1",            -- inside the subnet
+  vnet = "labnet",                  -- the Proxmox SDN VNet
+  pool = "lab",                     -- the Proxmox pool new guests join
+  image_storage = "local",          -- isos and import content
+  disk_storage = "local-lvm",       -- VM disks and cloud-init
+  template_storage = "local",       -- OCI templates for database guests
+  vm_hosts = {100, 149},            -- host numbers for profile VMs
+  database_hosts = {20, 99},        -- host numbers for database guests
+  nameservers = {"1.1.1.1", "9.9.9.9"},
+},
+```
+
+- Both host ranges are low-high pairs of host numbers inside the subnet, never
+  overlapping, the gateway or the network/broadcast address.
+- The VNet is a Proxmox SDN VNet id (2-8 lowercase letters and digits); pool and
+  storage names follow Proxmox's naming.
+- One to three IPv4 nameservers are handed to cloud-init; never the host's own.
+- The host refuses the whole block for a public or non-/24 subnet, a gateway
+  outside it, a malformed VNet, pool or storage, reversed or overlapping ranges,
+  a range that contains the gateway, or an unusable nameserver. A malformed block
+  never places half a guest somewhere.
+
 ## Operator automation
 
 `automation` is the machine owner's own lab automation, and nobody else's: the
@@ -141,13 +175,13 @@ VMs' SSH keys exist on it. No VM, address or repository is written in code.
 ```lua
 automation = {
   enabled = true,
-  lab_subnet = "10.77.0.0/24",            -- every address below lies inside it
-  ci = {vmid = 102, host = "10.77.0.101", user = "ubuntu",
+  lab_subnet = "10.20.0.0/24",            -- every address below lies inside it
+  ci = {vmid = 102, host = "10.20.0.101", user = "ubuntu",
         repositories = {ai = "owner/agenticAI", backend = "owner/agenticBackend",
                         frontend = "owner/agenticFrontend"}},
-  scans = {kali_vmid = 104, kali_host = "10.77.0.103", user = "kali",
-           targets = {{vmid = 101, address = "10.77.0.100"},
-                      {vmid = 102, address = "10.77.0.101"}}},
+  scans = {kali_vmid = 104, kali_host = "10.20.0.103", user = "kali",
+           targets = {{vmid = 101, address = "10.20.0.100"},
+                      {vmid = 102, address = "10.20.0.101"}}},
   yields = {101},                         -- lab VMs that may stop to make room
 },
 ```
@@ -198,8 +232,10 @@ never falls back to the packaged file when a selected one is invalid.
 
 `services.lua_adapters.profile.settings_values()` returns the settings a profile
 defines, with credentials resolved, `process_policy()` the outbound model
-origins and `automation_policy()` the operator automation (or `None`: off). All
-three refuse with `lua_adapter_configuration_invalid` instead of returning
-partial values. The tests in `tests/unit/services/test_lua_profile.py` and
-`tests/unit/services/test_lua_profile_automation.py` show accepted and refused
+origins, `automation_policy()` the operator automation (or `None`: off) and
+`guest_policy()` where guests are placed (or `None`: creation off). All four
+refuse with `lua_adapter_configuration_invalid` instead of returning partial
+values. The tests in `tests/unit/services/test_lua_profile.py`,
+`tests/unit/services/test_lua_profile_automation.py` and
+`tests/unit/services/test_lua_profile_guests.py` show accepted and refused
 profiles.

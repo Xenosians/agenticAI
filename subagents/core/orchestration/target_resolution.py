@@ -4,7 +4,7 @@ Owner decision, 26 November 2026 (Implementation_Direction_Idea.md): "Look it up
 clear match is proposed with its real ID and name for your approval; several matches, you pick from a
 short list; none, it says so".
 
-People name a guest the way they think of it ("the lab container", "the trainer", "janus-lab", "guest
+People name a guest the way they think of it ("the lab container", "the trainer", "test-lab-guest", "guest
 100"), not as the exact node name and integer VMID a governed call needs. When the routing contract
 found the capability but not that identity in the request, this module reads the account's own Proxmox
 inventory and matches the request's words against each guest's real name, tags and VMID:
@@ -20,7 +20,7 @@ The identity always comes from Proxmox's listing. A model never supplies or choo
 (a snapshot name, a size, a template, a disk) is looked up here.
 
 Context bridging (owner, 1 December 2026): a node is also found when it is written with other spacing or
-case ("humming bird", "Humming-Bird" for hummingbird), never inside a longer name ("local-hummingbird"),
+case ("fixture node", "Fixture-Node" for fixture-node), never inside a longer name ("local-fixture-node"),
 and the node a new guest or database goes on is looked up the same way (one node in the cluster: that
 node; several and none named: the owner picks). The creation's other values stay the owner's.
 """
@@ -48,7 +48,7 @@ tag tags option options config configuration settings proxmox pve cluster id vmi
 
 TOKEN = re.compile(r"[a-z0-9]+")
 # One name as written: letters and digits joined by single hyphens, underscores or dots ("humming-bird",
-# "local-hummingbird", "17-alpine").
+# "local-fixture-node", "17-alpine").
 NAME_CHUNK = re.compile(r"[a-z0-9]+(?:[-_.][a-z0-9]+)*")
 # A standalone number: not part of a word, a version, an address, a size suffix or a port.
 NUMBER = re.compile(r"(?<![A-Za-z0-9.:/_-])([0-9]{1,9})(?![A-Za-z0-9.:/_-])")
@@ -110,7 +110,7 @@ def _words(text: str) -> list[str]:
 
 
 def _name_words(guest: GuestRecord) -> set[str]:
-    """The distinctive words of a guest's name and tags ("janus-lab" -> {"janus", "lab"})."""
+    """The distinctive words of a guest's name and tags ("test-lab-guest" -> {"test", "lab", "guest"})."""
     words = set()
     for part in (guest.name or "", *guest.tags):
         for word in _words(part):
@@ -134,10 +134,10 @@ def _squashed(value: str) -> str:
 
 
 def _node_named_in(node: str, text: str) -> bool:
-    """Whether the (casefolded) text names a node, also with other spacing or case.
+    """Whether the text names a node, also with other spacing or case.
 
-    "hummingbird", "humming bird", "Humming-Bird" and "humming_bird" all name hummingbird; a longer name
-    that contains it ("local-hummingbird", "hummingbird2") and a fragment of it ("the bird") do not.
+    "fixture-node", "fixture node", "Fixture-Node" and "fixture_node" all name fixture-node; a longer name
+    that contains it ("local-fixture-node", "fixture-node2") and a fragment of it do not.
     """
     if _named_in(node, text):
         return True

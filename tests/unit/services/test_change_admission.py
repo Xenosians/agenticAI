@@ -56,15 +56,15 @@ class Tailnet:
                          httpx.Client(transport=httpx.MockTransport(handler)))
 
 
-GUESTS = [{"node": "hummingbird", "vmid": 991, "tags": ["janus-trainer"]},
-          {"node": "hummingbird", "vmid": 990, "tags": ["lab"]},
-          {"node": "hummingbird", "vmid": 100, "tags": []}]
+GUESTS = [{"node": "fixture-node", "vmid": 991, "tags": ["fixture-training-guest"]},
+          {"node": "fixture-node", "vmid": 990, "tags": ["lab"]},
+          {"node": "fixture-node", "vmid": 100, "tags": []}]
 
 
 @pytest.fixture
 def providers(monkeypatch):
-    proxmox, tailnet = Proxmox(GUESTS), Tailnet([{"name": "janus-control", "tags": ["tag:janus-control"]},
-                                                  {"name": "hummingbird", "tags": []}])
+    proxmox, tailnet = Proxmox(GUESTS), Tailnet([{"name": "fixture-control-guest", "tags": ["tag:fixture-control-guest"]},
+                                                  {"name": "fixture-node", "tags": []}])
     monkeypatch.setattr(change_admission, "_proxmox", lambda: proxmox)
     monkeypatch.setattr(change_admission, "_tailnet", tailnet.service)
     return proxmox, tailnet
@@ -73,30 +73,30 @@ def providers(monkeypatch):
 def test_a_guest_change_reads_the_guests_tags_from_proxmox(providers):
     proxmox, _ = providers
 
-    facts = change_facts("proxmox_guest_start", {"node": "hummingbird", "vmid": 991, "expected_type": "lxc",
-                                                 "expected_name": "janus-trainer"},
+    facts = change_facts("proxmox_guest_start", {"node": "fixture-node", "vmid": 991, "expected_type": "lxc",
+                                                 "expected_name": "fixture-training-guest"},
                          owner="owner-a", phase="propose", changes_last_hour=3)
 
     assert facts == {"tool": "proxmox_guest_start", "phase": "propose", "owner_known": True,
                      "changes_last_hour": 3, "operation_kind": "action", "destructive": False,
                      "typed_name_required": False, "scope": "guest", "pool": None,
-                     "tags": ["janus-trainer"], "target_known": True, "principal": "owner", "lab_running": None}
+                     "tags": ["fixture-training-guest"], "target_known": True, "principal": "owner", "lab_running": None}
     assert proxmox.closed is True
 
 
 def test_janus_acting_on_its_own_is_named_with_the_lab_vms_running_now(providers):
-    facts = change_facts("proxmox_guest_start", {"node": "hummingbird", "vmid": 991, "expected_type": "lxc",
-                                                 "expected_name": "janus-trainer"},
+    facts = change_facts("proxmox_guest_start", {"node": "fixture-node", "vmid": 991, "expected_type": "lxc",
+                                                 "expected_name": "fixture-training-guest"},
                          owner="automation:lab", phase="execute", changes_last_hour=1, principal="automation",
                          lab_running=1)
     assert (facts["principal"], facts["lab_running"], facts["owner_known"]) == ("automation", 1, True)
 
 
 def test_a_destructive_change_is_marked_with_its_typed_name():
-    facts = change_facts("proxmox_guest_delete", {"node": "hummingbird", "vmid": 991, "expected_type": "lxc",
-                                                  "expected_name": "janus-trainer"},
+    facts = change_facts("proxmox_guest_delete", {"node": "fixture-node", "vmid": 991, "expected_type": "lxc",
+                                                  "expected_name": "fixture-training-guest"},
                          owner="owner-a", phase="execute", changes_last_hour=0,
-                         target=lambda: {"pool": None, "tags": ["janus-trainer"]})
+                         target=lambda: {"pool": None, "tags": ["fixture-training-guest"]})
 
     assert facts["operation_kind"] == "delete"
     assert facts["destructive"] is True
@@ -107,13 +107,13 @@ def test_a_rollback_and_a_restore_are_destructive_too():
     for tool in ("proxmox_snapshot_rollback", "proxmox_backup_restore", "network_tailnet_device_remove",
                  "network_tailnet_grant_remove", "network_tailnet_key_revoke", "proxmox_snapshot_delete"):
         facts = change_facts(tool, {}, owner="owner-a", phase="propose", changes_last_hour=0,
-                             target=lambda: {"pool": None, "tags": ["janus-lab", "tag:janus-lab"]})
+                             target=lambda: {"pool": None, "tags": ["test-lab-guest", "tag:test-lab-guest"]})
         assert facts["destructive"] is True, tool
         assert facts["typed_name_required"] is True, tool
 
 
 def test_a_new_guest_is_placed_by_the_pool_the_change_names():
-    facts = change_facts("proxmox_guest_create", {"node": "hummingbird", "hostname": "ci", "pool": "janus"},
+    facts = change_facts("proxmox_guest_create", {"node": "fixture-node", "hostname": "ci", "pool": "janus"},
                          owner="owner-a", phase="propose", changes_last_hour=0)
 
     assert facts["scope"] == "new_guest"
@@ -123,7 +123,7 @@ def test_a_new_guest_is_placed_by_the_pool_the_change_names():
 
 def test_a_database_guest_is_placed_by_its_frozen_plan():
     plan = {"create": {"pool": "janus"}, "tags": "janus-db,db-postgresql"}
-    facts = change_facts("proxmox_database_create", {"node": "hummingbird", "plan": plan},
+    facts = change_facts("proxmox_database_create", {"node": "fixture-node", "plan": plan},
                          owner="owner-a", phase="execute", changes_last_hour=0)
 
     assert facts["scope"] == "new_guest"
@@ -132,7 +132,7 @@ def test_a_database_guest_is_placed_by_its_frozen_plan():
 
 
 def test_a_clone_is_judged_by_the_guest_it_copies(providers):
-    facts = change_facts("proxmox_guest_clone", {"node": "hummingbird", "vmid": 990, "name": "copy", "full": True},
+    facts = change_facts("proxmox_guest_clone", {"node": "fixture-node", "vmid": 990, "name": "copy", "full": True},
                          owner="owner-a", phase="propose", changes_last_hour=0)
 
     assert facts["scope"] == "guest"
@@ -142,11 +142,11 @@ def test_a_clone_is_judged_by_the_guest_it_copies(providers):
 def test_a_device_change_reads_the_devices_tags_from_tailscale(providers):
     _, tailnet = providers
 
-    facts = change_facts("network_tailnet_device_set", {"device": "janus-control", "tags": ["tag:x"]},
+    facts = change_facts("network_tailnet_device_set", {"device": "fixture-control-guest", "tags": ["tag:x"]},
                          owner="owner-a", phase="propose", changes_last_hour=0)
 
     assert facts["scope"] == "device"
-    assert facts["tags"] == ["tag:janus-control"]
+    assert facts["tags"] == ["tag:fixture-control-guest"]
     assert tailnet.closed is True
 
 
@@ -159,14 +159,14 @@ def test_tailnet_wide_and_other_changes_need_no_target_read(providers):
 
 def test_a_target_that_cannot_be_read_is_unknown_never_guessed(monkeypatch):
     monkeypatch.setattr(change_admission, "_proxmox", lambda: Proxmox(GUESTS, broken=True))
-    facts = change_facts("proxmox_guest_start", {"node": "hummingbird", "vmid": 991}, owner="owner-a",
+    facts = change_facts("proxmox_guest_start", {"node": "fixture-node", "vmid": 991}, owner="owner-a",
                          phase="propose", changes_last_hour=0)
 
     assert facts["target_known"] is False
     assert facts["tags"] == [] and facts["pool"] is None
 
     monkeypatch.setattr(change_admission, "_proxmox", lambda: None)
-    assert change_facts("proxmox_guest_start", {"node": "hummingbird", "vmid": 991}, owner="owner-a",
+    assert change_facts("proxmox_guest_start", {"node": "fixture-node", "vmid": 991}, owner="owner-a",
                         phase="propose", changes_last_hour=0)["target_known"] is False
 
 
@@ -178,7 +178,7 @@ def test_a_pool_member_is_read_from_the_guests_own_resource_row(providers, monke
     proxmox, _ = providers
     proxmox.pools = {990: "janus"}
 
-    facts = change_facts("proxmox_guest_start", {"node": "hummingbird", "vmid": 990}, owner="owner-a",
+    facts = change_facts("proxmox_guest_start", {"node": "fixture-node", "vmid": 990}, owner="owner-a",
                          phase="propose", changes_last_hour=0)
 
     assert facts["pool"] == "janus"

@@ -16,7 +16,7 @@ TOOLS = {
                             "policy_resolver": lambda node, vmid: {
                                 "ok": True, "status": "ready", "risk": "medium", "requires_approval": True,
                                 "execution_arguments": {"node": node, "vmid": vmid, "expected_type": "lxc",
-                                                        "expected_name": "janus-trainer"}},
+                                                        "expected_name": "fixture-training-guest"}},
                             "trusted_policy_arguments": ["expected_type", "expected_name"]},
     "proxmox_guests": {"parameters": {}, "risk": "read", "requires_approval": False, "effect": "read",
                        "grounded_arguments": []},
@@ -66,20 +66,20 @@ def run(gate, tool, arguments, user_input):
 def test_an_allowed_change_becomes_an_approval_judged_on_the_frozen_arguments():
     guard, approvals = Guard(True), []
 
-    result = run(gateway(guard, approvals), "proxmox_guest_start", {"node": "hummingbird", "vmid": 991},
-                 "start guest 991 on hummingbird")
+    result = run(gateway(guard, approvals), "proxmox_guest_start", {"node": "fixture-node", "vmid": 991},
+                 "start guest 991 on fixture-node")
 
     assert result["status"] == "approval_required"
-    assert guard.calls == [("proxmox_guest_start", {"node": "hummingbird", "vmid": 991, "expected_type": "lxc",
-                                                    "expected_name": "janus-trainer"}, "owner-a", "propose", 7)]
+    assert guard.calls == [("proxmox_guest_start", {"node": "fixture-node", "vmid": 991, "expected_type": "lxc",
+                                                    "expected_name": "fixture-training-guest"}, "owner-a", "propose", 7)]
     assert len(approvals) == 1
 
 
 def test_a_refused_change_never_becomes_an_approval_and_says_why():
     guard, approvals = Guard(False), []
 
-    result = run(gateway(guard, approvals), "proxmox_guest_start", {"node": "hummingbird", "vmid": 990},
-                 "start guest 990 on hummingbird")
+    result = run(gateway(guard, approvals), "proxmox_guest_start", {"node": "fixture-node", "vmid": 990},
+                 "start guest 990 on fixture-node")
 
     assert result["ok"] is False
     assert result["status"] == "denied"
@@ -103,8 +103,8 @@ def test_a_guard_that_fails_refuses_the_proposal():
         raise RuntimeError("guard crashed")
 
     approvals = []
-    result = run(gateway(broken, approvals), "proxmox_guest_start", {"node": "hummingbird", "vmid": 991},
-                 "start guest 991 on hummingbird")
+    result = run(gateway(broken, approvals), "proxmox_guest_start", {"node": "fixture-node", "vmid": 991},
+                 "start guest 991 on fixture-node")
 
     assert result["decision_code"] == "change_guard_denied"
     assert result["change_guard"]["code"] == "guard_unavailable"

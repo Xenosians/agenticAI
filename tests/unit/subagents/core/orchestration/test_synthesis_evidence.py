@@ -150,7 +150,7 @@ def test_listings_other_tools_and_several_results_still_go_through_synthesis():
 
 
 LOAD_READING = (
-    "Node hummingbird over the last hour (60 samples, one a minute):\n"
+    "Node fixture-node over the last hour (60 samples, one a minute):\n"
     "CPU: average 7.4 %, peak 31.0 % at 03:12.\n"
     "Memory: average 3.1 GiB of 5.7 GiB used; least available 2.2 GiB at 03:12.\n"
     "Network: in 13.0 KiB/s average, out 313 B/s average; peak in 77.0 KiB/s."
@@ -159,7 +159,7 @@ LOAD_READING = (
 
 def load_result(**overrides):
     values = dict(agent_name="proxmox-specialist", proposed_tool="proxmox_node_load",
-                  proposed_arguments={"node": "hummingbird", "timeframe": "hour"},
+                  proposed_arguments={"node": "fixture-node", "timeframe": "hour"},
                   tool_result={"ok": True, "data": {"samples": 60}}, answer=LOAD_READING,
                   presentation=None, execution_provenance=None, task_instructions=None)
     values.update(overrides)
@@ -183,7 +183,7 @@ def test_a_reading_with_many_figures_is_shown_exactly_after_a_summary_without_fi
     # the model only adds one or two sentences that contain no figures.
     inference = SummaryInference("The node was lightly loaded over the hour, with one short CPU peak.")
     assistant = PrimaryAssistant(inference, "hub-main", response_max_new_tokens=64, synthesis_max_new_tokens=500)
-    answer = asyncio.run(assistant.synthesize("How busy was hummingbird in the last hour?", [load_result()]))
+    answer = asyncio.run(assistant.synthesize("How busy was fixture-node in the last hour?", [load_result()]))
     assert answer == ("The node was lightly loaded over the hour, with one short CPU peak.\n\n" + LOAD_READING)
     request = inference.calls[0]["messages"][-1]["content"]
     assert "one or two sentences" in request and "no numbers" in request
@@ -228,9 +228,9 @@ def test_readings_with_few_figures_still_go_through_synthesis():
     assert "TRUSTED SPECIALIST RESULTS" in inference.calls[0]["messages"][-1]["content"]
 
 
-# The live maintenance reading of 18 November (hummingbird), verbatim.
+# The live maintenance reading of 18 November (fixture-node), verbatim.
 MAINTENANCE_READING = (
-    "Node hummingbird runs Proxmox VE 9.2.27 on kernel 7.0.14-29-pve; boots EFI with Secure Boot on.\n"
+    "Node fixture-node runs Proxmox VE 9.2.27 on kernel 7.0.14-29-pve; boots EFI with Secure Boot on.\n"
     "Nothing needs attention.\n"
     "Services: 20 of 21 running; corosync stopped as expected (the node is not in a cluster).\n"
     "Certificates: pve-ssl.pem (served to browsers, signed by the Proxmox cluster CA, RSA 2048) expires in 722 days; "
@@ -243,7 +243,7 @@ MAINTENANCE_READING = (
 
 def maintenance_result(**overrides):
     values = dict(agent_name="proxmox-specialist", proposed_tool="proxmox_node_maintenance",
-                  proposed_arguments={"node": "hummingbird"}, tool_result={"ok": True, "data": {}},
+                  proposed_arguments={"node": "fixture-node"}, tool_result={"ok": True, "data": {}},
                   answer=MAINTENANCE_READING, presentation=None, execution_provenance=None, task_instructions=None)
     values.update(overrides)
     return worker_result(**values)
@@ -254,8 +254,8 @@ def test_a_summary_that_answers_what_the_reading_could_not_read_is_dropped():
     # summary said "There are no pending package updates available." above a
     # reading that says they are not read. A summary may name such a subject
     # only to say it is not known; otherwise the exact reading stands alone.
-    question = "Does Proxmox node hummingbird need a reboot, and are there pending package updates?"
-    invented = "No, the node hummingbird does not require a reboot. There are no pending package updates available."
+    question = "Does Proxmox node fixture-node need a reboot, and are there pending package updates?"
+    invented = "No, the node fixture-node does not require a reboot. There are no pending package updates available."
     inference = SummaryInference(invented)
     assistant = PrimaryAssistant(inference, "hub-main", response_max_new_tokens=64, synthesis_max_new_tokens=500)
     assert asyncio.run(assistant.synthesize(question, [maintenance_result()])) == MAINTENANCE_READING
@@ -308,30 +308,30 @@ def test_a_synthesized_answer_that_guesses_an_unknown_falls_back_to_the_exact_re
     assert asyncio.run(honest.synthesize("Is HA healthy?", [ha_result(answer=reading)])) == honest_text
 
 
-# The live disk reading of 6 Dec 2026 (hummingbird), verbatim, and the synthesized answer that inverted it.
+# The live disk reading of 6 Dec 2026 (fixture-node), verbatim, and the synthesized answer that inverted it.
 DISK_READING = (
-    "1 physical disk(s) on hummingbird: none failing or worn out.\n"
+    "1 physical disk(s) on fixture-node: none failing or worn out.\n"
     "/dev/nvme0n1 (nvme, INTEL SSDPEKNW512G8, 476.9 GiB, used by BIOS boot): SMART passed; 12% of rated life used."
 )
-INVERTED = ("The Proxmox node **hummingbird** shows **one physical disk** with no immediate failure signs. The "
+INVERTED = ("The Proxmox node **fixture-node** shows **one physical disk** with no immediate failure signs. The "
             "`/dev/nvme0n1` drive (476.9 GiB) has a **SMART status \"passed\"** and **12% of its rated life "
             "remaining**.")
 
 
 def disk_result():
     return worker_result(agent_name="proxmox-specialist", proposed_tool="proxmox_node_disks",
-                         proposed_arguments={"node": "hummingbird"}, tool_result={"ok": True, "data": {}},
+                         proposed_arguments={"node": "fixture-node"}, tool_result={"ok": True, "data": {}},
                          answer=DISK_READING, presentation=None, execution_provenance=None, task_instructions=None)
 
 
 def test_a_synthesized_answer_that_inverts_a_reading_figure_falls_back_to_the_exact_reading():
-    """Live 6 Dec 2026, the demo question "Is the Proxmox node hummingbird healthy right now?": the reading says
+    """Live 6 Dec 2026, the demo question "Is the Proxmox node fixture-node healthy right now?": the reading says
     12% of rated life USED, the synthesized answer said 12% REMAINING (an 88-point error on a demo). When an answer
     pairs a reading's figure with the opposite quantity word, the exact reading is shown instead."""
     inverted = PrimaryAssistant(SummaryInference(INVERTED), "hub-main", response_max_new_tokens=64,
                                 synthesis_max_new_tokens=500)
     assert asyncio.run(inverted.synthesize("Is the node healthy?", [disk_result()])) == DISK_READING
-    faithful_text = ("Node hummingbird has one disk with no failure signs: /dev/nvme0n1 (476.9 GiB) passed SMART and "
+    faithful_text = ("Node fixture-node has one disk with no failure signs: /dev/nvme0n1 (476.9 GiB) passed SMART and "
                      "has used 12% of its rated life.")
     faithful = PrimaryAssistant(SummaryInference(faithful_text), "hub-main", response_max_new_tokens=64,
                                 synthesis_max_new_tokens=500)

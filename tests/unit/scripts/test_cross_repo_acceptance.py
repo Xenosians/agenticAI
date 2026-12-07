@@ -109,10 +109,10 @@ def test_a_destructive_approval_sends_the_typed_name_and_nothing_else_changes():
     client = client_for(handler)
     try:
         client.approve_job("job-test")
-        client.approve_job("job-test", confirm_name="janus-lab")
+        client.approve_job("job-test", confirm_name="test-lab-guest")
     finally:
         client.close()
-    assert bodies == [{}, {"confirm_name": "janus-lab"}]
+    assert bodies == [{}, {"confirm_name": "test-lab-guest"}]
 
 
 @pytest.mark.parametrize("status", ["completed", "failed", "reconciliation_required"])

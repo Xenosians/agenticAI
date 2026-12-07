@@ -1,4 +1,4 @@
-"""The janus-trainer console: typing the first boot through Proxmox's terminal (owner decision 19 Nov 2026).
+"""The fixture-training-guest console: typing the first boot through Proxmox's terminal (owner decision 19 Nov 2026).
 
 A real bash in a pseudo-terminal stands in for the container's root shell, so echo, ``read`` and
 ``stty`` behave as they do in the container. Nothing here reaches Proxmox or Tailscale.
@@ -19,7 +19,7 @@ from learning.trainer_console import (Console, ConsoleError, ProxmoxConsoleChann
 
 # The shape of a Tailscale auth key, not a real one; built from parts so no scanner mistakes it for a key.
 KEY = "tskey-" + "auth-" + "kFixture1CNTRL-" + "Q" * 30
-HOST_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMdV8iaJ0lYvGbM3hJmW0sQyJ7dU6m8rM2r6QJ0Z1aBc root@janus-trainer"
+HOST_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMdV8iaJ0lYvGbM3hJmW0sQyJ7dU6m8rM2r6QJ0Z1aBc root@fixture-training-guest"
 
 
 class PtyChannel:
@@ -64,7 +64,7 @@ def shell(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
     environment = {"PATH": f"{bin_directory}:/usr/bin:/bin", "HOME": str(home), "TERM": "xterm",
-                   "PS1": "root@janus-trainer:~# ", "HISTFILE": str(home / ".bash_history"), "LANG": "C.UTF-8"}
+                   "PS1": "root@fixture-training-guest:~# ", "HISTFILE": str(home / ".bash_history"), "LANG": "C.UTF-8"}
     pid, fd = pty.fork()
     if pid == 0:  # the child becomes the console's shell
         os.execvpe("bash", ["bash", "--norc", "--noprofile", "-i"], environment)
@@ -177,28 +177,28 @@ def test_the_proxmox_console_uses_the_termproxy_ticket_and_the_xterm_framing():
 
     def connect(url, **options):
         seen["url"], seen["options"] = url, options
-        return FakeConnection([b"OK", b"root@janus-trainer:~# "])
+        return FakeConnection([b"OK", b"root@fixture-training-guest:~# "])
 
     channel = ProxmoxConsoleChannel.open(
-        origin="https://hummingbird.example.ts.net", node="hummingbird", vmid=991, port="5900",
+        origin="https://fixture-node.example.ts.net", node="fixture-node", vmid=991, port="5900",
         ticket="PVEVNC:6501ABCD::sig+/=", user="janus@pve!dashboard",
         authorization="PVEAPIToken=janus@pve!dashboard=fixture", ssl_context=None, connect=connect,
         admit=admitted(admissions))
     # The link crossed the host's Lua admission (destination and operation only, never the ticket).
-    assert admissions == [(("websocket", "https://hummingbird.example.ts.net"),
-                           {"operation": "container_console", "details": {"node": "hummingbird", "vmid": 991}})]
-    assert seen["url"] == ("wss://hummingbird.example.ts.net/api2/json/nodes/hummingbird/lxc/991/vncwebsocket"
+    assert admissions == [(("websocket", "https://fixture-node.example.ts.net"),
+                           {"operation": "container_console", "details": {"node": "fixture-node", "vmid": 991}})]
+    assert seen["url"] == ("wss://fixture-node.example.ts.net/api2/json/nodes/fixture-node/lxc/991/vncwebsocket"
                            "?port=5900&vncticket=PVEVNC%3A6501ABCD%3A%3Asig%2B%2F%3D")
     assert seen["options"]["additional_headers"] == {"Authorization": "PVEAPIToken=janus@pve!dashboard=fixture"}
     # Proxmox closes a console socket that does not ask for the "binary" subprotocol, as the web UI does.
     assert seen["options"]["subprotocols"] == ["binary"]
-    assert seen["options"]["origin"] == "https://hummingbird.example.ts.net"
+    assert seen["options"]["origin"] == "https://fixture-node.example.ts.net"
     connection = channel.connection
     # The ticket proves the session; then a wide terminal, so long lines do not wrap.
     assert connection.sent[:2] == ["janus@pve!dashboard:PVEVNC:6501ABCD::sig+/=\n", "1:250:50:"]
     channel.send("ls é\r")
     assert connection.sent[-1] == "0:6:ls é\r"                     # the length counts UTF-8 bytes
-    assert channel.recv(1.0) == "root@janus-trainer:~# "
+    assert channel.recv(1.0) == "root@fixture-training-guest:~# "
     assert channel.recv(0.1) is None
 
 

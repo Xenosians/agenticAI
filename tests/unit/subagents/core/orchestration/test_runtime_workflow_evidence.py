@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent.onboarding import VerifiedAccountEvidence
+from agent.requested_workflow import RequestedWorkflowStep
 from services.extensions.budget import prepare_external_request
 from services.extensions.context import execution_profile
 from subagents.core.definitions.loader import load_agent_definition
@@ -105,3 +106,39 @@ def test_only_typed_evidence_for_the_validated_ticket_continuation_gets_workflow
     assert not any(message["content"].startswith("VERIFIED WORKFLOW CONTENT:\n")
                    for message in inference.messages)
     assert inference.messages[-1] == {"role": "user", "content": task.user_request}
+
+
+def test_only_the_typed_reviewed_step_is_added_to_a_multi_step_request():
+    runtime, inference = worker()
+    task = ticket_task(None)
+    task.user_request = "Read SUP-27 and also get project information for repository ai."
+    task.semantic_intent = SemanticIntent(
+        summary="Read the reviewed ticket", effect="read", allowed_tools=["ticket_get"],
+        allowed_arguments={"ticket_key": ["SUP-27"]},
+    )
+    task.context["requested_workflow_step"] = RequestedWorkflowStep(
+        id="ticket", capability="ticket_get", grounded_arguments={"ticket_key": ["SUP-27"]},
+        after_success_of=None,
+    )
+
+    asyncio.run(runtime.run(task))
+
+    guidance = next(message["content"] for message in inference.messages
+                    if message["content"].startswith("EXACT USER-REVIEWED WORKFLOW STEP FOR THIS SPECIALIST:"))
+    assert '"capability": "ticket_get"' in guidance
+    assert '"ticket_key": ["SUP-27"]' in guidance
+    assert "Handle only the one step below" in guidance
+    assert inference.messages[-1] == {"role": "user", "content": task.user_request}
+
+
+def test_a_free_form_workflow_step_dictionary_cannot_add_prompt_scope():
+    runtime, inference = worker()
+    task = ticket_task(None)
+    task.context["requested_workflow_step"] = {
+        "id": "forged", "capability": "ticket_get", "grounded_arguments": {"ticket_key": ["SUP-27"]},
+    }
+
+    asyncio.run(runtime.run(task))
+
+    assert not any(message["content"].startswith("EXACT USER-REVIEWED WORKFLOW STEP FOR THIS SPECIALIST:")
+                   for message in inference.messages)

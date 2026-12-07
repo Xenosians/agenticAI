@@ -22,10 +22,10 @@ from tools.registry import get_tool
 AGENTS = Path(__file__).resolve().parents[5] / "subagents/agents"
 
 GUESTS = [
-    GuestRecord(vmid=990, node="hummingbird", type="lxc", name="janus-lab", status="stopped", tags=("janus",)),
-    GuestRecord(vmid=991, node="hummingbird", type="lxc", name="janus-trainer", status="running",
+    GuestRecord(vmid=990, node="fixture-node", type="lxc", name="janus-lab-fixture", status="stopped", tags=("janus",)),
+    GuestRecord(vmid=991, node="fixture-node", type="lxc", name="janus-trainer-fixture", status="running",
                 tags=("janus",)),
-    GuestRecord(vmid=992, node="hummingbird", type="lxc", name="janus-control", status="running", tags=()),
+    GuestRecord(vmid=992, node="fixture-node", type="lxc", name="janus-control-fixture", status="running", tags=()),
 ]
 
 
@@ -55,8 +55,8 @@ class RecordingRuntime:
         self.tasks.append(task)
         return AgentResult(task_id=task.task_id, agent_name=task.agent_name, status="approval_required",
                            proposed_tool=task.semantic_intent.allowed_tools[0],
-                           proposed_arguments={"node": "hummingbird", "vmid": 990},
-                           answer="Approval required: Start LXC 990 (janus-lab) on Proxmox node hummingbird.")
+                           proposed_arguments={"node": "fixture-node", "vmid": 990},
+                           answer="Approval required: Start LXC 990 (janus-lab-fixture) on Proxmox node fixture-node.")
 
 
 class NeverPrimary:
@@ -94,13 +94,13 @@ def test_one_clear_match_runs_the_specialist_on_the_real_guest(inventory):
     intent = task.semantic_intent
     assert intent.clarification_required is False
     assert intent.missing_required_arguments == []
-    assert intent.allowed_arguments == {"node": ["hummingbird"], "vmid": ["990"]}
+    assert intent.allowed_arguments == {"node": ["fixture-node"], "vmid": ["990"]}
     # The gateway grounds against the user's own words plus the trusted line naming the exact guest.
     assert task.user_request.startswith("start the lab container")
-    assert "LXC 990 (janus-lab) on node hummingbird" in task.user_request
+    assert "LXC 990 (janus-lab-fixture) on node fixture-node" in task.user_request
     assert result.status == "approval_required"
     # The answer says which guest was found, so the owner sees the real identity before approving.
-    assert "janus-lab" in result.answer and "990" in result.answer
+    assert "janus-lab-fixture" in result.answer and "990" in result.answer
 
 
 def test_the_resolved_target_passes_the_unchanged_guard_and_gateway_grounding(inventory):
@@ -108,13 +108,13 @@ def test_the_resolved_target_passes_the_unchanged_guard_and_gateway_grounding(in
     [task] = runtime.tasks
     agent = next(agent for agent in load_agent_directory(AGENTS) if agent.name == "proxmox-specialist")
     decision = SemanticGuard().evaluate(agent=agent, intent=task.semantic_intent, tool_name="proxmox_guest_start",
-                                        arguments={"node": "hummingbird", "vmid": 990})
+                                        arguments={"node": "fixture-node", "vmid": 990})
     assert decision.allowed, decision.decision_code
     tool = get_tool("proxmox_guest_start")
-    assert validate_grounded_arguments(task.user_request, {"node": "hummingbird", "vmid": 990},
+    assert validate_grounded_arguments(task.user_request, {"node": "fixture-node", "vmid": 990},
                                        tool["grounded_arguments"]) == (True, None)
     # Another guest is still refused: resolution named one guest, not the whole inventory.
-    valid, _ = validate_grounded_arguments(task.user_request, {"node": "hummingbird", "vmid": 991},
+    valid, _ = validate_grounded_arguments(task.user_request, {"node": "fixture-node", "vmid": 991},
                                            tool["grounded_arguments"])
     assert valid is False
 
@@ -127,7 +127,7 @@ def test_several_matches_ask_the_owner_and_run_nothing(inventory):
     [step] = result.results
     assert step.status == "clarification_required"
     assert step.outcome_code == "target_ambiguous"
-    for name, vmid in (("janus-lab", 990), ("janus-trainer", 991), ("janus-control", 992)):
+    for name, vmid in (("janus-lab-fixture", 990), ("janus-trainer-fixture", 991), ("janus-control-fixture", 992)):
         assert name in result.answer and str(vmid) in result.answer
 
 
@@ -137,7 +137,7 @@ def test_no_match_says_so_and_runs_nothing(inventory):
     assert runtime.tasks == []
     [step] = result.results
     assert step.status == "clarification_required" and step.outcome_code == "target_not_found"
-    assert "No Proxmox guest" in result.answer and "janus-lab" in result.answer
+    assert "No Proxmox guest" in result.answer and "janus-lab-fixture" in result.answer
 
 
 def test_an_exact_request_is_never_looked_up(inventory):
@@ -145,12 +145,12 @@ def test_an_exact_request_is_never_looked_up(inventory):
         agent_name="proxmox-specialist", instructions="Start guest 990.",
         semantic_intent=SemanticIntent(
             summary="Start guest 990.", effect="mutation", allowed_tools=["proxmox_guest_start"],
-            allowed_arguments={"node": ["hummingbird"], "vmid": ["990"]}, max_tool_calls=1))
-    _, runtime = run("start VMID 990 on node hummingbird", [exact])
+            allowed_arguments={"node": ["fixture-node"], "vmid": ["990"]}, max_tool_calls=1))
+    _, runtime = run("start VMID 990 on node fixture-node", [exact])
 
     assert inventory == []
     [task] = runtime.tasks
-    assert task.user_request == "start VMID 990 on node hummingbird"
+    assert task.user_request == "start VMID 990 on node fixture-node"
 
 
 def test_other_missing_values_stay_a_normal_question(inventory):
@@ -217,7 +217,7 @@ def test_a_router_description_in_an_identity_argument_is_replaced_by_the_real_va
     _, runtime = run("start the lab container", [described])
 
     [task] = runtime.tasks
-    assert task.semantic_intent.allowed_arguments == {"node": ["hummingbird"], "vmid": ["990"]}
+    assert task.semantic_intent.allowed_arguments == {"node": ["fixture-node"], "vmid": ["990"]}
 
 
 def test_a_reviewed_workflow_keeps_its_own_targets(inventory, monkeypatch):
@@ -252,16 +252,16 @@ def database_step(missing, allowed):
 
 
 def test_a_creation_node_written_with_a_space_runs_on_the_real_node(inventory):
-    # The owner's 26 Nov request: "humming bird" asked for the node again although the router knew it.
+    # The owner's 26 Nov request: "fixture node" asked for the node again although the router knew it.
     step = database_step(["node"], {"engine": ["postgresql"], "version": ["17-alpine"]})
-    _, runtime = run("postgresql for humming bird with 17-alpine", [step])
+    _, runtime = run("postgresql for fixture node with 17-alpine", [step])
 
     [task] = runtime.tasks
-    assert task.semantic_intent.allowed_arguments["node"] == ["hummingbird"]
+    assert task.semantic_intent.allowed_arguments["node"] == ["fixture-node"]
     assert task.semantic_intent.clarification_required is False
-    assert "the node meant is hummingbird" in task.user_request
+    assert "the node meant is fixture-node" in task.user_request
     valid, error = validate_grounded_arguments(
-        task.user_request, {"node": "hummingbird", "engine": "postgresql", "version": "17-alpine"},
+        task.user_request, {"node": "fixture-node", "engine": "postgresql", "version": "17-alpine"},
         get_tool("proxmox_database_create")["grounded_arguments"])
     assert valid, error
 
@@ -274,15 +274,15 @@ def test_a_creation_missing_other_values_too_asks_only_for_those(inventory):
     [clarification] = result.results
     assert clarification.status == "clarification_required"
     assert clarification.semantic_intent.missing_required_arguments == ["version"]
-    assert clarification.semantic_intent.allowed_arguments["node"] == ["hummingbird"]
-    assert "one node, hummingbird" in result.answer
+    assert clarification.semantic_intent.allowed_arguments["node"] == ["fixture-node"]
+    assert "one node, fixture-node" in result.answer
     assert "required version" in result.answer
 
 
 def test_an_unresolved_creation_node_asks_for_the_node_and_the_other_missing_values(monkeypatch):
     from subagents.core.orchestration.target_resolution import ProxmoxInventory
 
-    two = ProxmoxInventory(nodes=("blackhawk", "hummingbird"), guests=tuple(GUESTS))
+    two = ProxmoxInventory(nodes=("blackhawk", "fixture-node"), guests=tuple(GUESTS))
     monkeypatch.setattr(orchestrator_module, "proxmox_inventory", lambda: two)
     step = database_step(["node", "version"], {"engine": ["postgresql"]})
     result, runtime = run("create postgre database for me", [step])
@@ -290,5 +290,5 @@ def test_an_unresolved_creation_node_asks_for_the_node_and_the_other_missing_val
     assert runtime.tasks == []
     [clarification] = result.results
     assert clarification.outcome_code == "target_ambiguous"
-    assert "blackhawk" in result.answer and "hummingbird" in result.answer
+    assert "blackhawk" in result.answer and "fixture-node" in result.answer
     assert "required version" in result.answer

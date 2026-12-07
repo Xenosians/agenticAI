@@ -6,7 +6,7 @@ from contextvars import ContextVar
 from typing import Any
 from agent.requested_workflow import (
     RequestedWorkflowContract, admit_requested_workflow,
-    requested_workflow_prompt, validate_requested_plan,
+    requested_workflow_prompt, reviewed_workflow_plan, validate_requested_plan,
 )
 
 from services.extensions.budget import (
@@ -459,6 +459,11 @@ class LLMRouter:
             return plan
 
         except RoutingContractError as exc:
+            # A requested-workflow plan is built from the reviewed contract, not
+            # from model output, so a rejected one is a contract problem: a
+            # repair generation cannot fix it and must not run.
+            if workflow_contract is not None:
+                raise
             # A requested-workflow mismatch shares the existing one-repair
             # budget. It never starts a second format-repair loop.
             if not self.strict_contract:
@@ -602,6 +607,22 @@ class LLMRouter:
     ) -> list[
         SpecialistRequest
     ]:
+
+        if workflow_contract is not None:
+            # A saved workflow IS the owner's reviewed plan. Build it exactly from
+            # the contract and trusted capability metadata instead of asking a
+            # model to re-derive it: re-derivation only lost reviewed targets or
+            # operations (live 6 Dec 2026: 11 of 14 reviewed runs refused). This
+            # declares scope only; every step still passes the semantic intent
+            # contract, SemanticGuard, ToolGateway policy and approval.
+            try:
+                plan, owners = reviewed_workflow_plan(workflow_contract, self.registry)
+                validate_requested_plan(workflow_contract, plan, owners)
+            except ValueError as exc:
+                raise RoutingContractError(str(exc)) from exc
+            _CONTRACT_CLARIFIED.set(())
+            _UNNEEDED_QUESTIONS.set(())
+            return plan
 
         if not repair_mode:
 

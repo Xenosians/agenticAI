@@ -15,15 +15,19 @@ downloaded bytes against that SHA-256 before it stores the file (``download-url`
 compressed ISO is checked before it is unpacked), so an image that differs is never stored. A new release is
 a reviewed change to this file.
 
-Every VM is created stopped, in pool ``janus``, not started at boot, and then tagged ``janus-vm`` and
+Every VM is created stopped, in the deployment's pool, not started at boot, and then tagged ``janus-vm`` and
 ``janus-<profile>`` (a pool key may tag a guest only once it is a member of the pool: Proxmox checks the tags
-before it adds a new guest to its pool). The NAT VNet ``janusnat`` has no DHCP (Proxmox serves SDN DHCP only
-through dnsmasq, which its API cannot install), so each VM gets a fixed address from 10.77.0.100-149,
-recorded in ``ipconfig0`` so no other guest is ever given it. Cloud images boot with cloud-init: that
-address, public DNS and the configured SSH keys, never a password. Installer ISOs boot the vendor's
+before it adds a new guest to its pool). The guest VNet has no DHCP (Proxmox serves SDN DHCP only through
+dnsmasq, which its API cannot install), so each VM gets a fixed address from the profile's VM range, recorded
+in ``ipconfig0`` so no other guest is ever given it. Cloud images boot with cloud-init: that address, the
+deployment's nameservers and the configured SSH keys, never a password. Installer ISOs boot the vendor's
 installer for the owner on the console. The pentest VM's network is created unplugged (``link_down=1``): it
 stays isolated until the owner connects it, which is why it uses Kali's full installer (the netinst one
 needs the network to install).
+
+The subnet, gateway, VNet, pool, storages, address ranges and nameservers are the machine profile's
+(``links.guests``, read through ``guest_policy()``), never this file's: a deployment declares its own and an
+undeclared profile leaves guest creation off (FR-106).
 """
 from __future__ import annotations
 
@@ -35,14 +39,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
-IMAGE_STORAGE = "local"          # dir storage with iso and import content on hummingbird
-DISK_STORAGE = "local-lvm"       # thin LVM for the VM disks
-POOL = "janus"
-NETWORK_BRIDGE = "janusnat"      # the guest NAT VNet the tailnet bridge routes
-SUBNET = ipaddress.ip_network("10.77.0.0/24")
-GATEWAY = "10.77.0.1"
-NAMESERVERS = "1.1.1.1 9.9.9.9"  # not the host's: it may resolve through its own tailnet
-VM_HOSTS = range(100, 150)       # .10/.11 are the trainer and control plane, .20-.99 database guests
 MAX_SSH_KEYS = 4
 NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 SSH_KEY = re.compile(r"(ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa) ([A-Za-z0-9+/=]{16,8192})(?: [A-Za-z0-9@._-]{1,64})?")
@@ -62,9 +58,9 @@ class VmImage:
     vendor: str
     aliases: tuple[str, ...] = ()
 
-    @property
-    def volume(self) -> str:
-        return f"{IMAGE_STORAGE}:{self.content}/{self.filename}"
+    def volume(self, image_storage: str) -> str:
+        """The volume Proxmox stores this image at, on the deployment's image storage."""
+        return f"{image_storage}:{self.content}/{self.filename}"
 
 
 @dataclass(frozen=True)
@@ -115,8 +111,8 @@ IMAGES = {
         aliases=("kali", "kali linux", "kali installer", "kali iso")),
 }
 
-# Sized for hummingbird (8 CPUs, 5.7 GiB RAM, of which the trainer holds 3.5 GiB while it runs): each is
-# created stopped, and Janus starts a VM only with the owner's approval when the node has its memory free.
+# Profiles stay within a conservative host budget. Each VM is created stopped,
+# and starts only after the owner's approval and a fresh resource-capacity check.
 PROFILES = {
     "ai-server": VmProfile(key="ai-server", title="Fedora Cloud AI server (RAG/LLM)", image="fedora-cloud-45",
                            cores=4, memory_mib=4096, disk_gib=40, cloud_init=True,
@@ -155,9 +151,11 @@ def default_name(profile_key: str, taken: set[str], vmid: int) -> str:
     return base if base not in taken else f"{base}-{vmid}"
 
 
-def free_address(used: set[str]) -> str | None:
-    """The first VM address in 10.77.0.100-149 no guest's configuration names."""
-    return next((str(SUBNET[host]) for host in VM_HOSTS if str(SUBNET[host]) not in used), None)
+def free_address(placement: dict, used: set[str]) -> str | None:
+    """The first VM address in the deployment's VM range that no guest's configuration names."""
+    subnet = ipaddress.ip_network(placement["subnet"])
+    first, last = placement["vm_hosts"]
+    return next((str(subnet[host]) for host in range(first, last + 1) if str(subnet[host]) not in used), None)
 
 
 def ssh_key_fingerprint(public_key: str) -> str:
@@ -193,13 +191,14 @@ def ssh_keys_from_file(path: Path | None) -> list[str]:
     return ssh_keys_from_text(text)
 
 
-def vm_plan(*, profile_key: str, node: str, vmid: int, name: str, address: str,
+def vm_plan(placement: dict, *, profile_key: str, node: str, vmid: int, name: str, address: str,
             ssh_public_keys: list[str] | None) -> dict:
     """The exact approved change for one profile VM: the ``POST /nodes/{node}/qemu`` form plus its follow-ups.
 
     The create form carries no tags (they are set once the VM is in the pool). A cloud image is imported as
     the boot disk and grown to the profile's size afterwards; an installer gets an empty disk and its ISO as
-    the first boot device.
+    the first boot device. Everything the deployment decides (pool, storages, VNet, subnet, gateway, DNS) comes
+    from ``placement`` (the machine profile's ``guests`` block).
     """
     chosen = profile(profile_key)
     picked = image(chosen.image)
@@ -207,21 +206,24 @@ def vm_plan(*, profile_key: str, node: str, vmid: int, name: str, address: str,
         raise VmProfileRefused("Enter a VM name of letters, digits and hyphens, starting and ending with one.")
     if type(vmid) is not int or not (100 <= vmid <= 999_999_999):
         raise VmProfileRefused("Proxmox did not name a valid free VMID for the VM.")
+    subnet = ipaddress.ip_network(placement["subnet"])
+    first, last = placement["vm_hosts"]
     try:
         host = ipaddress.ip_address(address)
     except ValueError:
         raise VmProfileRefused("The VM's address is not an IPv4 address.") from None
-    if host not in SUBNET or int(host) - int(SUBNET.network_address) not in VM_HOSTS:
-        raise VmProfileRefused("A VM's address comes from 10.77.0.100-149 on the janusnat network.")
-    net = f"virtio,bridge={NETWORK_BRIDGE},firewall=1" + (",link_down=1" if chosen.isolated else "")
-    create = {"vmid": str(vmid), "name": name, "pool": POOL, "ostype": chosen.ostype,
+    if host not in subnet or int(host) - int(subnet.network_address) not in range(first, last + 1):
+        raise VmProfileRefused(f"A VM's address comes from {subnet} host {first}-{last} on the "
+                               f"{placement['vnet']} network.")
+    net = f"virtio,bridge={placement['vnet']},firewall=1" + (",link_down=1" if chosen.isolated else "")
+    create = {"vmid": str(vmid), "name": name, "pool": placement["pool"], "ostype": chosen.ostype,
               "cores": str(chosen.cores), "sockets": "1", "cpu": "x86-64-v2-AES", "memory": str(chosen.memory_mib),
               "scsihw": "virtio-scsi-single", "net0": net, "onboot": "0",
               # Records the address so no other guest is given it; a cloud image's cloud-init applies it.
-              "ipconfig0": f"ip={host}/{SUBNET.prefixlen},gw={GATEWAY}",
+              "ipconfig0": f"ip={host}/{subnet.prefixlen},gw={placement['gateway']}",
               "description": f"Janus VM profile {chosen.key}: {chosen.title}. Image {picked.filename} "
-                             f"({picked.vendor}, SHA-256 {picked.sha256}). Address {host}/{SUBNET.prefixlen}, "
-                             f"gateway {GATEWAY}."}
+                             f"({picked.vendor}, SHA-256 {picked.sha256}). Address {host}/{subnet.prefixlen}, "
+                             f"gateway {placement['gateway']}."}
     fingerprints: list[str] = []
     if chosen.cloud_init:
         if not ssh_public_keys:
@@ -229,17 +231,21 @@ def vm_plan(*, profile_key: str, node: str, vmid: int, name: str, address: str,
                                    "configured (PROXMOX_VM_SSH_PUBLIC_KEY_FILE).")
         keys = ssh_keys_from_text("\n".join(ssh_public_keys))
         fingerprints = [ssh_key_fingerprint(key) for key in keys]
-        create.update({"scsi0": f"{DISK_STORAGE}:0,import-from={picked.volume},discard=on,iothread=1,ssd=1",
-                       "ide2": f"{DISK_STORAGE}:cloudinit", "boot": "order=scsi0", "serial0": "socket",
-                       "vga": "serial0", "nameserver": NAMESERVERS,
+        create.update({"scsi0": f"{placement['disk_storage']}:0,import-from="
+                                f"{picked.volume(placement['image_storage'])},discard=on,iothread=1,ssd=1",
+                       "ide2": f"{placement['disk_storage']}:cloudinit", "boot": "order=scsi0", "serial0": "socket",
+                       "vga": "serial0", "nameserver": " ".join(placement["nameservers"]),
                        # Proxmox takes the keys URL-encoded (its own UI sends encodeURIComponent(keys)).
                        "sshkeys": quote("\n".join(keys), safe="")})
     else:
-        create.update({"scsi0": f"{DISK_STORAGE}:{chosen.disk_gib},discard=on,iothread=1,ssd=1",
-                       "ide2": f"{picked.volume},media=cdrom", "boot": "order=ide2;scsi0"})
+        create.update({"scsi0": f"{placement['disk_storage']}:{chosen.disk_gib},discard=on,iothread=1,ssd=1",
+                       "ide2": f"{picked.volume(placement['image_storage'])},media=cdrom",
+                       "boot": "order=ide2;scsi0"})
     return {"profile": chosen.key, "title": chosen.title, "node": node, "vmid": vmid, "name": name,
-            "image": picked.key, "image_volume": picked.volume, "image_sha256": picked.sha256,
-            "address": str(host), "gateway": GATEWAY, "cores": chosen.cores, "memory_mib": chosen.memory_mib,
-            "disk_gib": chosen.disk_gib, "resize_disk": "scsi0" if chosen.cloud_init else None,
+            "image": picked.key, "image_volume": picked.volume(placement["image_storage"]),
+            "image_sha256": picked.sha256, "address": str(host), "gateway": placement["gateway"],
+            "vnet": placement["vnet"], "disk_storage": placement["disk_storage"], "cores": chosen.cores,
+            "memory_mib": chosen.memory_mib, "disk_gib": chosen.disk_gib,
+            "resize_disk": "scsi0" if chosen.cloud_init else None,
             "cloud_init": chosen.cloud_init, "isolated": chosen.isolated, "ssh_key_fingerprints": fingerprints,
             "tags": f"janus-vm,janus-{chosen.key}", "create": create}

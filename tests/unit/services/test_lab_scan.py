@@ -1,5 +1,5 @@
 """Scheduled lab scans (owner decision 1 Dec 2026: "Only Janus's own lab: scheduled non-destructive scans from the
-isolated Kali VM against janus-lab and the profile VMs; findings become tickets; any exploit step needs your
+isolated Kali VM against test-lab-guest and the profile VMs; findings become tickets; any exploit step needs your
 approval"; answer 2, 3 Dec: "Janus's own findings list inside the app (no approval needed), with an 'Open as
 ticket' button for you").
 
@@ -17,8 +17,8 @@ from services.lab_scan import LabScanner, findings_from_nmap
 
 XML = (Path(__file__).resolve().parents[2] / "fixtures" / "nmap" / "default_safe_scan.xml").read_text(encoding="utf-8")
 # The lab, as the machine profile's automation block declares it (services/lua_adapters/profile.py).
-LAB = {"kali_vmid": 104, "kali_host": "10.77.0.103", "user": "kali",
-       "targets": {101: "10.77.0.100", 102: "10.77.0.101", 103: "10.77.0.102"}}
+LAB = {"kali_vmid": 104, "kali_host": "10.250.0.103", "user": "kali",
+       "targets": {101: "10.250.0.100", 102: "10.250.0.101", 103: "10.250.0.102"}}
 TARGETS = LAB["targets"]
 
 
@@ -28,7 +28,7 @@ def test_open_services_become_findings_and_closed_ports_do_not():
         (22, "ssh", "OpenSSH 10.2p1 Ubuntu 3"), (80, "http", "nginx 1.29.0")]
     http = findings[1]
     assert http["evidence"] == {"http-server-header": "nginx/1.29.0", "http-title": "Welcome to nginx!"}
-    assert http["severity"] == "info" and http["target_vmid"] == 102 and http["address"] == "10.77.0.101"
+    assert http["severity"] == "info" and http["target_vmid"] == 102 and http["address"] == "10.250.0.101"
     assert len({finding["fingerprint"] for finding in findings}) == 2
 
 
@@ -44,7 +44,7 @@ def test_malformed_or_hostile_xml_yields_no_findings(bad):
 
 
 def test_only_the_scanned_targets_address_is_reported():
-    other = XML.replace('addr="10.77.0.101"', 'addr="10.77.0.10"')
+    other = XML.replace('addr="10.250.0.101"', 'addr="10.250.0.10"')
     assert findings_from_nmap(other, target_vmid=102, targets=TARGETS) == []
 
 
@@ -96,9 +96,9 @@ def test_a_scan_leases_kali_and_the_target_runs_the_fixed_profile_and_keeps_the_
     assert [lease["vmid"] for lease in leases.held] == [102, 104]      # the target first: a busy one starts nothing
     assert sorted(leases.released) == ["lease-102", "lease-104"]
     [command] = [command for command in kali.commands if command.startswith("nmap ")]
-    assert kali.commands.index(lab_scan.reach_command("10.77.0.101", TARGETS)) < kali.commands.index(command)
-    assert command == lab_scan.scan_command("10.77.0.101", TARGETS)
-    assert "--script 'default and safe'" in command and "--max-rate 50" in command and "10.77.0.101" in command
+    assert kali.commands.index(lab_scan.reach_command("10.250.0.101", TARGETS)) < kali.commands.index(command)
+    assert command == lab_scan.scan_command("10.250.0.101", TARGETS)
+    assert "--script 'default and safe'" in command and "--max-rate 50" in command and "10.250.0.101" in command
     assert all(word not in command for word in ("vuln", "exploit", "brute", "intrusive", "dos"))
     stored = json.loads((scan.directory / "findings.json").read_text(encoding="utf-8"))
     assert len(stored) == 2 and all(finding["status"] == "open" for finding in stored.values())
@@ -149,8 +149,8 @@ def test_paused_automation_scans_nothing(scanner):
 
 
 def test_the_scan_command_is_fixed_and_takes_only_a_lab_address():
-    assert lab_scan.scan_command("10.77.0.100", TARGETS).endswith(" 10.77.0.100")
-    for bad in ("10.77.0.10", "10.77.0.1", "192.168.1.1", "10.77.0.101; rm -rf /", "10.77.0.0/24"):
+    assert lab_scan.scan_command("10.250.0.100", TARGETS).endswith(" 10.250.0.100")
+    for bad in ("10.250.0.10", "10.250.0.1", "192.168.1.1", "10.250.0.101; rm -rf /", "10.250.0.0/24"):
         with pytest.raises(ValueError):
             lab_scan.scan_command(bad, TARGETS)
 
@@ -193,9 +193,9 @@ def test_a_complete_report_with_nothing_open_resolves_the_old_findings(scanner):
 
 
 def test_the_reach_probe_takes_only_a_lab_address():
-    assert lab_scan.reach_command("10.77.0.101", TARGETS) == "ping -c 1 -W 2 10.77.0.101"
+    assert lab_scan.reach_command("10.250.0.101", TARGETS) == "ping -c 1 -W 2 10.250.0.101"
     with pytest.raises(ValueError):
-        lab_scan.reach_command("10.77.0.10", TARGETS)
+        lab_scan.reach_command("10.250.0.10", TARGETS)
 
 
 # ---- the lab comes from the machine profile (owner, 4 Dec 2026: no machine values in code) ---------------------
@@ -207,7 +207,7 @@ def test_the_kali_vm_and_targets_come_from_the_machine_profile_not_the_code(tmp_
     assert "10.77." not in source
     assert not any(hasattr(lab_scan, name) for name in ("KALI_VMID", "KALI_HOST", "TARGETS"))
     lab = {"kali_vmid": 210, "kali_host": "172.16.5.9", "user": "scanner", "targets": {211: "172.16.5.20"}}
-    leases, kali = Leases(), Kali(xml=XML.replace('addr="10.77.0.101"', 'addr="172.16.5.20"'))
+    leases, kali = Leases(), Kali(xml=XML.replace('addr="10.250.0.101"', 'addr="172.16.5.20"'))
     scan = LabScanner(tmp_path / "scans", lab=lab, leases=leases, ledger=AutomationLedger(tmp_path / "automation"),
                       kali=kali, sleep=lambda s: None)
     assert scan.scan(211)["outcome"] == "done"
@@ -223,10 +223,10 @@ def test_the_remote_runs_only_the_fixed_commands_for_this_labs_targets(tmp_path,
 
     monkeypatch.setattr("subprocess.run", lambda argv, **kwargs: calls.append(argv) or Done())
     run = lab_scan.kali_remote(lab=LAB, key=tmp_path / "key", known_hosts=tmp_path / "known_hosts")
-    run(lab_scan.scan_command("10.77.0.102", TARGETS), timeout=5)
-    assert calls[-1][-2] == "kali@10.77.0.103"
+    run(lab_scan.scan_command("10.250.0.102", TARGETS), timeout=5)
+    assert calls[-1][-2] == "kali@10.250.0.103"
     with pytest.raises(ValueError):
-        run("nmap -sS 10.77.0.102", timeout=5)
+        run("nmap -sS 10.250.0.102", timeout=5)
 
 
 # ---- a running lab target is scanned where it runs (live 5 Dec 2026) -----------------------------------------
@@ -254,14 +254,14 @@ def test_a_running_target_no_janus_task_holds_is_scanned_where_it_runs(tmp_path)
     never started, stopped or yielded for room."""
     ledger = AutomationLedger(tmp_path / "automation")
     leases = KnowingLeases(refuse={101: "already_running"})
-    kali = Kali(xml=XML.replace('addr="10.77.0.101"', 'addr="10.77.0.100"'))
+    kali = Kali(xml=XML.replace('addr="10.250.0.101"', 'addr="10.250.0.100"'))
     scan = LabScanner(tmp_path / "scans", lab=LAB, leases=leases, ledger=ledger, kali=kali, sleep=lambda s: None)
     result = scan.scan(101)
     assert result["outcome"] == "done" and result["new_findings"] == 2
     assert [lease["vmid"] for lease in leases.held] == [104]          # only Kali was started
     assert leases.released == ["lease-104"]                           # and only Kali stopped
     assert (104, (101,)) in leases.keep                                # making room for Kali never stops 101
-    assert any(command.startswith("nmap ") and command.endswith(" 10.77.0.100") for command in kali.commands)
+    assert any(command.startswith("nmap ") and command.endswith(" 10.250.0.100") for command in kali.commands)
     done = [row for row in ledger.recent() if row["action"] == "lab_scan_done"]
     assert done and "scanned where it runs" in done[0]["reason"]
 

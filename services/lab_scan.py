@@ -1,7 +1,7 @@
 """Scheduled lab scans from Janus's own Kali VM, findings kept in Janus's own list.
 
 Owner decisions: 1 Dec 2026, "Only Janus's own lab: scheduled non-destructive scans from the isolated Kali VM
-against janus-lab and the profile VMs; findings become tickets; any exploit step needs your approval"; answer 2,
+against the configured lab and profile VMs; findings become tickets; any exploit step needs your approval"; answer 2,
 3 Dec, "Janus's own findings list inside the app (no approval needed), with an 'Open as ticket' button for you";
 3 Dec, "no fake nodes, actual automation now".
 
