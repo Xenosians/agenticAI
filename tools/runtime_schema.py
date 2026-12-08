@@ -163,7 +163,8 @@ class ContractAwareMCPServer(MCPServer):
     async def list_tools(self):
         """The registered tools, with descriptions an MCP client can read (owner list 4 Dec 2026: "enrich mcp").
 
-        A tool without its own description, and every argument without one, takes the trusted catalog's text. The
+        Every tool's description is the trusted catalog's text (owner, 8 Dec 2026: one source of truth); a tool the
+        catalog does not describe keeps its own. Every argument without a description takes the catalog's. The
         listing works on copies: the registered schemas, required arguments, types and defaults never change.
 
         Every tool also carries the standard MCP annotations (owner, 5 Dec 2026: "all mcp is standarized right?"),
@@ -180,8 +181,12 @@ class ContractAwareMCPServer(MCPServer):
         for tool in await super().list_tools():
             catalog = get_tool(tool.name) or {}
             description = tool.description
-            if not (description or "").strip() and isinstance(catalog.get("description"), str):
-                description = " ".join(catalog["description"].split()) or description
+            # The trusted catalog is the one source of a tool's description (owner, 8 Dec 2026: the MCP tool
+            # definitions are the single source of truth): routing, approvals and the extension catalog read it, so
+            # an MCP client reads the same text. A docstring is only the fallback for a tool the catalog does not
+            # describe.
+            if isinstance(catalog.get("description"), str) and catalog["description"].strip():
+                description = " ".join(catalog["description"].split())
             schema = copy.deepcopy(tool.input_schema or {})
             parameters = catalog.get("parameters") if isinstance(catalog.get("parameters"), dict) else {}
             trusted = set(catalog.get("trusted_policy_arguments") or [])

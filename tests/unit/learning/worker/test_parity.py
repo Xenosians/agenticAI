@@ -22,6 +22,8 @@ RESPONSES = [
     '[{"name": "ping", "arguments": {"host": "a"}}]',
     '[{"arguments": {}, "name": "ping"}',
     '{"name": "ping", "arguments": {}}',
+    '{"name": "ping", "arguments": {}, "allowed_tools": ["ping"]}',
+    '{"name": "ping"}',
     "[]",
     "not json",
     '[{"name": "", "arguments": {}}]',

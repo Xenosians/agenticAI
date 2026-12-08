@@ -30,6 +30,9 @@ def parse_calls(response: str) -> list[dict[str, Any]]:
         if repaired is None:
             raise ValueError("Worker returned invalid JSON.") from exc
         parsed = repaired
+    # One complete call without the array around it: exactly "name" and "arguments", taken as that one call.
+    if isinstance(parsed, dict) and set(parsed) == {"name", "arguments"}:
+        parsed = [parsed]
     if not isinstance(parsed, list):
         raise ValueError("Worker response must be a JSON array.")
     if not parsed:

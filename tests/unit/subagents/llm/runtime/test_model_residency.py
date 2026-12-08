@@ -461,3 +461,66 @@ def test_model_manager_can_evict_unpinned_hub_on_single_model_deployment(
             "hub-main",
         ]
     )
+
+
+def _single_model_settings(tmp_path, **overrides):
+    values = dict(
+        _env_file=None,
+        hub_model_key="hub-main",
+        model_max_loaded_models=2,
+        model_pin_hub=False,
+        model_pinned_keys=[],
+        model_profiles={
+            "hub-main": _profile(tmp_path, "hub-main"),
+            "qwen3-0.6b": _profile(tmp_path, "qwen3-0.6b"),
+            "jira-func": _profile(tmp_path, "jira-func"),
+        },
+    )
+    values.update(overrides)
+    return Settings(**values)
+
+
+def test_the_hub_generates_alone_when_the_single_model_rule_is_on(monkeypatch, tmp_path):
+    """Owner, 8 Dec 2026: "strictly one model in VRAM at a time" for the 3B hub on the 6 GB GPU. Measured live
+    (tmp/hermes/hub_with_secondary.py): long-prompt hub generations ran below 1 tok/s in 7.7% of cases alone and in
+    29.2% while a second model (mostly qwen3-0.6b) stayed resident. With the rule on, the hub's generation unloads
+    every other resident backend first; a specialist still loads beside the hub (residency limit unchanged), so the
+    shared-base switches and the hub's own residency stay as they are."""
+    monkeypatch.setattr(model_manager_module, "build_model_backend",
+                        lambda profile: FakeBackend(profile.model_path.name))
+    manager = ModelManager(settings=_single_model_settings(tmp_path, model_hub_generates_alone=True))
+    hub = manager.load("hub-main")
+    small = manager.load("qwen3-0.6b")
+    assert set(manager.list_loaded_models()) == {"hub-main", "qwen3-0.6b"}
+
+    assert manager.generate("hub-main", [{"role": "user", "content": "route"}], max_new_tokens=8) == "hub-main"
+    assert small.closed is True and hub.closed is False
+    assert manager.list_loaded_models() == ["hub-main"]
+
+    # A specialist generation is not affected: it may run beside the resident hub.
+    manager.load("qwen3-0.6b")
+    assert manager.generate("qwen3-0.6b", [{"role": "user", "content": "x"}], max_new_tokens=8) == "qwen3-0.6b"
+    assert set(manager.list_loaded_models()) == {"hub-main", "qwen3-0.6b"}
+
+
+def test_the_single_model_rule_is_off_by_default_and_nothing_is_unloaded(monkeypatch, tmp_path):
+    monkeypatch.setattr(model_manager_module, "build_model_backend",
+                        lambda profile: FakeBackend(profile.model_path.name))
+    manager = ModelManager(settings=_single_model_settings(tmp_path))
+    manager.load("hub-main")
+    small = manager.load("qwen3-0.6b")
+    manager.generate("hub-main", [{"role": "user", "content": "route"}], max_new_tokens=8)
+    assert small.closed is False
+    assert set(manager.list_loaded_models()) == {"hub-main", "qwen3-0.6b"}
+
+
+def test_a_pinned_model_is_never_unloaded_for_the_hub(monkeypatch, tmp_path):
+    monkeypatch.setattr(model_manager_module, "build_model_backend",
+                        lambda profile: FakeBackend(profile.model_path.name))
+    manager = ModelManager(settings=_single_model_settings(
+        tmp_path, model_hub_generates_alone=True, model_pinned_keys=["jira-func"]))
+    manager.load("hub-main")
+    pinned = manager.load("jira-func")
+    manager.generate_observed("hub-main", [{"role": "user", "content": "route"}], max_new_tokens=8)
+    assert pinned.closed is False
+    assert set(manager.list_loaded_models()) == {"hub-main", "jira-func"}

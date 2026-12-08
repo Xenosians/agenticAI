@@ -920,6 +920,14 @@ class Settings(
         ge=1,
     )
 
+    # The hub generates with no other backend resident (owner, 8 Dec 2026: "strictly one model in VRAM at a
+    # time" on the 6 GB GPU). Measured live: long-prompt hub generations ran below 1 tok/s 7.7% of the time alone
+    # and 29.2% while a second model stayed loaded. Before each hub generation every other non-pinned backend is
+    # unloaded; specialists still load beside the hub. Off by default: a larger GPU keeps both.
+    model_hub_generates_alone: bool = (
+        False
+    )
+
     # ============================================================
     # MODEL SERVING CACHE / PHYSICAL-BASE REUSE
     #

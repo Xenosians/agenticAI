@@ -34,6 +34,19 @@ def test_a_missing_description_comes_from_the_trusted_catalog():
         raise AssertionError("no tool took its description from the catalog")
 
 
+def test_every_tool_description_is_the_trusted_catalog_text():
+    """Owner, 8 Dec 2026: "Make the 139 MCP tool definitions the single source of truth". An audit found 41 tools
+    (32 Proxmox, 9 tailnet) whose MCP description was the Python docstring, different from the catalog text that
+    routing, approvals and the extension catalog use. The catalog wins wherever it describes the tool."""
+    _server, tools = listed()
+    differing = sorted(
+        name for name, tool in tools.items()
+        if isinstance((get_tool(name) or {}).get("description"), str) and (get_tool(name) or {})["description"].strip()
+        and (tool.description or "").strip() != " ".join(get_tool(name)["description"].split())
+    )
+    assert differing == []
+
+
 def test_arguments_carry_the_catalog_description_and_keep_their_type_and_default():
     _server, tools = listed()
     described = 0

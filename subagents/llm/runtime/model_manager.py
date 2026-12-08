@@ -878,6 +878,36 @@ class ModelManager:
 
             return unloaded
 
+    def _clear_room_for_hub(
+        self,
+        model_key: str,
+    ) -> list[str]:
+        """Unload every other non-pinned backend before the hub generates, when the deployment asks for it
+        (``model_hub_generates_alone``; owner, 8 Dec 2026: strictly one model in VRAM). Specialists are untouched:
+        only a hub generation clears room, and pinned models always stay."""
+        if not (
+            getattr(self.settings, "model_hub_generates_alone", False)
+            and model_key == self.settings.hub_model_key
+        ):
+            return []
+
+        with self._residency_lock:
+            others = [
+                key
+                for key in self.registry.list_loaded_models()
+                if key != model_key and key not in self.residency.pinned_model_keys
+            ]
+            unloaded = []
+            for key in others:
+                print(
+                    "[MODEL] Single-model rule: unloading "
+                    f"'{key}' before the hub generates"
+                )
+                if self.registry.unload(key):
+                    self.residency.forget(key)
+                    unloaded.append(key)
+            return unloaded
+
     def _post_generation_cleanup(
         self,
         model_key: str,
@@ -964,6 +994,10 @@ class ModelManager:
             )
         )
 
+        self._clear_room_for_hub(
+            model_key
+        )
+
         try:
             return (
                 backend.generate(
@@ -1006,6 +1040,10 @@ class ModelManager:
             self.load(
                 model_key
             )
+        )
+
+        self._clear_room_for_hub(
+            model_key
         )
 
         try:

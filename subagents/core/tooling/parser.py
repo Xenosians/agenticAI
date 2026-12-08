@@ -59,6 +59,13 @@ def parse_tool_calls(
 
         parsed = repaired
 
+    # One complete call written without the array around it (live 6-8 Dec 2026: a worker answered
+    # {"name": "network_interface_status", "arguments": {"interface": "lan"}} and the step failed). Only an object
+    # whose keys are exactly "name" and "arguments" is taken, as that one call; nothing is inferred, and every
+    # other object (routing context echoed back, extra keys) is still refused below.
+    if isinstance(parsed, dict) and set(parsed) == {"name", "arguments"}:
+        parsed = [parsed]
+
     if not isinstance(parsed, list):
         raise ValueError(
             "Worker response must be a JSON array."
