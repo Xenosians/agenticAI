@@ -210,7 +210,12 @@ class LabScanner:
                 known_ids.add(lease_id)
         return held, False
 
-    def scan(self, target_vmid: int) -> dict:
+    def scan(self, target_vmid: int, within: dict | None = None) -> dict:
+        """One scan of one lab target.
+
+        ``within``: the lease a Janus task already holds on the target, the CI run's (SRS 2.0 NFR-047 "scans reuse
+        the CI lease"; owner, 8 Dec 2026: lab scans inside the CI window). The target is then neither leased again
+        nor stopped here: only Kali is started and stopped, and the task stops its own VM after."""
         address = self.targets.get(target_vmid)
         if address is None:
             return {"outcome": "refused", "target_vmid": target_vmid,
@@ -228,13 +233,20 @@ class LabScanner:
         if not isinstance(active_before, dict):
             self.ledger.record("lab_scan_error", subject=subject, reason="lease state unavailable (invalid shape)")
             return {"outcome": "error", "target_vmid": target_vmid, "reason": "lease_state_unreadable"}
+        in_task_lease = within is not None
+        if in_task_lease and not (isinstance(within, dict) and within.get("vmid") == target_vmid
+                                  and isinstance(active_before.get(target_vmid), dict)
+                                  and active_before[target_vmid].get("id") == within.get("id")):
+            # Only a lease Janus holds on this very target now; anything else starts nothing.
+            return {"outcome": "error", "target_vmid": target_vmid, "reason": "lease_not_held"}
         held = []
-        purpose = f"lab scan of VM {target_vmid}"
-        in_place = False
+        purpose = f"lab scan of VM {target_vmid}" + (" in the CI lease" if in_task_lease else "")
+        in_place = in_task_lease
         try:
             # The target first: a target that is busy (a CI run holds it) starts nothing at all.
             try:
-                held.append(self.leases.acquire(target_vmid, purpose=purpose, minutes=LEASE_MINUTES))
+                if not in_task_lease:
+                    held.append(self.leases.acquire(target_vmid, purpose=purpose, minutes=LEASE_MINUTES))
             except LeaseRefused as refused:
                 # A lab VM that runs on purpose (the model store) and that no Janus task holds is scanned where it
                 # runs: only Kali is started, and making room for Kali never stops the target (live 5 Dec 2026:
@@ -313,7 +325,8 @@ class LabScanner:
         self._save(data)
         self.ledger.record("lab_scan_done", subject=subject,
                            reason=f"{len(found)} open services, {new} new, {resolved} resolved, in {seconds}s"
-                                  + ("; scanned where it runs (only Kali was started)" if in_place else ""))
+                                  + ("; scanned in the CI lease (only Kali was started)" if in_task_lease else
+                                     "; scanned where it runs (only Kali was started)" if in_place else ""))
         return {"outcome": "done", "target_vmid": target_vmid, "open": len(found), "new_findings": new,
                 "resolved": resolved, "seconds": seconds}
 

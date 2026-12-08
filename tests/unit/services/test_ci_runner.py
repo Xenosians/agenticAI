@@ -361,3 +361,45 @@ def test_a_failing_or_killed_chunk_fails_the_suite_but_every_other_chunk_still_r
 def test_a_chunk_that_collects_no_tests_is_not_a_failure(tmp_path):
     result, _calls = _run_chunks(tmp_path, {"test_top": 5})
     assert result.returncode == 0
+
+
+# ---- scans reuse the CI lease (SRS 2.0 NFR-047) ------------------------------------------------------------
+
+def _runner_with_scan(tmp_path, scan, vm=None):
+    ledger = AutomationLedger(tmp_path / "automation")
+    leases, vm = Leases(), vm or Vm()
+    heads = {AI.name: SHA}
+    ci = CiRunner(tmp_path / "ci", vmid=CI_VMID, repositories=[AI], leases=leases, ledger=ledger,
+                  head=lambda name: heads[name], remote=vm, sleep=lambda seconds: None, lab_scan=scan)
+    return ci, leases
+
+
+def test_the_lab_scan_runs_inside_the_ci_lease_before_the_vm_is_stopped(tmp_path):
+    calls = []
+    ci, leases = None, None
+
+    def scan(lease):
+        calls.append((lease["id"], lease["vmid"], list(leases.released)))
+        return {"outcome": "done"}
+
+    ci, leases = _runner_with_scan(tmp_path, scan)
+    results = ci.run_pending()
+    assert [(result["repository"], result["outcome"]) for result in results] == [("ai", "passed")]  # CI's own only
+    assert calls == [("lease0", 102, [])]                 # in the lease, while the VM still runs
+    assert leases.released == ["lease0"]
+
+
+def test_a_failing_lab_scan_never_changes_the_ci_results_or_keeps_the_vm_running(tmp_path):
+    def scan(lease):
+        raise RuntimeError("Kali exploded")
+
+    ci, leases = _runner_with_scan(tmp_path, scan)
+    assert [result["outcome"] for result in ci.run_pending()] == ["passed"]
+    assert leases.released == ["lease0"]
+
+
+def test_a_vm_that_never_answered_gets_no_lab_scan(tmp_path):
+    calls = []
+    ci, leases = _runner_with_scan(tmp_path, lambda lease: calls.append(lease), vm=Vm(reachable_after=10**6))
+    assert [result["outcome"] for result in ci.run_pending()] == ["error"]
+    assert calls == [] and leases.released == ["lease0"]

@@ -208,7 +208,7 @@ class CiRunner:
     def __init__(self, directory: Path, *, vmid: int, repositories, leases, ledger,
                  head: Callable[[str], str], remote: Callable[..., tuple[int, str, str]],
                  report: Callable[[dict], None] | None = None, sleep: Callable[[float], None] = time.sleep,
-                 security=None, candidates=None):
+                 security=None, candidates=None, lab_scan: Callable[[dict], dict | None] | None = None):
         self.directory = Path(directory)
         self.vmid = int(vmid)
         self.repositories = list(repositories)
@@ -218,6 +218,9 @@ class CiRunner:
         self.security = security
         # Snyk act-upon, slice 2 (services/snyk_candidates.py): one upgrade candidate proven per passing suite.
         self.candidates = candidates
+        # Scans reuse the CI lease (SRS 2.0 NFR-047; owner, 8 Dec 2026): given the lease, the lab scan the CI VM is
+        # owed runs while the VM is up, so it is never started a second time only to be scanned.
+        self.lab_scan = lab_scan
 
     # ---- state -----------------------------------------------------------------------------------------------
 
@@ -286,6 +289,11 @@ class CiRunner:
                                self._result(repository, sha, "error", [unreachable]))
             for repository, sha in scan_only if unreachable is None else ():
                 results.append(self._scan_only(repository, sha))
+            if unreachable is None and self.lab_scan is not None:
+                try:
+                    self.lab_scan(lease)
+                except Exception as exc:  # noqa: BLE001 - the lab scan is extra: it never changes CI's results
+                    print(f"[CI] lab scan in the CI lease failed error={type(exc).__name__}")
         finally:
             self.leases.release(lease["id"], reason=f"CI finished: {subjects}")
         return results

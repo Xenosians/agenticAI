@@ -273,3 +273,33 @@ def test_a_target_a_janus_task_holds_is_still_left_alone(tmp_path):
     scan = LabScanner(tmp_path / "scans", lab=LAB, leases=leases, ledger=ledger, kali=kali, sleep=lambda s: None)
     assert scan.scan(102)["outcome"] == "waiting"
     assert leases.held == [] and kali.commands == []
+
+
+# ---- scans reuse the CI lease (SRS 2.0 NFR-047; owner, 8 Dec 2026: "lab scans inside the CI window") --------
+
+def test_a_scan_inside_the_ci_lease_starts_only_kali_and_never_stops_the_ci_vm(tmp_path):
+    """Live 3-8 Dec 2026: the ci-build VM was started 9 times only to be scanned, each time stopping the model store
+    for room. Inside the CI lease the target already runs under Janus's own lease: only Kali is started (making room
+    never stops the CI VM), only Kali is stopped, and the CI run stops its own VM after."""
+    ledger = AutomationLedger(tmp_path / "automation")
+    leases = KnowingLeases(held_by_janus={102})
+    kali = Kali()
+    scan = LabScanner(tmp_path / "scans", lab=LAB, leases=leases, ledger=ledger, kali=kali, sleep=lambda s: None)
+    result = scan.scan(102, within={"id": "task-102", "vmid": 102})
+    assert result["outcome"] == "done"
+    assert [lease["vmid"] for lease in leases.held] == [104]          # only Kali was started
+    assert leases.released == ["lease-104"]                           # the CI lease is never released here
+    assert (104, (102,)) in leases.keep                                # making room for Kali never stops 102
+    assert any(command.startswith("nmap ") and command.endswith(" 10.250.0.101") for command in kali.commands)
+    done = [row for row in ledger.recent() if row["action"] == "lab_scan_done"]
+    assert done and "in the CI lease" in done[0]["reason"]
+
+
+def test_a_scan_names_only_a_lease_janus_holds_on_that_target(tmp_path):
+    ledger = AutomationLedger(tmp_path / "automation")
+    leases = KnowingLeases(held_by_janus={102})
+    kali = Kali()
+    scan = LabScanner(tmp_path / "scans", lab=LAB, leases=leases, ledger=ledger, kali=kali, sleep=lambda s: None)
+    for within in ({"id": "someone-else", "vmid": 102}, {"id": "task-102", "vmid": 101}):
+        assert scan.scan(102, within=within) == {"outcome": "error", "target_vmid": 102, "reason": "lease_not_held"}
+    assert leases.held == [] and leases.released == [] and kali.commands == []

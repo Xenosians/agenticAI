@@ -1092,3 +1092,92 @@ def test_the_board_names_each_kind_of_work_its_interval_and_when_it_runs_next(tm
     assert set(board) >= {"schedule", "qa_user", "snyk", "lab_findings", "self_learning", "idle_ready", "gpu"}
     text = json.dumps(board)
     assert "/home/" not in text and "10.77." not in text and "known_hosts" not in text
+
+
+# ---- scans reuse the CI lease (SRS 2.0 NFR-047; owner, 8 Dec 2026: "lab scans inside the CI window") --------
+
+class LeaseScans(Scans):
+    """Records each scan with the lease it ran in, and its outcome in the ledger as the real scanner does."""
+
+    def __init__(self, ledger):
+        super().__init__()
+        self.ledger, self.within = ledger, []
+
+    def scan(self, vmid, within=None):
+        self.targets.append(vmid)
+        self.within.append(within)
+        self.ledger.record("lab_scan_done", subject=f"{vmid} {LAB['scans']['targets'][vmid]}", reason="0 open services")
+        return {"outcome": "done", "target_vmid": vmid, "new_findings": 0}
+
+
+def _ci_scan_service(tmp_path, monkeypatch):
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    monkeypatch.setattr(service_module, "automation_policy", lambda: LAB)
+    service, _runtime, _specialists = build(tmp_path, monkeypatch)
+    monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: [])
+    service.ci_runner = SimpleNamespace(run_pending=lambda: [])       # CI exists; nothing new to test
+    service.lab_scanner = LeaseScans(service.ledger)
+    clock = [1000.0]
+    monkeypatch.setattr(service_module.time, "monotonic", lambda: clock[0])
+    service._last_activity = -10**6
+    return service, service_module, clock
+
+
+def test_the_ci_vms_scan_turn_goes_to_its_next_ci_lease_and_runs_there_once(tmp_path, monkeypatch):
+    """Live 3-8 Dec 2026: the ci-build VM (102) was started 9 times only to be scanned, each start stopping the model
+    store for room. Its turn now goes to its next CI lease: nothing is started for it by the scan pass, and the CI
+    run scans it beside the running VM, once per turn."""
+    import asyncio
+
+    service, _module, _clock = _ci_scan_service(tmp_path, monkeypatch)
+    service._scan_turn = 1                                            # 102's turn
+    asyncio.run(service.run_cycle())
+    assert service.lab_scanner.targets == []                          # nothing started by the scan pass
+    handed = [row for row in service.ledger.recent() if row["action"] == "lab_scan_deferred"]
+    assert len(handed) == 1 and handed[0]["subject"].startswith("102 ") and "CI" in handed[0]["reason"]
+    lease = {"id": "ci-lease", "vmid": 102}
+    assert service._scan_in_ci_lease(lease)["outcome"] == "done"
+    assert service.lab_scanner.targets == [102] and service.lab_scanner.within == [lease]
+    assert service._scan_in_ci_lease(lease) is None                   # once per turn: the next CI run scans nothing
+    assert service._scan_in_ci_lease({"id": "other", "vmid": 101}) is None
+    assert service.lab_scanner.targets == [102]
+
+
+def test_a_turn_no_ci_lease_picked_up_is_scanned_on_its_own_one_rotation_later(tmp_path, monkeypatch):
+    """A quiet repository may not run CI for a while: a hand-over nobody picked up by the CI VM's next turn is
+    scanned on its own, as before, so the CI VM is never left unscanned."""
+    import asyncio
+
+    service, service_module, _clock = _ci_scan_service(tmp_path, monkeypatch)
+    service.ledger.record("lab_scan_deferred", subject="102 10.250.0.101", reason="its next CI lease scans it")
+    _one_interval_later(monkeypatch, service_module)
+    service._scan_turn = 1
+    asyncio.run(service.run_cycle())
+    assert service.lab_scanner.targets == [102] and service.lab_scanner.within == [None]
+
+
+def test_without_a_ci_runner_the_ci_vm_is_scanned_in_turn_as_before(tmp_path, monkeypatch):
+    import asyncio
+
+    service, _module, _clock = _ci_scan_service(tmp_path, monkeypatch)
+    service.ci_runner = None
+    service._scan_turn = 1
+    asyncio.run(service.run_cycle())
+    assert service.lab_scanner.targets == [102] and service.lab_scanner.within == [None]
+    assert service._scan_in_ci_lease({"id": "ci-lease", "vmid": 102}) is None
+
+
+def test_the_ci_runner_is_built_with_the_scan_in_its_lease(tmp_path, monkeypatch):
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    monkeypatch.setattr(service_module, "automation_policy", lambda: LAB)
+    key, pinned = tmp_path / "janus-vm_ed25519", tmp_path / "janus-ci-build_known_hosts"
+    key.write_text("test key", encoding="utf-8")
+    pinned.write_text("ci-build host key", encoding="utf-8")
+    monkeypatch.setattr(service_module, "CI_KEY", key)
+    monkeypatch.setattr(service_module, "CI_KNOWN_HOSTS", pinned)
+    service, _runtime, _specialists = build(tmp_path, monkeypatch)
+    assert service.ci_runner.lab_scan == service._scan_in_ci_lease

@@ -1367,6 +1367,7 @@ class ContinualAutomationService:
             remote=ssh_remote(host=ci["host"], user=ci["user"], key=CI_KEY, known_hosts=CI_KNOWN_HOSTS),
             security=security,
             candidates=candidates,
+            lab_scan=self._scan_in_ci_lease,
         )
 
     def _committed_pins(
@@ -1654,6 +1655,16 @@ class ContinualAutomationService:
         for _ in range(len(targets)):
             target = targets[self._scan_turn % len(targets)]
             self._scan_turn += 1
+            if target == self._ci_vmid() and self.ci_runner is not None and not self._scan_owed_to_ci(target):
+                # Scans reuse the CI lease (SRS 2.0 NFR-047; owner, 8 Dec 2026: lab scans inside the CI window): the
+                # CI VM's turn goes to its next CI lease, which scans it while it runs, so nothing is started for it
+                # now (live 3-8 Dec: it was started 9 times only to be scanned). A turn no CI lease picked up by
+                # the next rotation is scanned on its own below, as before.
+                self.ledger.record("lab_scan_deferred", subject=f"{target} {self._scan_address(target)}",
+                                   reason="its next CI lease scans it while the VM runs (scans reuse the CI lease); "
+                                          "nothing was started for it now")
+                print(f"[CONTINUAL] scheduled lab scan target={target} outcome=deferred_to_ci")
+                return {"outcome": "deferred", "target_vmid": target}
             silent_since = self._target_resting(target)
             if silent_since is not None:
                 self.ledger.record(
@@ -1672,6 +1683,45 @@ class ContinualAutomationService:
                 break
         return result
 
+    def _ci_vmid(self) -> int | None:
+        ci = (self.operator_automation or {}).get("ci") or {}
+        try:
+            return int(ci["vmid"])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def _scan_owed_to_ci(self, target: int) -> bool:
+        """Whether the target's newest lab-scan row is a turn handed to CI that no scan attempt has used yet."""
+        try:
+            rows = self.ledger.recent(500)
+        except Exception:  # noqa: BLE001 - an unreadable ledger owes nothing; the turn is scanned on its own
+            return False
+        for row in rows:  # newest first
+            action = str(row.get("action", ""))
+            if not action.startswith("lab_scan") or action == "lab_scan_skipped":
+                continue
+            if str(row.get("subject", "")).split()[:1] == [str(target)]:
+                return action == "lab_scan_deferred"
+        return False
+
+    def _scan_in_ci_lease(
+        self,
+        lease: dict,
+    ) -> dict | None:
+        """The CI VM's lab scan inside a CI lease, when its turn was handed to CI; the CI runner calls this while
+        the VM still runs. Once per handed-over turn; None when nothing is owed."""
+        if self.lab_scanner is None or self.ci_runner is None:
+            return None
+        try:
+            vmid = int((lease or {}).get("vmid"))
+        except (TypeError, ValueError):
+            return None
+        if vmid != self._ci_vmid() or not self._scan_owed_to_ci(vmid):
+            return None
+        result = self.lab_scanner.scan(vmid, within=lease)
+        print(f"[CONTINUAL] lab scan in the CI lease target={vmid} outcome={result.get('outcome')}")
+        return result
+
     def _scan_address(self, target: int) -> str:
         targets = ((self.operator_automation or {}).get("scans") or {}).get("targets", {})
         return str(targets.get(target, ""))
@@ -1686,7 +1736,8 @@ class ContinualAutomationService:
         own = []
         for row in rows:  # newest first
             action = str(row.get("action", ""))
-            if not action.startswith("lab_scan") or action in {"lab_scan_skipped", "lab_scan_waiting"}:
+            if not action.startswith("lab_scan") or action in {"lab_scan_skipped", "lab_scan_waiting",
+                                                                 "lab_scan_deferred"}:
                 continue
             if str(row.get("subject", "")).split()[:1] != [str(target)]:
                 continue
