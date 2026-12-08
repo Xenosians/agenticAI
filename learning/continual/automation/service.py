@@ -545,6 +545,49 @@ class ContinualAutomationService:
             ),
         }
 
+    def automation_owner(self) -> str | None:
+        """The one account this machine's owner automation belongs to (CONTINUAL_SELF_LEARNING_OWNER, the account its
+        reference datasets are kept for), or None: then nobody may steer it."""
+        owner = os.getenv("CONTINUAL_SELF_LEARNING_OWNER", "").strip()
+        return owner or None
+
+    def board(self) -> dict:
+        """The owner's Automation board (FR-141, slice 1): each kind of work this machine runs, its interval and when
+        it runs next (soonest first), and the latest result of each. Counts and names only: no paths, addresses or
+        keys. Work the machine does not have (no CI VM, no scans, no QA user) is not listed."""
+        now = time.monotonic()
+        kinds = [
+            ("crawl", True, CRAWL_SECONDS, self._next_crawl),
+            ("ci", self.ci_runner is not None, CI_SECONDS, self._next_ci),
+            ("lab_scan", self.lab_scanner is not None, SCAN_SECONDS, self._next_scan),
+            ("self_learning", self.self_learner is not None, SELF_LEARNING_SECONDS, self._next_self_learning),
+            ("repository_docs", bool(self.repository_docs_owner), REPOSITORY_DOCS_SECONDS,
+             self._next_repository_docs),
+            ("qa", self.qa_user is not None, QA_SECONDS, self._next_qa),
+            ("model_store_sync", True, MODEL_SYNC_SECONDS, self._next_model_sync),
+        ]
+        schedule = sorted(
+            ({"kind": kind, "every_seconds": every, "due_in_seconds": round(max(0.0, due - now), 1)}
+             for kind, present, every, due in kinds if present),
+            key=lambda row: (row["due_in_seconds"], row["kind"]),
+        )
+        return {
+            "schedule": schedule,
+            "idle_ready": self._idle_ready(),
+            "gpu": {"active": bool(self.runtime.gpu_scheduler.active),
+                    "queue_depth": int(self.runtime.gpu_scheduler.queue_depth)},
+            "operator_automation": self._operator_automation_status(),
+            "qa_user": self._qa_status(),
+            "snyk": self._snyk_status(),
+            "lab_findings": self._finding_counts(),
+            "self_learning": {"enabled": self.self_learner is not None, "latest": self._latest_self_learning},
+            "repository_docs": ({"enabled": True, "latest": self._latest_repository_docs}
+                                if self.repository_docs_owner else {"enabled": False}),
+            "model_store": self._latest_model_sync,
+            "latest_specialist_cycle": self._latest_specialist_cycle,
+            "latest_remote_dispatch": self._latest_remote_dispatch,
+        }
+
     def _trigger_ready(
         self,
     ) -> bool:

@@ -1054,3 +1054,41 @@ def test_a_rested_target_is_tried_again_after_the_rest(tmp_path, monkeypatch):
     service._scan_turn = 2
     asyncio.run(service.run_cycle())
     assert scans.targets == [103]
+
+
+# ---- the owner's Automation board (FR-141, slice 1) --------------------------------------------------------------
+
+def test_the_automation_owner_is_the_configured_account_and_none_without_one(tmp_path, monkeypatch):
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    monkeypatch.setenv("CONTINUAL_SELF_LEARNING_OWNER", "  owner-account  ")
+    service, _runtime, _specialists = build(tmp_path, monkeypatch)
+    assert service.automation_owner() == "owner-account"
+    monkeypatch.setenv("CONTINUAL_SELF_LEARNING_OWNER", "")
+    assert service.automation_owner() is None
+
+
+def test_the_board_names_each_kind_of_work_its_interval_and_when_it_runs_next(tmp_path, monkeypatch):
+    """What runs next, in the order it is due; work this machine does not have (no CI VM, no scans) is not listed,
+    and nothing on the board reveals a path, address or key."""
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    monkeypatch.setattr(service_module, "automation_policy", lambda: LAB)
+    service, _runtime, _specialists = build(tmp_path, monkeypatch)
+    clock = [5000.0]
+    monkeypatch.setattr(service_module.time, "monotonic", lambda: clock[0])
+    service.ci_runner = None
+    service.lab_scanner = None
+    service.qa_user = QaRunner()
+    service._next_qa = 5600.0
+    service._next_crawl = 5100.0
+    board = service.board()
+    kinds = [row["kind"] for row in board["schedule"]]
+    assert "ci" not in kinds and "lab_scan" not in kinds
+    assert kinds.index("crawl") < kinds.index("qa")
+    qa = next(row for row in board["schedule"] if row["kind"] == "qa")
+    assert qa == {"kind": "qa", "every_seconds": service_module.QA_SECONDS, "due_in_seconds": 600.0}
+    assert set(board) >= {"schedule", "qa_user", "snyk", "lab_findings", "self_learning", "idle_ready", "gpu"}
+    text = json.dumps(board)
+    assert "/home/" not in text and "10.77." not in text and "known_hosts" not in text
