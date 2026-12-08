@@ -928,6 +928,16 @@ class Settings(
         False
     )
 
+    # External model first, local model when it cannot be reached (owner decision 8 Dec 2026). A step whose
+    # selected connection cannot be reached (no connection, a timeout, or the provider turning the request away
+    # for now) runs on the local model that step uses without a connection, and the rest of the request stays
+    # local. Each such step is named in the job's result (`local_fallbacks`). A connection that answered and failed
+    # (authentication, truncated or malformed output) keeps its error. Off by default: a deployment without a
+    # local model, or one that must never answer from it, keeps the connection's error.
+    local_model_fallback: bool = (
+        False
+    )
+
     # ============================================================
     # MODEL SERVING CACHE / PHYSICAL-BASE REUSE
     #

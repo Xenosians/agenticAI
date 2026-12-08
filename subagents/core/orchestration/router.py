@@ -731,6 +731,10 @@ class LLMRouter:
                 output_tokens, budget.dropped_messages,
             )
 
+        # Whether the owner's connection was selected for routing, read before the
+        # generation: a local fallback during it must not change what was chosen.
+        connection_selected = selected_profile(stage=InferenceStage.SEMANTIC_ROUTING) is not None
+
         response = (
             await self.inference.generate(
                 model_key=(
@@ -770,7 +774,7 @@ class LLMRouter:
                 # for these ineligible traces. Actual messages are still hashed.
                 self.model_profile_resolver
                 if (not local_compact and candidates is None
-                    and selected_profile(stage=InferenceStage.SEMANTIC_ROUTING) is None
+                    and not connection_selected
                     and not (execution_selection.get() or {}).get("dataset_id"))
                 else None
             ),

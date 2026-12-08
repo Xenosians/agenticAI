@@ -1215,7 +1215,7 @@ async def execute_job(
         )
 
         from services.extensions.context import (
-            answer_references, answer_skills, owner_execution, private_request,
+            answer_local_fallbacks, answer_references, answer_skills, owner_execution, private_request,
         )
         from services.job_progress import job_progress
         from subagents.llm.runtime.scheduler import job_turn
@@ -1234,6 +1234,8 @@ async def execute_job(
                 # and the owner's skills that guided the answer.
                 references = answer_references()
                 skills = answer_skills()
+                # Steps that ran on the local model because the selected connection could not be reached.
+                fallbacks = answer_local_fallbacks()
                 private = private_request(profile, has_dataset)
                 from api.workflows import persist_workflow_continuation
                 workflow = persist_workflow_continuation(runtime, payload, result)
@@ -1252,6 +1254,9 @@ async def execute_job(
 
         if skills:
             result_dict["skills"] = skills
+
+        if fallbacks:
+            result_dict["local_fallbacks"] = fallbacks
 
         print(
             "[JOB] AI finished "
@@ -1565,6 +1570,7 @@ async def lifespan(
             scheduler=(
                 gpu_scheduler
             ),
+            local_fallback=settings.local_model_fallback,
         )
     )
 

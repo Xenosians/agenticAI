@@ -19,11 +19,31 @@ from subagents.llm.runtime.observability import (
 from subagents.llm.runtime.scheduler import GpuScheduler, InferencePriority
 from subagents.llm.runtime.background import BackgroundYielded
 from subagents.llm.runtime.stages import ANSWER_STAGES, InferenceStage, StagePolicy, resolve_stage_policy
+from services.extensions.diagnostics import ExternalProviderError, HarnessFailure
 from services.job_metrics import report_inference_metric
 
 
 _LOGGER = logging.getLogger(__name__)
 _Observation = TypeVar("_Observation")
+
+# A connection that could not be reached or turned the request away for now: no answer came back, so the step may
+# run on its local model instead (LOCAL_MODEL_FALLBACK). A connection that answered and failed (authentication,
+# truncated or malformed output) keeps its error: the local model would hide a fault the owner must fix.
+UNREACHABLE = frozenset({
+    "provider_connection_failed", "provider_timeout", "provider_unavailable", "provider_overloaded",
+    "provider_rate_limited",
+})
+
+
+def local_chat_messages(messages: list[dict]) -> list[dict]:
+    """Messages for a local model, which has never seen an instruction placed after the conversation started.
+
+    The external path sends the host's later instructions (a validated target, a reviewed workflow step) as system
+    messages; the local path writes the same instructions as user messages, which is what the local models were
+    trained and evaluated on (AgentRuntime: "system" only with a selected connection). The text is unchanged.
+    """
+    return [message if index == 0 or message.get("role") != "system" else {**message, "role": "user"}
+            for index, message in enumerate(messages)]
 
 
 def _observe(label: str, callback: Callable[[], _Observation]) -> _Observation | None:
@@ -150,11 +170,15 @@ class InferenceCoordinator:
         scheduler: GpuScheduler,
         memory_sampler: MemorySampler | None = None,
         metric_sink: MetricSink | None = None,
+        *,
+        local_fallback: bool = False,
     ) -> None:
         self.model_manager = model_manager
         self.scheduler = scheduler
         self.memory_sampler = memory_sampler if memory_sampler is not None else capture_cuda_memory
         self.metric_sink = metric_sink if metric_sink is not None else emit_inference_metric
+        # LOCAL_MODEL_FALLBACK: a step whose selected connection cannot be reached runs on its local model.
+        self.local_fallback = local_fallback
 
     async def generate(
         self,
@@ -166,10 +190,30 @@ class InferenceCoordinator:
         stage: InferenceStage | str,
         repair_of: InferenceStage | str | None = None,
     ) -> str:
-        return await self._execute(
+        options = dict(
             operation="generate", model_key=model_key, messages=messages,
             max_new_tokens=max_new_tokens, priority=priority, stage=stage, repair_of=repair_of,
         )
+        try:
+            return await self._execute(**options)
+        except (ExternalProviderError, HarnessFailure) as error:
+            if not self._falls_back(error, model_key, stage, repair_of):
+                raise
+        # The connection is now marked unreachable for this request, so the same
+        # step resolves to its local model, exactly as it would without one.
+        return await self._execute(**options, local_messages=True)
+
+    def _falls_back(self, error, model_key, stage, repair_of) -> bool:
+        """Whether this step may run on its local model after its connection could not be reached."""
+        from services.extensions.context import record_local_fallback, selected_profile
+        if not self.local_fallback or error.category not in UNREACHABLE or not self.model_manager.exists(model_key):
+            return False
+        profile = selected_profile(stage=stage, repair_of=repair_of)
+        if profile is None or not record_local_fallback(profile, stage=stage, repair_of=repair_of,
+                                                        reason=error.category):
+            return False
+        print(f"[PROVIDER] Local fallback stage={InferenceStage(stage).value} reason={error.category}")
+        return True
 
     async def warm(
         self,
@@ -185,6 +229,7 @@ class InferenceCoordinator:
 
     async def _execute(
         self, *, operation, model_key, messages, max_new_tokens, priority, stage, repair_of,
+        local_messages=False,
     ):
         from services.extensions.budget import ExternalInferenceBudgetError
         from services.extensions.context import OUTBOUND_BACKENDS, active_role, selected_profile, with_retrieval
@@ -267,6 +312,8 @@ class InferenceCoordinator:
 
             if not self.model_manager.exists(model_key):
                 raise KeyError(f"Model '{model_key}' is not registered.")
+            if local_messages:
+                messages = local_chat_messages(messages)
             if operation == "generate":
                 # Another job holds the local model: say so while this job waits.
                 if await self.scheduler.job_turns.enter(lambda: report_progress("waiting_provider")):

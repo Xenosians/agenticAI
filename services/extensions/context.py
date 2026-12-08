@@ -56,6 +56,13 @@ SKILL_IDENTITY_FIELDS = ("name", "version", "id", "sha256")
 # ToolGateway refuses them for this request; empty outside a request.
 disabled_tools: ContextVar[frozenset[str]] = ContextVar("disabled_tools", default=frozenset())
 
+# Local fallback (owner decision 8 Dec 2026; LOCAL_MODEL_FALLBACK): the connections this request could not reach,
+# which its remaining steps skip for their local models, and one record per step that fell back. None outside a
+# request, so nothing falls back there.
+unreachable_connections: ContextVar[set | None] = ContextVar("unreachable_connections", default=None)
+local_fallbacks: ContextVar[list | None] = ContextVar("local_fallbacks", default=None)
+MAX_LOCAL_FALLBACKS = 10
+
 NETWORKING_ROLE = "networking-specialist"
 
 
@@ -144,6 +151,8 @@ def owner_execution(
     applied_token = applied_skills.set([])
     from services.extensions.tool_switches import ToolSwitches
     disabled_token = disabled_tools.set(ToolSwitches(store).disabled(owner))
+    unreachable_token = unreachable_connections.set(set())
+    fallbacks_token = local_fallbacks.set([])
 
     try:
         # The second value says whether this request found any of the owner's
@@ -154,6 +163,8 @@ def owner_execution(
         )
 
     finally:
+        local_fallbacks.reset(fallbacks_token)
+        unreachable_connections.reset(unreachable_token)
         disabled_tools.reset(disabled_token)
         applied_skills.reset(applied_token)
         request_skills.reset(skills_token)
@@ -337,6 +348,51 @@ def _assigned(role: str | None):
 
 
 def selected_profile(
+    *,
+    stage: InferenceStage | str,
+    repair_of: InferenceStage | str | None = None,
+) -> dict | None:
+    """The connection this step runs on, or None for its local model.
+
+    A connection this request could not reach is skipped: with the local
+    fallback on, the request's remaining steps run on their local models
+    instead of waiting on it again.
+    """
+    profile = _selected_connection(stage=stage, repair_of=repair_of)
+    if profile is not None and _connection_key(profile) in (unreachable_connections.get() or ()):
+        return None
+    return profile
+
+
+def _connection_key(profile: dict):
+    return profile.get("id") or (profile.get("backend"), profile.get("url"), profile.get("model"))
+
+
+def record_local_fallback(profile: dict, *, stage, repair_of, reason: str) -> bool:
+    """Record that a step runs on its local model because this connection could not be reached.
+
+    The connection counts as unreachable for the rest of the request. False
+    outside a request, where nothing falls back.
+    """
+    unreachable, sink = unreachable_connections.get(), local_fallbacks.get()
+    if unreachable is None or sink is None:
+        return False
+    unreachable.add(_connection_key(profile))
+    if len(sink) < MAX_LOCAL_FALLBACKS:
+        sink.append({
+            "stage": InferenceStage(stage).value,
+            "repair_of": InferenceStage(repair_of).value if repair_of is not None else None,
+            "reason": reason,
+        })
+    return True
+
+
+def answer_local_fallbacks() -> list[dict]:
+    """The steps of this request that ran on their local model instead of an unreachable connection."""
+    return [dict(item) for item in (local_fallbacks.get() or [])]
+
+
+def _selected_connection(
     *,
     stage: InferenceStage | str,
     repair_of: InferenceStage | str | None = None,

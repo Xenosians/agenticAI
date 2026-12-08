@@ -133,6 +133,15 @@ runtime reports that failure and never discards invented arguments to force a
 successful result. No model weights or existing users' preferences are changed
 when deploying this option.
 
+**Local fallback (`LOCAL_MODEL_FALLBACK`, operator setting, off by default).** When it is on and a step's
+connection cannot be reached (no connection, a timeout, or the provider turning the request away after its
+retries), that step runs on the local model it uses without a connection, and the request's remaining steps stay
+local instead of waiting on the same connection again. A connection that answered and failed (authentication,
+truncated or malformed output) keeps its error, so a fault the owner must fix is never hidden. The job result lists
+each such step under `local_fallbacks` (`stage`, `repair_of`, `reason`), and its inference metrics show the
+connection's failed attempt next to the local one. A deployment without local models, or one whose answers must
+never come from them, leaves it off.
+
 ## Datasets and retrieval
 
 Upload UTF-8 text, Markdown, CSV, JSON or a supported plain-text source/config
