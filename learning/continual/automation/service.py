@@ -1111,7 +1111,18 @@ class ContinualAutomationService:
                     self.runtime, self.promotions, agent, key
                 )
             )
+            # A promotion for an agent the running hub does not register yet waits for it (live 6 Dec 2026: the
+            # owner's CLI switch came three minutes after the CLI candidate passed); read at each judgement.
+            self._specialist_trainer.agent_registered = self._agent_registered
         return self._specialist_trainer
+
+    def _agent_registered(self, agent: str) -> bool:
+        """Whether the running hub registers the agent now; True without a hub (activation then decides)."""
+        hub = getattr(self.runtime, "hub", None)
+        registry = getattr(getattr(hub, "runtime", None), "agent_registry", None)
+        if registry is None:
+            return True
+        return bool(registry.exists(agent))
 
     async def _tend_remote_worker(
         self,

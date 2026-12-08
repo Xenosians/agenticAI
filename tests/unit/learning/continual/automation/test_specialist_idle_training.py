@@ -740,6 +740,103 @@ def test_a_failed_activation_rolls_the_promotion_back(tmp_path, monkeypatch):
     assert record["model_key"] == "small-trained" and record["canary"]["state"] == "rolled_back"
 
 
+def finished_run(monkeypatch, adapter: Path) -> None:
+    """The run folder a worker leaves (``result.json`` naming its checked ``final`` adapter), as on the live machine,
+    so a waiting candidate is judged again from its own run."""
+    from learning.worker.stages import fingerprint_directory
+
+    (adapter / "adapter_model.safetensors").write_bytes(b"weights")
+    (adapter.parent / "result.json").write_text(json.dumps({
+        "job_id": adapter.parent.name, "outcome": "trained", "final_adapter": adapter.name,
+        "final_adapter_sha256": fingerprint_directory(adapter)}), encoding="utf-8")
+    monkeypatch.setattr(specialists_module, "candidate_manifest",
+                        lambda target, candidate, run_directory: SimpleNamespace(
+                            adapter_directory=candidate["adapter_directory"], output_directory=str(run_directory),
+                            base_model_path="/models/base", worker_prompt_profile="compact"))
+
+
+def test_a_promotion_for_an_agent_not_registered_yet_waits_and_is_retried_when_it_registers(tmp_path, monkeypatch):
+    """Live 6 Dec 2026: the CLI specialist's candidate passed 8/8 at 00:36Z, but the owner's switch that registers
+    cli-specialist was created at 00:39Z, so activation raised KeyError and the candidate was recorded as rejected:
+    never tried again for the same inputs. An agent that is not registered yet is not a verdict on the candidate:
+    it waits (nothing is promoted meanwhile) and is promoted at the first idle cycle after the agent registers,
+    without training again."""
+    idle, adapter = promoting_trainer(tmp_path, monkeypatch, candidate=report(8, 9), serving=report(7, 9))
+    finished_run(monkeypatch, adapter)
+    trained = []
+    original_train = specialists_module.train_candidate
+
+    registered = {"account-specialist": False}
+    activated = []
+
+    def activate(agent, key):
+        if not registered[agent]:
+            raise KeyError(f"Agent '{agent}' is not registered.")
+        activated.append((agent, key))
+
+    idle.activate = activate
+    idle.agent_registered = lambda agent: registered[agent]
+    result = asyncio.run(idle.run_cycle())
+    assert (result.outcome, result.reason) == ("waiting_for_agent", "agent_not_registered")
+    assert activated == []
+    # Nothing serves the candidate yet: the promotion record is not written (or not left watching).
+    overrides = tmp_path / "serving-overrides.json"
+    assert not overrides.exists() or json.loads(overrides.read_text(encoding="utf-8")).get(
+        "account-specialist", {}).get("canary", {}).get("state") != "watching"
+    # While the agent is still missing, an idle cycle neither trains again nor promotes.
+    monkeypatch.setattr(specialists_module, "train_candidate",
+                        lambda **kwargs: trained.append(kwargs) or original_train(**kwargs))
+    assert asyncio.run(idle.run_cycle()) is None
+    assert trained == [] and activated == []
+    # The owner's switch registers the agent: the next idle cycle promotes the same candidate, no new training.
+    registered["account-specialist"] = True
+    result = asyncio.run(idle.run_cycle())
+    assert result.outcome == "promoted" and trained == []
+    assert activated == [("account-specialist", result.reason)]
+    record = json.loads(overrides.read_text(encoding="utf-8"))["account-specialist"]
+    assert record["adapter"] == str(adapter) and record["canary"]["state"] == "watching"
+    assert idle.store.last(idle.targets[0])["outcome"] == "promoted"
+
+
+def test_a_waiting_candidate_is_dropped_when_its_inputs_change(tmp_path, monkeypatch):
+    """New material makes a new candidate: the old waiting one is not judged again, a new run is trained."""
+    idle, adapter = promoting_trainer(tmp_path, monkeypatch, candidate=report(8, 9), serving=report(7, 9))
+    finished_run(monkeypatch, adapter)
+    registered = {"account-specialist": False}
+    idle.activate = lambda agent, key: None
+    idle.agent_registered = lambda agent: registered[agent]
+    assert asyncio.run(idle.run_cycle()).outcome == "waiting_for_agent"
+    target = idle.targets[0]
+    assert idle.store.needs_training(target, "another-fingerprint") is True
+    assert idle.store.needs_training(target, idle.store.last(target)["fingerprint"]) is False
+    # The reviewed material changes, then the agent registers: the next cycle trains from the new material.
+    trained = []
+    original_train = specialists_module.train_candidate
+    monkeypatch.setattr(specialists_module, "train_candidate",
+                        lambda **kwargs: trained.append(kwargs["target"].name) or original_train(**kwargs))
+    idle.catalog_fingerprint = lambda _target: "catalog-changed"
+    registered["account-specialist"] = True
+    result = asyncio.run(idle.run_cycle())
+    assert trained == ["account"] and result.outcome == "promoted"
+
+
+def test_a_rejected_activation_from_before_the_fix_waits_like_a_new_one(tmp_path, monkeypatch):
+    """The live record from 6 Dec (outcome rejected, reason activation_failed, gate passed) is the same situation:
+    it is promoted once its agent is registered instead of staying rejected for good."""
+    idle, adapter = promoting_trainer(tmp_path, monkeypatch, candidate=report(8, 9), serving=report(7, 9))
+    finished_run(monkeypatch, adapter)
+    target = idle.targets[0]
+    fingerprints = idle._fingerprints()
+    idle.store.record(target, fingerprint=fingerprints[target.name], outcome="rejected", reason="activation_failed",
+                      candidate=str(adapter), gate_passed=True, passed=8, total=9, serving_passed=7,
+                      run_directory=str(adapter.parent))
+    activated = []
+    idle.activate = lambda agent, key: activated.append((agent, key))
+    idle.agent_registered = lambda agent: True
+    result = asyncio.run(idle.run_cycle())
+    assert result.outcome == "promoted" and activated == [("account-specialist", result.reason)]
+
+
 # ---- Proxmox first (owner decision 1, 18 Nov 2026): the trainer container takes what fits it ----
 
 class FakeRemote:

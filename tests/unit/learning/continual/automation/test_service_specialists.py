@@ -269,6 +269,33 @@ def test_a_promotion_registers_its_profile_and_swaps_the_agents_model_in_the_run
     assert registry.get("proxmox-specialist").model == "proxmox-auto-1"
 
 
+def test_the_trainer_asks_the_running_hub_whether_an_agent_is_registered(monkeypatch, tmp_path):
+    """A promotion for an agent the hub does not register yet waits (live 6 Dec 2026, the CLI specialist): the
+    trainer reads the running hub's agent registry, so an owner switch that registers the agent later counts."""
+    from learning.continual.automation import service as service_module
+    from subagents.core.definitions.registry import AgentRegistry
+    from subagents.core.definitions.types import AgentDefinition
+
+    class Trainer:
+        def __init__(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(service_module, "small_specialist_targets", lambda **kwargs: [])
+    monkeypatch.setattr(service_module, "SpecialistIdleTrainer", Trainer)
+    service, runtime, _specialists = build(tmp_path, monkeypatch)
+    registry = AgentRegistry()
+    runtime.hub = SimpleNamespace(runtime=SimpleNamespace(agent_registry=registry))
+    service._specialist_trainer = None
+    trainer = service._specialists()
+    assert trainer.agent_registered("cli-specialist") is False
+    registry.register(AgentDefinition(name="cli-specialist", description="d", model="hub-main", tools=["cli_run"]))
+    assert trainer.agent_registered("cli-specialist") is True
+    # A runtime without a hub (tests, a service built before the hub) never blocks a promotion here: activation
+    # still fails loudly and is rolled back if the agent is missing.
+    del runtime.hub
+    assert trainer.agent_registered("cli-specialist") is True
+
+
 def test_an_activation_without_its_profile_changes_nothing_and_says_so(tmp_path):
     import pytest
 

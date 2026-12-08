@@ -254,8 +254,12 @@ class SpecialistCandidateStore:
     """
 
     DONE = {"candidate", "rejected", "promoted"}
-    PENDING = {"dispatched", "fetched"}
+    # ``waiting_for_agent``: a candidate Janus would promote, but its agent is not registered in the running hub yet
+    # (live 6 Dec 2026: the owner's CLI switch was created three minutes after the CLI candidate passed 8/8). It is
+    # not a verdict: the same run is judged again once the agent registers, without training again.
+    PENDING = {"dispatched", "fetched", "waiting_for_agent"}
     FAILED = "failed"
+    WAITING_FOR_AGENT = "waiting_for_agent"
 
     def __init__(self, directory: Path):
         self.path = Path(directory) / "specialists.json"
@@ -274,12 +278,25 @@ class SpecialistCandidateStore:
             entry = self._load().get(target.name)
             return entry if isinstance(entry, dict) else None
 
+    @classmethod
+    def waits_for_agent(cls, last: dict | None) -> bool:
+        """A run whose promotion waits for its agent to register: recorded so since 8 Dec 2026, or before as
+        ``rejected``/``activation_failed`` with the held-out gate passed (the only way an activation then failed)."""
+        if not last:
+            return False
+        if last.get("outcome") == cls.WAITING_FOR_AGENT:
+            return True
+        return (last.get("outcome") == "rejected" and last.get("reason") == "activation_failed"
+                and bool(last.get("gate_passed")) and bool(last.get("candidate")))
+
     def needs_training(self, target: SpecialistTarget, fingerprint: str, *, worker_digest: str | None = None,
                        now: datetime | None = None) -> bool:
         with self._lock:
             last = self.last(target)
             if not last or last.get("fingerprint") != fingerprint:
                 return True
+            if self.waits_for_agent(last):
+                return False                     # the trained candidate waits; nothing new to train from
             outcome = last.get("outcome")
             recorded = last.get("worker_digest")
             worker_changed = bool(worker_digest and recorded and recorded != worker_digest)
@@ -326,7 +343,7 @@ class SpecialistCandidateStore:
 @dataclass
 class SpecialistCycleResult:
     specialist: str
-    outcome: str  # candidate | rejected | interrupted | failed | dispatched | fetched
+    outcome: str  # candidate | rejected | interrupted | failed | dispatched | fetched | waiting_for_agent | promoted
     reason: str | None = None
     candidate: str | None = None
     gate_passed: bool | None = None
@@ -589,6 +606,9 @@ class SpecialistIdleTrainer:
         self.serving_model: Callable[[SpecialistTarget], str | None] = self._serving_model
         # Makes a promotion serve in this running process (set by the service; a no-op until then).
         self.activate: Callable[[str, str], None] = lambda _agent, _key: None
+        # Whether the running hub registers an agent now (set by the service). A promotion for an agent that is
+        # not registered waits for it instead of failing (some agents exist only behind an owner's switch).
+        self.agent_registered: Callable[[str], bool] = lambda _agent: True
 
     def _fingerprints(self) -> dict[str, str]:
         return {target.name: target.fingerprint(catalog=self.catalog_fingerprint(target))
@@ -862,6 +882,9 @@ class SpecialistIdleTrainer:
         if fetched:
             return await self._judge_fetched(*fetched[0])
         fingerprints = await asyncio.to_thread(self._fingerprints)
+        ready = self._waiting_and_registered(fingerprints)
+        if ready is not None:
+            return await self._judge_fetched(*ready)
         digest = await asyncio.to_thread(self._digest)
         target = self.store.next_target([target for target in self.targets if not self._defer_to_remote(target)
                                          and self._local(target)], fingerprints, worker_digest=digest)
@@ -961,6 +984,13 @@ class SpecialistIdleTrainer:
         if refusal is not None or serving_key is None:
             result.outcome, result.reason = "rejected", refusal or "no_serving_model"
             return result
+        if not self.agent_registered(target.specialist):
+            # Not a verdict on the candidate: nothing serves it yet and nothing is written; the next idle cycle
+            # after the agent registers judges this run again (run_cycle) and promotes it then.
+            result.outcome, result.reason = SpecialistCandidateStore.WAITING_FOR_AGENT, "agent_not_registered"
+            print(f"[CONTINUAL] specialist promotion waits for its agent specialist={target.name} "
+                  f"agent={target.specialist} heldout={candidate.passed}/{candidate.total}")
+            return result
         key = f"{target.name}-auto-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
         self.promotions.promote(agent=target.specialist, model_key=key, previous_key=serving_key,
                                 adapter=str(manifest.adapter_directory),
@@ -1007,6 +1037,21 @@ class SpecialistIdleTrainer:
             if specialist == target.specialist:
                 return True
         return False
+
+    def _waiting_and_registered(self, fingerprints: dict[str, str]) -> tuple[SpecialistTarget, dict] | None:
+        """The first candidate waiting for its agent whose agent is registered now, trained from the material the
+        specialist has now (new material trains a new candidate instead), with its run to judge again."""
+        for target in self.targets:
+            last = self.store.last(target)
+            if not SpecialistCandidateStore.waits_for_agent(last) or not self.agent_registered(target.specialist):
+                continue
+            if last.get("fingerprint") != fingerprints.get(target.name):
+                continue
+            run_directory = last.get("run_directory") or (str(Path(last["candidate"]).parent)
+                                                          if last.get("candidate") else None)
+            if run_directory and Path(run_directory).is_dir():
+                return target, {**last, "run_directory": run_directory}
+        return None
 
     async def _judge_fetched(self, target: SpecialistTarget, last: dict) -> SpecialistCycleResult:
         """A run a remote worker trained: Janus's own gate on this machine, in an idle window."""
