@@ -638,3 +638,61 @@ def test_the_listing_query_is_signed_as_sent():
                                secret_key=CONFIG.secret_key, region=CONFIG.region, now=moment)["authorization"]
                   for prefix in ("models/", "models%2F")}
     assert len(signatures) == 1
+
+
+def test_a_small_stored_file_is_read_only_when_it_matches_its_hash_and_size(tmp_path):
+    """The settings page reads each adapter's config and each model's config from the store (owner, 8 Dec 2026:
+    list every model in the store): the bytes must be the stored ones, and a large file is never pulled."""
+    fake = FakeS3()
+    s3 = store(fake)
+    folder = model_folder(tmp_path, "Small", {"config.json": b'{"model_type": "qwen3"}',
+                                              "model.safetensors": b"w" * 64})
+    s3.put_model(folder)
+    manifest = s3.manifest("Small")
+    assert s3.read_file(manifest, "config.json") == b'{"model_type": "qwen3"}'
+    assert s3.read_file(manifest, "missing.json") is None
+    assert s3.read_file(manifest, "model.safetensors", limit=10) is None
+    # Bytes that do not match the manifest's hash are not returned.
+    blob = next(key for key in fake.objects if key.endswith(manifest["files"]["config.json"]["sha256"]))
+    fake.objects[blob] = b'{"model_type": "evil"}'
+    assert s3.read_file(manifest, "config.json") is None
+
+
+def test_a_model_is_copied_from_another_store_with_every_blob_checked(tmp_path):
+    """One canonical store (owner, 8 Dec 2026: CT 993 janus-data is the single store): entries that exist only on
+    the older store are copied across, each blob checked against its SHA-256 on the way, the manifest written last
+    and never over a different one."""
+    old_fake, new_fake = FakeS3(), FakeS3()
+    old, new = store(old_fake), store(new_fake)
+    folder = model_folder(tmp_path, "Adapter-A", {"adapter_config.json": b'{"r": 16}',
+                                                  "adapter_model.safetensors": b"a" * 128})
+    old.put_model(folder, name="runs/net/net-1")
+    shared = model_folder(tmp_path, "Shared", {"config.json": b"{}", "model.safetensors": b"s" * 64})
+    old.put_model(shared)
+    new.put_model(shared)
+    puts_before = len(new_fake.puts())
+    result = new.copy_from(old, "runs/net/net-1")
+    assert result == {"model": "runs/net/net-1", "version": 1, "copied": 2, "bytes": 128 + 9, "complete": True}
+    assert new.manifest("runs/net/net-1")["files"] == old.manifest("runs/net/net-1")["files"]
+    assert new.verify("runs/net/net-1")["mismatched"] == []
+    # Copying again sends nothing; a blob the new store already holds is never sent.
+    assert new.copy_from(old, "runs/net/net-1")["copied"] == 0
+    assert new.copy_from(old, "Shared")["copied"] == 0
+    assert all("/blobs/" not in path for path in new_fake.puts()[puts_before + 4:])
+    assert new_fake.overwritten == []
+
+
+def test_a_copy_refuses_bytes_that_do_not_match_and_never_replaces_another_manifest(tmp_path):
+    old_fake, new_fake = FakeS3(), FakeS3()
+    old, new = store(old_fake), store(new_fake)
+    old.put_model(model_folder(tmp_path, "M", {"config.json": b"{}", "model.safetensors": b"m" * 32}))
+    blob = next(key for key in old_fake.objects if "/blobs/" in key and old_fake.objects[key] == b"m" * 32)
+    old_fake.objects[blob] = b"x" * 32
+    with pytest.raises(ModelStoreRefused, match="did not match"):
+        new.copy_from(old, "M")
+    assert new.manifest("M") is None
+    # A manifest with other content already in the target is left alone.
+    old_fake.objects[blob] = b"m" * 32
+    new.put_model(model_folder(tmp_path, "Other", {"config.json": b"{}", "model.safetensors": b"o" * 32}), name="M")
+    with pytest.raises(ModelStoreRefused, match="different"):
+        new.copy_from(old, "M")

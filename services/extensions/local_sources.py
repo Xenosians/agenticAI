@@ -70,8 +70,163 @@ def _whole_model(manifest: dict) -> bool:
         str(name).endswith(".safetensors") for name in files)
 
 
+def _adapter(manifest: dict) -> bool:
+    """A LoRA adapter stored on its own: the two files the adapter loader needs, at the top, no whole model."""
+    files = manifest.get("files") if isinstance(manifest, dict) else None
+    return (isinstance(files, dict) and "adapter_config.json" in files and "adapter_model.safetensors" in files
+            and not _whole_model(manifest))
+
+
+# A store file is content-addressed (its SHA-256 names it), so a small file read once is the same for good.
+_SMALL_FILE_LIMIT = 1_000_000
+_small_files: dict[str, object] = {}
+_small_files_lock = threading.Lock()
+
+
+def _small_json(store, manifest: dict, relative: str) -> dict | None:
+    """A small JSON file of a stored entry (a model's or an adapter's config), read once per content hash."""
+    import json
+
+    entry = (manifest.get("files") or {}).get(relative)
+    if not isinstance(entry, dict) or not isinstance(entry.get("sha256"), str):
+        return None
+    if int(entry.get("size", 0)) > _SMALL_FILE_LIMIT:
+        return None
+    digest = entry["sha256"]
+    with _small_files_lock:
+        if digest in _small_files:
+            return _small_files[digest]
+    raw = store.read_file(manifest, relative, limit=_SMALL_FILE_LIMIT)
+    try:
+        value = json.loads(raw) if raw is not None else None
+    except ValueError:
+        value = None
+    value = value if isinstance(value, dict) else None
+    if raw is not None:
+        with _small_files_lock:
+            _small_files[digest] = value
+    return value
+
+
+def adapter_base(store, manifest: dict) -> str | None:
+    """The base an adapter was trained on, as its ``adapter_config.json`` names it (``base_model_name_or_path``)."""
+    config = _small_json(store, manifest, "adapter_config.json")
+    value = config.get("base_model_name_or_path") if config else None
+    return value if isinstance(value, str) else None
+
+
+def _base_in_store(reference: str | None, whole_models: set[str]) -> str | None:
+    """The store name of an adapter's base: its folder name, the repository of a Hugging Face cache folder
+    (``models--org--name/snapshots/<hash>``) or a repository id. None when the base is not a model in the store."""
+    if not reference:
+        return None
+    parts = [part for part in re.split(r"[\\/]", reference) if part]
+    candidates = list(reversed(parts))
+    candidates += [part.split("--")[-1] for part in parts if part.startswith("models--")]
+    for candidate in candidates:
+        if candidate in whole_models:
+            return candidate
+    return None
+
+
+def loadable_family(store, manifest: dict) -> bool:
+    """Whether the generic store path (Transformers ``AutoModelForCausalLM``, no custom code) loads this whole model,
+    read from its ``config.json``. Ministral 3, for one, needs the hub's own loader."""
+    from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
+
+    config = _small_json(store, manifest, "config.json")
+    model_type = config.get("model_type") if config else None
+    return isinstance(model_type, str) and model_type in MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
+
+
+def served_profiles(profiles) -> dict[tuple[str, int], str]:
+    """Store models the operator already serves through a profile of their own (the hub, a specialist base): the
+    store name and version, mapped to the first such profile. A connection to one of them is served on that profile's
+    loader and loaded base, so a family the generic path cannot load (Ministral 3) is still offered."""
+    served: dict[tuple[str, int], str] = {}
+    for key, profile in sorted((profiles or {}).items()):
+        name = getattr(profile, "model_store_name", None)
+        version = getattr(profile, "model_store_version", None)
+        plain = getattr(profile, "adapter_path", None) is None and getattr(profile, "adapter_store_name", None) is None
+        if (isinstance(name, str) and isinstance(version, int) and plain and getattr(profile, "enabled", True)
+                and not str(key).startswith(("user-store-", "user-folder-", "user-upload-"))):
+            served.setdefault((name, version), key)
+    return served
+
+
+def _entry(store, name: str, manifest: dict | None, families: dict[str, bool]) -> dict:
+    files = (manifest or {}).get("files") or {}
+    size = sum(int(entry.get("size", 0)) for entry in files.values() if isinstance(entry, dict))
+    kind = "model" if _whole_model(manifest or {}) else "adapter" if _adapter(manifest or {}) else "other"
+    row = {"name": name, "kind": kind, "version": int((manifest or {}).get("version") or 0), "bytes": size,
+           "base": None, "group": name.split("/")[0] if "/" in name else "", "loadable": False,
+           "reason": None, "shared_with": None}
+    if kind == "model":
+        families[name] = loadable_family(store, manifest)
+    elif kind == "adapter":
+        row["base_reference"] = adapter_base(store, manifest)
+    else:
+        row["reason"] = "not_a_model"
+    return row
+
+
+INDEX_WORKERS = 6       # manifests read in parallel (the owner's store: 71 entries, 5.1 s in turn, 2.3 s in parallel)
+
+
+def _index_rows(store) -> list[dict]:
+    from concurrent.futures import ThreadPoolExecutor
+
+    names = store.list_models()[:MAX_LISTED]
+    families: dict[str, bool] = {}
+
+    def one(name: str) -> dict:
+        return _entry(store, name, store.manifest(name), families)
+
+    with ThreadPoolExecutor(max_workers=INDEX_WORKERS, thread_name_prefix="model-store-index") as pool:
+        rows = list(pool.map(one, names))
+    whole = {row["name"] for row in rows if row["kind"] == "model"}
+    for row in rows:
+        if row["kind"] == "model":
+            row["loadable"] = families.get(row["name"], False)
+            row["reason"] = None if row["loadable"] else "family_not_supported"
+        elif row["kind"] == "adapter":
+            row["base"] = _base_in_store(row.pop("base_reference"), whole)
+    return rows
+
+
+def _with_serving(rows: list[dict], settings) -> list[dict]:
+    """The index as this server offers it: a model the operator serves through its own profile loads that way, and
+    an adapter loads when its base does."""
+    served = served_profiles(getattr(settings, "model_profiles", None))
+    versions = {row["name"]: row["version"] for row in rows if row["kind"] == "model"}
+    result = [dict(row) for row in rows]
+    loadable: dict[str, bool] = {}
+    for row in result:
+        if row["kind"] == "model":
+            row["shared_with"] = served.get((row["name"], row["version"]))
+            if row["shared_with"]:
+                row["loadable"], row["reason"] = True, None
+            loadable[row["name"]] = row["loadable"]
+    for row in result:
+        if row["kind"] != "adapter":
+            continue
+        base = row["base"]
+        if base is None:
+            row["loadable"], row["reason"] = False, "base_not_in_store"
+        elif not loadable.get(base):
+            row["loadable"], row["reason"] = False, "base_not_loadable"
+        else:
+            row["loadable"], row["reason"] = True, None
+            row["shared_with"] = served.get((base, versions[base]))
+    return result
+
+
 def resolve_store_model(settings, name, version) -> dict:
-    """Check a store model exists as a whole model and return its pinned descriptor (name, version, bytes)."""
+    """Check a store entry loads on this server and return its pinned descriptor.
+
+    A whole model pins its name and version; an adapter also pins the store model it extends (``base_model``,
+    ``base_version``), so both are fetched and checked before it loads.
+    """
     store = configured_store(settings)
     if store is None:
         raise LocalSourceError("model_store_not_configured", "source",
@@ -86,17 +241,33 @@ def resolve_store_model(settings, name, version) -> dict:
 
     try:
         manifest = store.manifest(name, version=version)
+        if manifest is None:
+            raise LocalSourceError("model_store_unknown", "model", "The model store holds no such model or version.")
+        size = sum(int(entry.get("size", 0)) for entry in manifest["files"].values() if isinstance(entry, dict))
+        pinned = {"model": name, "store_version": int(manifest["version"]), "store_bytes": size}
+        served = served_profiles(getattr(settings, "model_profiles", None))
+        if _whole_model(manifest):
+            if not ((name, pinned["store_version"]) in served or loadable_family(store, manifest)):
+                raise LocalSourceError("model_store_not_loadable", "model",
+                                       "This server cannot load that model's family yet. Choose another model.")
+            return {**pinned, "store_kind": "model"}
+        if not _adapter(manifest):
+            raise LocalSourceError("model_store_not_a_model", "model",
+                                   "That store entry is not a model or an adapter. Choose a model.")
+        base = _base_in_store(adapter_base(store, manifest),
+                              {row for row in store.list_models() if row != name})
+        base_manifest = store.manifest(base) if base else None
+        if base_manifest is None or not _whole_model(base_manifest):
+            raise LocalSourceError("model_store_base_missing", "model",
+                                   "The model this adapter was trained on is not in the model store. Choose a model.")
+        base_version = int(base_manifest["version"])
+        if not ((base, base_version) in served or loadable_family(store, base_manifest)):
+            raise LocalSourceError("model_store_base_not_loadable", "model",
+                                   "This server cannot load the model this adapter extends yet. Choose another.")
+        return {**pinned, "store_kind": "adapter", "base_model": base, "base_version": base_version}
     except ModelStoreRefused:
         raise LocalSourceError("model_store_unavailable", "source",
                                "The model store did not answer. Try again, or choose another source.") from None
-    if manifest is None:
-        raise LocalSourceError("model_store_unknown", "model",
-                               "The model store holds no such model or version.")
-    if not _whole_model(manifest):
-        raise LocalSourceError("model_store_not_a_model", "model",
-                               "That store entry is not a whole model (an adapter needs its base). Choose a model.")
-    size = sum(int(entry.get("size", 0)) for entry in manifest["files"].values() if isinstance(entry, dict))
-    return {"model": name, "store_version": int(manifest["version"]), "store_bytes": size}
 
 
 def resolve_folder_model(path) -> dict:
@@ -152,37 +323,47 @@ def _store_key(store) -> object:
     return (getattr(config, "endpoint", None), getattr(config, "bucket", None)) if config is not None else id(store)
 
 
-def _store_models(store) -> tuple[str, list[dict]]:
+def _cached_index(store) -> tuple[str, list[dict]]:
     key = _store_key(store)
     now = time.monotonic()
     with _catalog_lock:
         cached = _catalog_cache.get(key)
         if cached is not None and now - cached[0] < (CATALOG_TTL if cached[1] == "ready" else UNAVAILABLE_TTL):
-            return cached[1], list(cached[2])
-    models: list[dict] = []
+            return cached[1], cached[2]
     state = "ready"
     try:
-        for name in store.list_models()[:MAX_LISTED]:
-            manifest = store.manifest(name)
-            if manifest is not None and _whole_model(manifest):
-                models.append({"name": name, "version": int(manifest["version"])})
+        rows = _index_rows(store)
     except Exception:  # noqa: BLE001 - an unreachable store is reported, never fatal to the catalog
-        state, models = "unavailable", []
+        state, rows = "unavailable", []
     with _catalog_lock:
-        _catalog_cache[key] = (now, state, models)
-    return state, list(models)
+        _catalog_cache[key] = (now, state, rows)
+    return state, rows
 
 
-def catalog(settings) -> tuple[list[dict], list[dict]]:
-    """What the form may offer: each source and whether this server has it, and the store's whole models."""
-    store_models: list[dict] = []
+def store_index(settings) -> tuple[str, list[dict]]:
+    """Every entry of the operator's model store, for the searchable picker (owner direction 8 Dec 2026: "list the
+    entire local model that's available inside of proxmox (for individual selection as well, per agents)").
+
+    Each row: name, kind (``model``, ``adapter`` or ``other``), version, size in bytes, the store model an adapter
+    extends, and whether this server can load it (with the reason when not). Names and numbers only.
+    """
     store = configured_store(settings)
-    store_state = "not_configured" if store is None else "ready"
-    if store is not None:
-        store_state, store_models = _store_models(store)
+    if store is None:
+        return "not_configured", []
+    state, rows = _cached_index(store)
+    return state, _with_serving(rows, settings)
+
+
+def catalog(settings) -> tuple[list[dict], list[dict], list[dict]]:
+    """What the form may offer: each source and whether this server has it, the whole models this server can load
+    from the store (the older list) and the full store index."""
+    state, index = store_index(settings)
+    store_available = state != "not_configured"
     sources = [
         {"id": "profile", "available": True},
-        {"id": "store", "available": store is not None, "state": store_state},
+        {"id": "store", "available": store_available, "state": state},
         {"id": "folder", "available": bool(declared_roots())},
     ]
-    return sources, store_models
+    models = [{"name": row["name"], "version": row["version"]} for row in index
+              if row["kind"] == "model" and row["loadable"]]
+    return sources, models, index

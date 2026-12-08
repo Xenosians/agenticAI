@@ -477,6 +477,49 @@ class ModelStore:
         return {"model": name, "uploaded": uploaded, "bytes": sent, "changed": changed, "missing": missing,
                 "complete": True}
 
+    def copy_from(self, source: "ModelStore", name: str) -> dict:
+        """Copy one model's current manifest from another store: each blob this store lacks is streamed across and
+        checked against its SHA-256 before it is kept, then the manifest is written (a kept version, then the current
+        one) with the source's version number.
+
+        Used to make one store canonical (owner, 8 Dec 2026: CT 993 janus-data). Only adds: a blob already here is
+        not sent again and a different manifest already here under the name is never replaced.
+        """
+        name = self._checked(name)
+        manifest = source.manifest(name)
+        if manifest is None:
+            raise ModelStoreRefused(f"{name} has no manifest in the source store")
+        current = self.manifest(name)
+        if current is not None:
+            if current["files"] != manifest["files"]:
+                raise ModelStoreRefused(f"{name} already exists here with different files")
+            return {"model": name, "version": current["version"], "copied": 0, "bytes": 0, "complete": True}
+        copied = sent = 0
+        for relative, entry in sorted(manifest["files"].items()):
+            key = f"{BLOBS}/{entry['sha256']}"
+            if self._exists(key, entry["size"]):
+                continue
+            # A blob is read whole before it is sent: the store checks the body hash on PUT, and this side checks
+            # it first so a mismatching source blob is never written anywhere.
+            chunks: list[bytes] = []
+            if not source._stream_blob(entry, chunks.append):
+                raise ModelStoreRefused(f"{name}/{relative} could not be read from the source store")
+            data = b"".join(chunks)
+            if len(data) != entry["size"] or hashlib.sha256(data).hexdigest() != entry["sha256"]:
+                raise ModelStoreRefused(f"{name}/{relative} did not match its manifest in the source store")
+            self._expect(self._send("PUT", key, body=data, payload_sha256=entry["sha256"]), f"storing {name}/{relative}")
+            copied += 1
+            sent += entry["size"]
+        version = int(manifest["version"])
+        while self._exists(f"{PREFIX}/{name}/history/{version:06d}.json"):
+            version += 1                          # a kept version is never overwritten
+        copy = {**manifest, "version": version}
+        body = json.dumps(copy, indent=1, sort_keys=True).encode()
+        self._expect(self._send("PUT", f"{PREFIX}/{name}/history/{version:06d}.json", body=body),
+                     f"keeping manifest version {version} of {name}")
+        self._expect(self._send("PUT", f"{PREFIX}/{name}/{MANIFEST}", body=body), f"storing the manifest of {name}")
+        return {"model": name, "version": version, "copied": copied, "bytes": sent, "complete": True}
+
     def verify(self, name: str, *, version: int | None = None) -> dict:
         """Read every blob of a manifest and compare its SHA-256."""
         name = self._checked(name)
@@ -495,6 +538,33 @@ class ModelStore:
             "files": len(manifest["files"]),
             "mismatched": mismatched,
         }
+
+    def read_file(self, manifest: Mapping, relative: str, *, limit: int = 1_000_000) -> bytes | None:
+        """One small file of a stored model (its config, an adapter's config), checked against its SHA-256.
+
+        None when the manifest has no such file, it is larger than ``limit``, or the stored bytes do not match.
+        """
+        entry = (manifest.get("files") or {}).get(relative) if isinstance(manifest, Mapping) else None
+        if not isinstance(entry, Mapping) or not isinstance(entry.get("size"), int) or entry["size"] > limit:
+            return None
+        chunks: list[bytes] = []
+        received = [0]
+
+        def sink(chunk: bytes) -> None:
+            received[0] += len(chunk)
+            if received[0] > limit:
+                raise ModelStoreRefused(f"the model store sent more than {limit} bytes for {relative}")
+            chunks.append(chunk)
+
+        try:
+            if not self._stream_blob(entry, sink):
+                return None
+        except ModelStoreUnavailable:
+            raise
+        except ModelStoreRefused:
+            return None
+        data = b"".join(chunks)
+        return data if hashlib.sha256(data).hexdigest() == entry.get("sha256") else None
 
     def _stream_blob(self, entry: Mapping, sink: Callable[[bytes], object]) -> bool:
         sha = str(entry.get("sha256", ""))

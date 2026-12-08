@@ -45,6 +45,29 @@ from subagents.llm.runtime.residency import (
 )
 
 
+def user_store_profile_settings(profile: dict, profiles: dict | None = None) -> ModelProfileSettings:
+    """The pinned profile of an account's model-store connection: a whole model, or an adapter served on the store
+    base it was trained on (both versions pinned, each fetched and checked before it loads).
+
+    When the operator already serves that base (store name and version) through a profile of their own, such as the
+    hub's Ministral, the connection is that profile with the account's adapter: the operator's loader, and the same
+    physical base, so a loaded base is shared instead of loaded twice.
+    """
+    adapter = profile.get("store_kind") == "adapter"
+    name = profile["base_model"] if adapter else profile["model"]
+    version = int(profile["base_version"] if adapter else profile["store_version"])
+    adapter_pin = ({"adapter_store_name": profile["model"], "adapter_store_version": int(profile["store_version"])}
+                   if adapter else {"adapter_store_name": None, "adapter_store_version": None})
+    from services.extensions.local_sources import served_profiles
+
+    operator_key = served_profiles(profiles).get((name, version))
+    if operator_key is not None:
+        return profiles[operator_key].model_copy(update=adapter_pin)
+    return ModelProfileSettings(backend="hf-causal", quantization="bnb4", worker_prompt_profile="compact",
+                                model_store_name=name, model_store_version=version,
+                                **{k: v for k, v in adapter_pin.items() if v is not None})
+
+
 class ModelManager:
     """
     Process-local owner of configured model backends.
@@ -180,11 +203,8 @@ class ModelManager:
         """
         source = profile.get("source") if profile.get("backend") == "local" else None
         if source == "store":
-            name, version = profile["model"], int(profile["store_version"])
             key = f"user-store-{profile['id']}"
-            settings = ModelProfileSettings(
-                backend="hf-causal", model_store_name=name, model_store_version=version, quantization="bnb4",
-                worker_prompt_profile="compact")
+            settings = user_store_profile_settings(profile, self.settings.model_profiles)
         elif source == "folder":
             from services.extensions.local_sources import LocalSourceError, resolve_folder_model
 

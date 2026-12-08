@@ -406,7 +406,7 @@ async def _command(owner: str, action: str, payload: dict, settings) -> dict:
         from services.lua_adapters.plugins import plugin_catalog
         from services.extensions.local_sources import catalog as local_source_catalog
         sites = CrawlSites(store)
-        local_sources, store_models = await asyncio.to_thread(local_source_catalog, settings)
+        local_sources, store_models, store_index = await asyncio.to_thread(local_source_catalog, settings)
         return {"schema": "extension-catalog.v1", "resources": [public_resource(r) for r in store.list(owner)],
                 "skills": skills.list(owner),
                 "capabilities_schema": "mcp-tool-catalog.v1",
@@ -420,6 +420,7 @@ async def _command(owner: str, action: str, payload: dict, settings) -> dict:
                 "local_profiles": [{"id": key, "backend": profile.backend} for key, profile in settings.model_profiles.items() if profile.enabled and not key.startswith("user-upload-")],
                 "local_sources": local_sources,
                 "store_models": store_models,
+                "store_index": store_index,
                 "capabilities": owner_capabilities(owner, workflow_capabilities(settings), store),
                 "tool_packages": tool_packages(settings),
                 "plugin_catalog": plugin_catalog(),
@@ -646,11 +647,24 @@ async def _command(owner: str, action: str, payload: dict, settings) -> dict:
         store.select(owner, payload.get("model_id") or None, payload.get("dataset_id") or None)
         return store.selected(owner)
     if action == "assign_role":
-        if set(payload) - {"role", "model_id"}:
+        if set(payload) - {"role", "model_id"} and set(payload) != {"role", "store_model"}:
             raise ValueError("Only a role and a model connection can be assigned")
         role = payload.get("role")
         if role not in {row["id"] for row in specialist_roles(settings)}:
             raise ValueError("Unknown specialist role")
+        if "store_model" in payload:
+            # A model from the store, chosen for one specialist (owner direction 8 Dec 2026: any model in the store,
+            # chosen per agent): saved as the account's connection (choosing it again reuses it), then assigned.
+            from services.extensions.local_sources import LocalSourceError, resolve_store_model
+
+            name = payload.get("store_model")
+            try:
+                pinned = await asyncio.to_thread(resolve_store_model, settings, name, None)
+            except LocalSourceError as refused:
+                raise ModelConnectionError(refused.code, refused.field, refused.message) from None
+            saved = store.save_model(owner, {"name": str(name)[:120], "backend": "local", "source": "store",
+                                             "state": "ready", **pinned})
+            return {"role_assignments": store.assign_role(owner, role, saved["id"]), "model": public_resource(saved)}
         return {"role_assignments": store.assign_role(owner, role, payload.get("model_id") or None)}
     if action == "delete":
         store.delete(owner, payload["id"])
@@ -691,8 +705,10 @@ async def _command(owner: str, action: str, payload: dict, settings) -> dict:
                 if profile["source"] == "store":
                     found = await asyncio.to_thread(
                         resolve_store_model, settings, profile.get("model"), profile.get("store_version"))
-                    message = (f"The model store holds {found['model']} version {found['store_version']}. "
-                               "It loads on the GPU at its first chat.")
+                    held = f"{found['model']} version {found['store_version']}"
+                    if found.get("store_kind") == "adapter":
+                        held += f" (an adapter on {found['base_model']} version {found['base_version']})"
+                    message = f"The model store holds {held}. It loads on the GPU at its first chat."
                 else:
                     await asyncio.to_thread(resolve_folder_model, profile.get("model_path"))
                     message = "The model folder is allowed and loadable. It loads on the GPU at its first chat."

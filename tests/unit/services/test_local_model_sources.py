@@ -82,6 +82,8 @@ def model_store(monkeypatch):
                       "profiles/networking-func-trained-adapter": {1: {"adapter_config.json": 3,
                                                                        "adapter_model.safetensors": 40}}})
     monkeypatch.setattr("services.extensions.local_sources.configured_store", lambda settings: fake)
+    monkeypatch.setattr("services.extensions.local_sources.loadable_family", lambda store, manifest: True)
+    monkeypatch.setattr("services.extensions.local_sources.adapter_base", lambda store, manifest: None)
     return fake
 
 
@@ -115,15 +117,15 @@ def test_a_store_model_can_be_pinned_to_an_older_version(model_store):
     assert saved["store_version"] == 1
 
 
-def test_a_store_model_must_be_a_whole_model_in_the_store(model_store):
+def test_a_store_model_must_be_in_the_store_and_an_adapter_needs_its_base(model_store):
     assert refusal({"name": "x", "backend": "local", "source": "store", "model": "Missing-7B"})["code"] == \
         "model_store_unknown"
     assert refusal({"name": "x", "backend": "local", "source": "store", "model": "Qwen3-0.6B",
                     "store_version": 9})["code"] == "model_store_unknown"
-    # An adapter alone has no base to load.
+    # An adapter whose base model is not in the store has nothing to load on.
     detail = refusal({"name": "x", "backend": "local", "source": "store",
                       "model": "profiles/networking-func-trained-adapter"})
-    assert (detail["code"], detail["field"]) == ("model_store_not_a_model", "model")
+    assert (detail["code"], detail["field"]) == ("model_store_base_missing", "model")
     for bad in ("../etc", "a/../../b", "a b", "a/b/c/d/e"):
         detail = refusal({"name": "x", "backend": "local", "source": "store", "model": bad})
         assert (detail["code"], detail["field"]) == ("model_store_name", "model"), bad
@@ -247,9 +249,195 @@ def test_an_unreachable_store_is_asked_again_soon(model_store, monkeypatch):
         return real_list()
 
     model_store.list_models = flaky
-    sources, models = local_sources.catalog(SETTINGS)
+    sources, models, _index = local_sources.catalog(SETTINGS)
     assert models == [] and {row["id"]: row for row in sources}["store"]["state"] == "unavailable"
     down["on"] = False
     clock[0] += 31
-    sources, models = local_sources.catalog(SETTINGS)
+    sources, models, _index = local_sources.catalog(SETTINGS)
     assert ("Qwen3-0.6B", 2) in {(row["name"], row["version"]) for row in models}
+
+
+# ---- every store entry, for the searchable picker (owner, 8 Dec 2026: "list the entire local model that's available
+# inside of proxmox (for individual selection as well, per agents)") ---------------------------------------------
+
+class FullStore(FakeStore):
+    """A store like the owner's: whole models, adapters naming their base, a leftover run folder and a probe."""
+
+    def __init__(self):
+        super().__init__({
+            "Qwen3-0.6B": {1: {"config.json": 10, "tokenizer_config.json": 5, "model.safetensors": 900}},
+            "Ministral-3B": {1: {"config.json": 12, "tokenizer_config.json": 5, "model.safetensors": 7000}},
+            "runs/networking/networking-1": {1: {"adapter_config.json": 3, "adapter_model.safetensors": 40}},
+            "runs/proxmox/proxmox-1": {1: {"adapter_config.json": 3, "adapter_model.safetensors": 40}},
+            "runs/orphan/orphan-1": {1: {"adapter_config.json": 3, "adapter_model.safetensors": 40}},
+            "Legacy-SFT": {1: {"latest-training.json": 2, "runs/1/adapter/adapter_config.json": 3}},
+            "probes/transfer": {1: {"probe.bin": 1}},
+        })
+        # Where each adapter says its base was: a folder, a Hugging Face cache snapshot, a job folder.
+        self.bases = {"runs/networking/networking-1": "/models/Qwen3-0.6B",
+                      "runs/proxmox/proxmox-1": "/cache/models--org--Ministral-3B/snapshots/abc123",
+                      "runs/orphan/orphan-1": "/kaggle/working/jobs/orphan-1/base"}
+
+
+@pytest.fixture
+def full_store(monkeypatch):
+    fake = FullStore()
+    monkeypatch.setattr("services.extensions.local_sources.configured_store", lambda settings: fake)
+    monkeypatch.setattr("services.extensions.local_sources.adapter_base",
+                        lambda store, manifest: fake.bases.get(manifest["model"]))
+    # The generic store loader cannot load this family (Ministral 3 needs the hub's own loader).
+    monkeypatch.setattr("services.extensions.local_sources.loadable_family",
+                        lambda store, manifest: manifest["model"] != "Ministral-3B")
+    return fake
+
+
+def test_the_store_index_lists_every_entry_with_its_kind_and_whether_it_can_load(full_store):
+    from services.extensions import local_sources
+
+    state, entries = local_sources.store_index(SETTINGS)
+    assert state == "ready"
+    rows = {row["name"]: row for row in entries}
+    assert set(rows) == set(full_store.models)
+    assert rows["Qwen3-0.6B"]["kind"] == "model" and rows["Qwen3-0.6B"]["loadable"] is True
+    assert rows["Qwen3-0.6B"]["bytes"] == 915 and rows["Qwen3-0.6B"]["version"] == 1
+    # An adapter names the store model it extends, and loads when that base loads here.
+    assert rows["runs/networking/networking-1"] == {
+        "name": "runs/networking/networking-1", "kind": "adapter", "version": 1, "bytes": 43,
+        "base": "Qwen3-0.6B", "group": "runs", "loadable": True, "reason": None, "shared_with": None}
+    # The base is found from a Hugging Face cache path too; it is in the store but cannot load here.
+    assert rows["Ministral-3B"]["loadable"] is False and rows["Ministral-3B"]["reason"] == "family_not_supported"
+    assert rows["runs/proxmox/proxmox-1"]["base"] == "Ministral-3B"
+    assert (rows["runs/proxmox/proxmox-1"]["loadable"], rows["runs/proxmox/proxmox-1"]["reason"]) == (
+        False, "base_not_loadable")
+    assert (rows["runs/orphan/orphan-1"]["base"], rows["runs/orphan/orphan-1"]["reason"]) == (None, "base_not_in_store")
+    assert rows["Legacy-SFT"]["kind"] == "other" and rows["Legacy-SFT"]["reason"] == "not_a_model"
+    assert rows["probes/transfer"]["kind"] == "other" and rows["probes/transfer"]["loadable"] is False
+    # Names and numbers only: no path, address or key ever leaves.
+    assert "/kaggle" not in json.dumps(entries) and "/cache" not in json.dumps(entries)
+
+
+def test_a_store_model_the_operator_already_serves_loads_through_that_profile(full_store):
+    """The operator's profile for Ministral (the hub) loads it with the hub's own loader; a store connection for it,
+    or for an adapter on it, is served on that profile's loaded base instead of being refused."""
+    from services.extensions import local_sources
+
+    hub = SimpleNamespace(enabled=True, model_store_name="Ministral-3B", model_store_version=1,
+                          adapter_path=None, adapter_store_name=None)
+    tuned = SimpleNamespace(enabled=True, model_store_name="Ministral-3B", model_store_version=1,
+                            adapter_path=None, adapter_store_name="runs/x")
+    settings = SimpleNamespace(model_profiles={"hub-main": hub, "developer-tuned": tuned, "user-store-1": hub})
+    _state, entries = local_sources.store_index(settings)
+    rows = {row["name"]: row for row in entries}
+    assert (rows["Ministral-3B"]["loadable"], rows["Ministral-3B"]["shared_with"]) == (True, "hub-main")
+    assert (rows["runs/proxmox/proxmox-1"]["loadable"], rows["runs/proxmox/proxmox-1"]["shared_with"]) == (
+        True, "hub-main")
+    saved = asyncio.run(command("alice", "model", {"name": "Proxmox tuned", "backend": "local", "source": "store",
+                                                   "model": "runs/proxmox/proxmox-1"}, settings))
+    assert (saved["store_kind"], saved["base_model"], saved["base_version"]) == ("adapter", "Ministral-3B", 1)
+
+
+def test_the_catalog_carries_the_store_index_beside_the_loadable_whole_models(full_store):
+    from config.settings import Settings
+
+    catalog = asyncio.run(command("alice", "list", {}, Settings(_env_file=None)))
+    names = {row["name"] for row in catalog["store_index"]}
+    assert "runs/networking/networking-1" in names and "probes/transfer" in names
+    # The older field lists only whole models this server can load (existing clients).
+    assert {row["name"] for row in catalog["store_models"]} == {"Qwen3-0.6B"}
+
+
+def test_a_store_adapter_is_saved_with_its_base_and_both_versions_pinned(full_store):
+    saved = save({"name": "Networking tuned", "backend": "local", "source": "store",
+                  "model": "runs/networking/networking-1"})
+    assert saved["model"] == "runs/networking/networking-1" and saved["store_kind"] == "adapter"
+    assert (saved["base_model"], saved["base_version"], saved["store_version"]) == ("Qwen3-0.6B", 1, 1)
+    assert saved["state"] == "ready"
+    checked = asyncio.run(command("alice", "probe", {"id": saved["id"]}, SETTINGS))
+    assert checked["state"] == "configured" and "adapter on Qwen3-0.6B version 1" in checked["message"]
+
+
+def test_a_store_entry_that_cannot_load_is_refused_with_its_reason(full_store):
+    detail = refusal({"name": "x", "backend": "local", "source": "store", "model": "Ministral-3B"})
+    assert (detail["code"], detail["field"]) == ("model_store_not_loadable", "model")
+    detail = refusal({"name": "x", "backend": "local", "source": "store", "model": "runs/proxmox/proxmox-1"})
+    assert (detail["code"], detail["field"]) == ("model_store_base_not_loadable", "model")
+    detail = refusal({"name": "x", "backend": "local", "source": "store", "model": "runs/orphan/orphan-1"})
+    assert (detail["code"], detail["field"]) == ("model_store_base_missing", "model")
+    for other in ("probes/transfer", "Legacy-SFT"):
+        detail = refusal({"name": "x", "backend": "local", "source": "store", "model": other})
+        assert (detail["code"], detail["field"]) == ("model_store_not_a_model", "model"), other
+
+
+class BlobStore:
+    """Manifests whose small files are really read (content-addressed, as in the operator's store)."""
+
+    def __init__(self, files):
+        self.blobs = {f"{index:064x}": data for index, data in enumerate(files.values(), start=1)}
+        self.entries = {name: {"size": len(data), "sha256": f"{index:064x}"}
+                        for index, (name, data) in enumerate(files.items(), start=1)}
+        self.reads = 0
+
+    def read_file(self, manifest, relative, *, limit=1_000_000):
+        self.reads += 1
+        entry = manifest["files"].get(relative)
+        return self.blobs.get(entry["sha256"]) if entry else None
+
+
+def test_an_adapters_base_and_a_models_family_are_read_from_the_store_once():
+    from services.extensions import local_sources
+
+    store = BlobStore({"adapter_config.json": json.dumps({"base_model_name_or_path": "C:\\models\\Qwen3-0.6B"}).encode(),
+                       "config.json": json.dumps({"model_type": "qwen3"}).encode(),
+                       "other/config.json": json.dumps({"model_type": "mistral3"}).encode()})
+    adapter = {"model": "a", "files": {"adapter_config.json": store.entries["adapter_config.json"]}}
+    qwen = {"model": "q", "files": {"config.json": store.entries["config.json"]}}
+    ministral = {"model": "m", "files": {"config.json": store.entries["other/config.json"]}}
+    assert local_sources.adapter_base(store, adapter) == "C:\\models\\Qwen3-0.6B"
+    assert local_sources.loadable_family(store, qwen) is True
+    assert local_sources.loadable_family(store, ministral) is False
+    reads = store.reads
+    # Content-addressed: the same file is never read twice.
+    assert local_sources.adapter_base(store, adapter) == "C:\\models\\Qwen3-0.6B"
+    assert local_sources.loadable_family(store, qwen) is True and store.reads == reads
+
+
+def test_an_adapters_base_reference_maps_to_a_store_name():
+    from services.extensions.local_sources import _base_in_store
+
+    models = {"Ministral-3-3B-Instruct-2512-BF16", "qwen2.5-0.5b-funccall", "Qwen2.5-0.5B-Instruct"}
+    assert _base_in_store("/home/u/.cache/huggingface/hub/models--mistralai--Ministral-3-3B-Instruct-2512-BF16/"
+                          "snapshots/b6d637bef2393152b3da2b2fde72eecdee30557e", models) == \
+        "Ministral-3-3B-Instruct-2512-BF16"
+    assert _base_in_store("C:\\project\\models\\Qwen2.5-0.5B-Instruct", models) == "Qwen2.5-0.5B-Instruct"
+    assert _base_in_store("qwen2.5-0.5b-funccall", models) == "qwen2.5-0.5b-funccall"
+    assert _base_in_store("/kaggle/working/access/jobs/access-1/base", models) is None
+    assert _base_in_store(None, models) is None and _base_in_store("", models) is None
+
+
+def test_a_specialist_is_given_a_store_model_in_one_step(full_store, monkeypatch):
+    """Per-agent choice from the whole store (owner, 8 Dec 2026): the server saves the store entry as the account's
+    connection (once: choosing it again reuses it) and assigns it to the specialist."""
+    from services.extensions import service as service_module
+
+    roles = [{"id": "networking-specialist", "description": "", "local_model": "networking-base"}]
+    monkeypatch.setattr(service_module, "specialist_roles", lambda settings: roles)
+    result = asyncio.run(command("alice", "assign_role", {"role": "networking-specialist",
+                                                         "store_model": "runs/networking/networking-1"}, SETTINGS))
+    model_id = result["role_assignments"]["networking-specialist"]
+    saved = extension_store().get("alice", model_id)
+    assert (saved["source"], saved["model"], saved["store_kind"], saved["base_model"]) == (
+        "store", "runs/networking/networking-1", "adapter", "Qwen3-0.6B")
+    assert result["model"]["id"] == model_id and "model_path" not in result["model"]
+    again = asyncio.run(command("alice", "assign_role", {"role": "networking-specialist",
+                                                        "store_model": "runs/networking/networking-1"}, SETTINGS))
+    assert again["role_assignments"]["networking-specialist"] == model_id
+    assert sum(row["kind"] == "model" for row in extension_store().list("alice")) == 1
+    # What cannot load here is refused with its reason, and the assignment stays as it was.
+    with pytest.raises(ModelConnectionError) as caught:
+        asyncio.run(command("alice", "assign_role", {"role": "networking-specialist",
+                                                    "store_model": "runs/orphan/orphan-1"}, SETTINGS))
+    assert caught.value.public_detail()["code"] == "model_store_base_missing"
+    assert extension_store().role_assignments("alice")["networking-specialist"] == model_id
+    with pytest.raises(ValueError):
+        asyncio.run(command("alice", "assign_role", {"role": "networking-specialist", "model_id": model_id,
+                                                    "store_model": "Qwen3-0.6B"}, SETTINGS))

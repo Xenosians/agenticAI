@@ -12,6 +12,17 @@ The application database is not replaced by user datasets.
   API key. Uses the common `POST /chat/completions` JSON protocol; no OpenAI
   account or SDK is required. Works with compatible local servers and providers.
 - **Installed local model:** choose a enabled profile discovered from the runtime.
+- **Model store** (when the operator configured one with `JANUS_MODEL_STORE_FILE`): the picker
+  is a searchable dialog listing every store entry with its kind, version and size. A whole
+  model loads when the server can load its family, or when the operator already serves that
+  model version through a profile of their own (the hub's Ministral, for one); a connection to
+  it then uses that profile's loader and its loaded base. An adapter names the store model it
+  was trained on (read from its `adapter_config.json`); it loads on that base, both pinned to
+  their store versions and checked file by file before they load. Training folders, probes and
+  adapters whose base is not in the store are listed with the reason and cannot be chosen.
+  Each specialist's **Store** button saves the chosen entry as the account's connection (once;
+  choosing it again reuses it) and assigns it to that specialist in one step
+  (`assign_role` with `store_model`).
 - **Pi / OpenCode:** installed stable CLI adapters, with explicit provider/model
   identifiers. The host currently has OpenCode 1.18.35 and Pi 1.1.0. Native tools,
   extensions and project configuration discovery are disabled. ITSM's existing

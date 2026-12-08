@@ -111,3 +111,43 @@ def test_a_folder_no_longer_allowed_is_refused_when_it_loads(tmp_path, monkeypat
         runtime.register_user_model({"id": "e" * 32, "backend": "local", "source": "folder", "model": "my-model",
                                      "model_path": str(folder)})
     assert built == []
+
+
+def test_a_store_adapter_registers_on_its_pinned_store_base(tmp_path, monkeypatch):
+    """Owner direction 8 Dec 2026: any model in the store can be chosen per agent. An adapter is served on the base
+    it was trained on, both pinned to their store versions and checked before they load."""
+    prepared = []
+    runtime, built = manager(tmp_path, monkeypatch, prepared)
+    key = runtime.register_user_model({"id": "f" * 32, "backend": "local", "source": "store", "store_kind": "adapter",
+                                       "model": "runs/networking/networking-1", "store_version": 1,
+                                       "base_model": "Qwen3-0.6B", "base_version": 2})
+    profile = runtime.settings.model_profile(key)
+    assert (profile.backend, profile.model_store_name, profile.model_store_version) == ("hf-causal", "Qwen3-0.6B", 2)
+    assert (profile.adapter_store_name, profile.adapter_store_version) == ("runs/networking/networking-1", 1)
+
+
+def test_a_store_model_the_operator_serves_uses_that_profiles_loader_and_base(tmp_path, monkeypatch):
+    """Ministral 3 (the hub) needs the hub's own loader, not the generic one. A connection to the operator's served
+    store model, or to an adapter on it, is that profile with the account's adapter: it shares the loaded base
+    instead of loading a second copy."""
+    from config.settings import ModelProfileSettings
+
+    prepared = []
+    runtime, built = manager(tmp_path, monkeypatch, prepared)
+    runtime.settings.model_profiles["hub-main"] = ModelProfileSettings(
+        backend="ministral", model_store_name="Ministral-3B", model_store_version=1, quantization="bnb4",
+        router_prompt_profile="compact")
+    adapter = runtime.register_user_model({"id": "1" * 32, "backend": "local", "source": "store",
+                                           "store_kind": "adapter", "model": "runs/proxmox/proxmox-1",
+                                           "store_version": 1, "base_model": "Ministral-3B", "base_version": 1})
+    profile = runtime.settings.model_profile(adapter)
+    assert (profile.backend, profile.quantization, profile.router_prompt_profile) == ("ministral", "bnb4", "compact")
+    assert (profile.model_store_name, profile.adapter_store_name) == ("Ministral-3B", "runs/proxmox/proxmox-1")
+    whole = runtime.register_user_model({"id": "2" * 32, "backend": "local", "source": "store", "store_kind": "model",
+                                         "model": "Ministral-3B", "store_version": 1})
+    assert runtime.settings.model_profile(whole).backend == "ministral"
+    assert runtime.settings.model_profile(whole).adapter_store_name is None
+    # Another version of the same model is not the served one: it takes the generic path.
+    other = runtime.register_user_model({"id": "3" * 32, "backend": "local", "source": "store", "store_kind": "model",
+                                         "model": "Ministral-3B", "store_version": 2})
+    assert runtime.settings.model_profile(other).backend == "hf-causal"
