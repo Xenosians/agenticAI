@@ -2261,3 +2261,5 @@ from api.engineering import router as engineering_router
 app.include_router(engineering_router)
 from api.automation import router as automation_router  # noqa: E402
 app.include_router(automation_router)
+from api.workflow_check import router as workflow_check_router  # noqa: E402
+app.include_router(workflow_check_router)
