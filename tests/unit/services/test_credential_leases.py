@@ -1,8 +1,10 @@
 from uuid import uuid4
 
+import pytest
+
 from config import Settings
 from services.extensions.context import request_owner, request_submission_id
-from services.extensions.credential_leases import CredentialLeases
+from services.extensions.credential_leases import CredentialLeases, LeaseExpired
 from services.extensions.links import OwnerLinks
 from services.extensions.store import ExtensionStore
 from services.ticketing.factory import (
@@ -30,7 +32,9 @@ def test_a_one_request_jira_credential_is_encrypted_scoped_and_removed(tmp_path)
     assert leases.get_for_submission("alice", submission_id, "proxmox") is None
     assert b"synthetic-jira-api-token" not in store.path.read_bytes()
     assert leases.remove_for_submission("alice", submission_id)
-    assert leases.get_for_submission("alice", submission_id, "jira") is None
+    # Removed is not "never had one": the request fails closed (test_credential_lease_expiry.py).
+    with pytest.raises(LeaseExpired):
+        leases.get_for_submission("alice", submission_id, "jira")
 
 
 def test_request_jira_credentials_override_saved_owner_link_but_not_other_accounts(tmp_path, monkeypatch):

@@ -123,7 +123,9 @@ def test_the_gateway_refuses_a_turned_off_tool_before_policy_approval_or_provide
     assert "turned off" in result["error"] and mcp.calls == []
 
 
-def test_another_owners_switch_does_not_affect_this_request(store):
+def test_another_owners_switch_does_not_affect_this_request(store, monkeypatch):
+    # The directory is this machine's own setup: alice is the machine owner here (owner decision, 15 Dec 2026).
+    monkeypatch.setenv("CONTINUAL_SELF_LEARNING_OWNER", "alice")
     ToolSwitches(store).set_enabled("bob", "account_status", False)
     gateway, mcp = gateway_for_test()
     with owner_execution("alice", "Is jdoe locked out?"):

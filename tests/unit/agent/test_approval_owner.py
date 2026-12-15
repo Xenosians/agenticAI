@@ -37,7 +37,9 @@ def test_a_proposal_records_the_proposing_owner_durably(tmp_path):
     assert approval["owner"] == "alice"
 
 
-def test_the_approved_action_runs_for_the_proposing_owner_not_the_deciding_request(tmp_path):
+def test_the_approved_action_runs_for_the_proposing_owner_not_the_deciding_request(tmp_path, monkeypatch):
+    # The workspace is this machine's own setup: the proposing account is the machine owner (owner, 15 Dec 2026).
+    monkeypatch.setenv("CONTINUAL_SELF_LEARNING_OWNER", "alice")
     store = ApprovalStore(tmp_path / "approvals.db")
     store.initialize()
     mcp = RecordingMCP()

@@ -2,8 +2,10 @@
 
 A tool, a dashboard read and a pre-approval check all ask one resolver for the
 current owner's service. The account's saved link wins; an account without one
-falls back to the machine profile's default; neither gives no service, and the
-failure then says the account has not connected the provider.
+falls back to the machine profile's default only when it may use this machine's
+setup (owner, 15 Dec 2026: the machine owner and listed accounts; see
+test_machine_profile_accounts.py); neither gives no service, and the failure
+then says the account has not connected the provider.
 """
 import pytest
 
@@ -86,14 +88,17 @@ def test_the_accounts_private_ca_reaches_its_proxmox_service_and_a_bad_ca_is_ref
                                      server_name="pve.example.test", ca_pem="not a certificate"))
 
 
-def test_an_account_without_a_link_uses_the_machine_default(store):
+def test_an_account_without_a_link_uses_the_machine_default_only_when_it_may(store, monkeypatch):
+    """Owner, 15 Dec 2026: the machine default serves the machine owner and the listed accounts only."""
     OwnerLinks(store).save("alice", "proxmox", PROXMOX)
+    monkeypatch.setenv("CONTINUAL_SELF_LEARNING_OWNER", "bob")
     service = as_owner("bob", lambda: owner_proxmox_service(MACHINE))
     try:
         assert service.origin == "https://machine.example.test"
         assert service.config.token_id == "machine@pve!default"
     finally:
         service.close()
+    assert as_owner("carol", lambda: owner_proxmox_service(MACHINE)) is None
 
 
 def test_no_link_and_no_machine_default_gives_no_service(store):
@@ -110,7 +115,8 @@ def test_outside_a_request_only_the_machine_default_applies(store):
         service.close()
 
 
-def test_the_accounts_own_tailscale_link_wins_and_never_mixes_with_another_account(store):
+def test_the_accounts_own_tailscale_link_wins_and_never_mixes_with_another_account(store, monkeypatch):
+    monkeypatch.setenv("CONTINUAL_SELF_LEARNING_OWNER", "bob")
     OwnerLinks(store).save("alice", "tailscale", TAILSCALE)
     alice = as_owner("alice", lambda: owner_tailnet_service(MACHINE))
     bob = as_owner("bob", lambda: owner_tailnet_service(MACHINE))

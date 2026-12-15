@@ -784,6 +784,26 @@ class ToolGateway:
             )
 
         # ========================================================
+        # MACHINE SETUP
+        # A provider that exists only as this machine's own setup
+        # serves the machine owner and the listed accounts (owner,
+        # 15 Dec 2026). Refuse before grounding, policy or approval.
+        # ========================================================
+
+        from services.machine_profile import machine_profile_refusal
+
+        machine_refusal = machine_profile_refusal(tool_name)
+        if machine_refusal is not None:
+            return gateway_result(
+                ok=False,
+                status="denied",
+                decision_code="machine_profile_not_allowed",
+                tool=tool_name,
+                error=machine_refusal["error"],
+                error_code=machine_refusal["error_code"],
+            )
+
+        # ========================================================
         # TOOL EXISTENCE
         # ========================================================
 

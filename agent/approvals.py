@@ -492,6 +492,8 @@ class ApprovalManager:
         # ========================================================
 
         refusal = await self._change_guard_refusal(approval)
+        if refusal is None:
+            refusal = self._machine_profile_refusal(approval)
         if refusal is not None:
             approval = self.store.mark_failed(approval_id, refusal)
             return {
@@ -796,6 +798,20 @@ class ApprovalManager:
             "replayed":
                 False,
         }
+
+    @staticmethod
+    def _machine_profile_refusal(approval: ApprovalEntry) -> dict | None:
+        """A machine-only provider never runs for an account that may not use this machine's setup (owner,
+        15 Dec 2026); checked again right before the change, so an approval made before the rule is refused too."""
+        from services.machine_profile import machine_profile_refusal
+
+        owner = approval.owner
+        if not owner:
+            return None
+        refusal = machine_profile_refusal(approval.tool, owner)
+        if refusal is None:
+            return None
+        return {**refusal, "error": f"{refusal['error']} Nothing was sent."}
 
     async def _change_guard_refusal(self, approval: ApprovalEntry) -> dict | None:
         """The guard's refusal as a denied tool result, or None when the change may run."""

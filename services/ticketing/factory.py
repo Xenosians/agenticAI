@@ -103,13 +103,25 @@ def build_ticket_service(settings: Settings) -> TicketService:
     if backend == "mock":
         return MockTicketService()
     if backend == "jira":
-        link = _owner_jira_link()
+        from services.extensions.credential_leases import LeaseExpired
+
+        try:
+            link = _owner_jira_link()
+        except LeaseExpired:
+            # The owner chose a one-time credential for this request; it must never run on another connection.
+            raise TicketProviderNotConfigured(
+                "The one-time Jira credential for this request has expired; provide it again to continue."
+            ) from None
         if link is not None:
             return JiraTicketService(
                 base_url=link["base_url"], email=link["email"], api_token=link["api_token"],
                 timeout_seconds=settings.jira_http_timeout_seconds,
             )
-        if not all((settings.jira_base_url, settings.jira_email, settings.jira_api_token)):
+        from services.machine_profile import machine_profile_allowed
+
+        # This machine's own Jira serves only the accounts that may use the machine setup (owner, 15 Dec 2026).
+        if not machine_profile_allowed() or not all(
+                (settings.jira_base_url, settings.jira_email, settings.jira_api_token)):
             raise TicketProviderNotConfigured(
                 "JIRA_BASE_URL, JIRA_EMAIL and JIRA_API_TOKEN are not configured for this account."
             )
