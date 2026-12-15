@@ -86,6 +86,7 @@ from .validation import (
 
 MAX_TICKET_COMMENT_LENGTH = 5000
 MAX_TICKET_SUMMARY_LENGTH = 500
+MAX_TICKET_DESCRIPTION_LENGTH = 8_000
 MAX_TICKET_ASSIGNEE_LENGTH = 200
 MAX_TICKET_STATUS_LENGTH = 100
 MAX_TICKET_TYPE_LENGTH = 100
@@ -95,6 +96,18 @@ MAX_PROJECT_KEY_LENGTH = 100
 MOCK_TICKET_NUMBER_PATTERN = re.compile(
     r"^(?P<project>[A-Za-z][A-Za-z0-9_]*)-(?P<number>\d+)$"
 )
+
+
+def _jira_adf_description(value: str) -> dict[str, object]:
+    """Encode plain user text as Jira's document format without interpreting markup."""
+    normalized = value.replace("\r\n", "\n").replace("\r", "\n")
+    content: list[dict[str, object]] = []
+    for line in normalized.split("\n"):
+        paragraph: dict[str, object] = {"type": "paragraph", "content": []}
+        if line:
+            paragraph["content"] = [{"type": "text", "text": line}]
+        content.append(paragraph)
+    return {"type": "doc", "version": 1, "content": content}
 
 
 class TicketMutationResult(
@@ -211,6 +224,7 @@ class TicketMutationService(
         summary: str,
         *,
         ticket_type: str | None = None,
+        description: str | None = None,
         expected_project_id: str | None = None,
         expected_project_key: str | None = None,
         expected_project_name: str | None = None,
@@ -709,6 +723,7 @@ class MockTicketMutationService(
         summary: str,
         *,
         ticket_type: str | None = None,
+        description: str | None = None,
         expected_project_id: str | None = None,
         expected_project_key: str | None = None,
         expected_project_name: str | None = None,
@@ -815,6 +830,20 @@ class MockTicketMutationService(
                 )
             )
 
+        normalized_description, description_error = normalize_optional_string(
+            description,
+            field_name="description",
+            max_length=MAX_TICKET_DESCRIPTION_LENGTH,
+        )
+        if description_error is not None:
+            return TicketMutationResult(
+                ok=False,
+                status="denied",
+                provider="mock",
+                operation="create_ticket",
+                error=description_error,
+            )
+
         (
             normalized_type,
             type_error,
@@ -902,6 +931,7 @@ class MockTicketMutationService(
                 summary=(
                     normalized_summary
                 ),
+                description=normalized_description,
                 status="To Do",
                 ticket_type=(
                     normalized_type
@@ -2393,6 +2423,8 @@ class JiraTicketMutationService(
     def _read_created_ticket_snapshot(
         self,
         ticket_key: str,
+        *,
+        include_description: bool = False,
     ) -> dict[
         str,
         str,
@@ -2421,11 +2453,8 @@ class JiraTicketMutationService(
                     ),
                     params={
                         "fields":
-                            (
-                                "summary,"
-                                "project,"
-                                "issuetype"
-                            ),
+                            "summary,project,issuetype"
+                            + (",description" if include_description else ""),
                     },
                 )
             )
@@ -2531,7 +2560,7 @@ class JiraTicketMutationService(
                 "valid issue-type metadata."
             )
 
-        return {
+        snapshot = {
             "ticket_key":
                 returned_key,
 
@@ -2588,6 +2617,9 @@ class JiraTicketMutationService(
                     ),
                 ),
         }
+        if include_description:
+            snapshot["description"] = JiraTicketService._description_text(fields.get("description")) or ""
+        return snapshot
 
     @staticmethod
     def _create_outcome_unknown(
@@ -2632,6 +2664,7 @@ class JiraTicketMutationService(
         summary: str,
         *,
         ticket_type: str | None = None,
+        description: str | None = None,
         expected_project_id: str | None = None,
         expected_project_key: str | None = None,
         expected_project_name: str | None = None,
@@ -2671,6 +2704,14 @@ class JiraTicketMutationService(
                     ),
                 )
             )
+
+            resolved_description = None
+            if description is not None:
+                resolved_description = self._exact_create_string(
+                    description,
+                    field_name="description",
+                    max_length=MAX_TICKET_DESCRIPTION_LENGTH,
+                )
 
             if ticket_type is None:
                 resolved_ticket_type = (
@@ -2885,6 +2926,8 @@ class JiraTicketMutationService(
                 },
             }
         }
+        if resolved_description is not None:
+            request_body["fields"]["description"] = _jira_adf_description(resolved_description)
 
         # =====================================================
         # EXACTLY ONE MUTATING REQUEST
@@ -3127,7 +3170,8 @@ class JiraTicketMutationService(
         try:
             current = (
                 self._read_created_ticket_snapshot(
-                    created_ticket_key
+                    created_ticket_key,
+                    include_description=resolved_description is not None,
                 )
             )
 
@@ -3172,6 +3216,8 @@ class JiraTicketMutationService(
             "ticket_type_name":
                 resolved_expected_type_name,
         }
+        if resolved_description is not None:
+            expected["description"] = JiraTicketService._description_text(resolved_description) or ""
 
         if (
             current
@@ -3839,6 +3885,9 @@ def build_ticket_mutation_service(
     Provider selection remains single-source-of-truth.
     """
 
+    if getattr(ticket_service, "request_scoped", False):
+        return RequestScopedTicketMutationService(ticket_service)
+
     if isinstance(
         ticket_service,
         MockTicketService,
@@ -3866,3 +3915,31 @@ def build_ticket_mutation_service(
         "ticket mutations: "
         f"{type(ticket_service).__name__}"
     )
+
+
+class RequestScopedTicketMutationService:
+    """Create and close a provider mutation adapter for the current request only."""
+
+    def __init__(self, ticket_service):
+        self.ticket_service = ticket_service
+
+    def __getattr__(self, name: str):
+        def call(*args, **kwargs):
+            from .factory import TicketProviderNotConfigured
+
+            try:
+                service = self.ticket_service.resolve()
+            except TicketProviderNotConfigured:
+                return TicketMutationResult(
+                    ok=False, status="error", provider="jira", error_code="not_configured",
+                    error="Connect Jira in Store > IT assets or provide credentials for this request.",
+                )
+            try:
+                mutation = build_ticket_mutation_service(service)
+                return getattr(mutation, name)(*args, **kwargs)
+            finally:
+                close = getattr(service, "close", None)
+                if callable(close):
+                    close()
+
+        return call

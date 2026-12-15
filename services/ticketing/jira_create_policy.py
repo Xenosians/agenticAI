@@ -17,6 +17,7 @@ from .jira import (
 
 MAX_PROJECT_KEY_LENGTH = 100
 MAX_SUMMARY_LENGTH = 500
+MAX_DESCRIPTION_LENGTH = 8_000
 MAX_TICKET_TYPE_LENGTH = 100
 
 DEFAULT_TICKET_TYPE = (
@@ -461,6 +462,7 @@ def prepare_jira_ticket_create(
         str
         | None
     ) = None,
+    description: str | None = None,
 ) -> dict[
     str,
     Any,
@@ -507,6 +509,14 @@ def prepare_jira_ticket_create(
                 ),
             )
         )
+
+        requested_description = None
+        if description is not None:
+            requested_description = _exact_string(
+                description,
+                field_name="description",
+                max_length=MAX_DESCRIPTION_LENGTH,
+            )
 
         if ticket_type is None:
             requested_ticket_type = (
@@ -628,6 +638,9 @@ def prepare_jira_ticket_create(
             ] = (
                 requested_ticket_type
             )
+
+        if requested_description is not None:
+            execution_arguments["description"] = requested_description
 
         return {
             "ok":

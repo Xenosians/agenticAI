@@ -116,8 +116,9 @@ the networking specialist or silently substitute a mock provider.
 
 Model downloads are disabled by default. Uploaded user models, encrypted extension
 metadata/key, approvals, completion outbox and model caches live under the AI's
-dedicated `/state` mount. Continual-control SQLite, capture ledgers and mailbox
-provisioning locks use that mount too. The control store is initialized even
+dedicated `/state` mount. Continual-control SQLite, capture ledgers, mailbox
+provisioning locks and the continual automation's learning evidence/artifacts
+use that mount too (`JANUS_RUNTIME_LEARNING_ROOT=/state/learning`). The control store is initialized even
 when learning is disabled; persisting it does not enable training. An explicitly
 selected SQLite asset provider also needs an explicit `/state/...` database path.
 Candidate SFT runs started from the Learning page write their inputs, status and

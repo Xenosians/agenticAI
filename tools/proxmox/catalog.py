@@ -10,6 +10,41 @@ def format_read(result: dict) -> str:
     return "Observed Proxmox data: " + json.dumps(result.get("data"), ensure_ascii=False)
 
 
+def format_guest_status(result: dict) -> str:
+    """State the exact identity, status and populated counters from one guest receipt."""
+    if not result.get("ok"):
+        return "The Proxmox guest status read did not succeed."
+    data = result.get("data")
+    if not isinstance(data, dict):
+        return "The Proxmox guest status read returned no structured guest data."
+
+    guest_type = data.get("type")
+    if (guest_type not in {"qemu", "lxc"} or not isinstance(data.get("node"), str)
+            or type(data.get("vmid")) is not int or not isinstance(data.get("status"), str)
+            or not data["status"]):
+        return "The Proxmox guest status read returned incomplete identity or status data."
+
+    kind = {"qemu": "QEMU VM", "lxc": "LXC container"}[guest_type]
+    name = data.get("name") or "unnamed"
+    identity = f"{kind} {data.get('vmid')} ({name}) on node {data.get('node')}"
+    answer = f"{identity} is reported {data['status']}."
+
+    # Keep raw provider values and labels. The model must not reinterpret bytes,
+    # fractions, cumulative counters or missing measurements as different facts.
+    counter_fields = (
+        "uptime_seconds", "cpu_fraction", "cpu_count", "memory_bytes", "memory_total_bytes", "disk_bytes",
+        "disk_total_bytes", "disk_read_bytes", "disk_write_bytes", "network_in_bytes", "network_out_bytes",
+    )
+    counters = [f"{field}={data[field]}" for field in counter_fields if data.get(field) is not None]
+    if data.get("lock"):
+        counters.append(f"lock={data['lock']}")
+    if counters:
+        answer += " Reported fields: " + ", ".join(counters) + "."
+    if result.get("observed_at"):
+        answer += f" Observed at {result['observed_at']}."
+    return answer
+
+
 def _bytes(value) -> str:
     for unit, size in (("TiB", 1024 ** 4), ("GiB", 1024 ** 3), ("MiB", 1024 ** 2), ("KiB", 1024)):
         if value >= size:
@@ -1449,11 +1484,15 @@ PROXMOX_TOOLS = {
     "proxmox_guests": _read(
         "List QEMU virtual machines and LXC containers with node, status and resource counters. Read only.",
         "proxmox.guest", "proxmox.guest.list"),
-    "proxmox_guest_status": _read(
-        "Read live status and resource counters for one exact Proxmox node and VMID. Ground both values in proxmox_guests. Read only.",
-        "proxmox.guest", "proxmox.guest.status", ("node", "vmid"),
-        {"node": {"type": "str", "description": "Exact node name returned by proxmox_guests."},
-         "vmid": {"type": "int", "description": "Exact VMID returned by proxmox_guests."}}),
+    "proxmox_guest_status": {
+        **_read(
+            "Read live status and resource counters for one exact Proxmox node and VMID. Ground both values in proxmox_guests. Read only.",
+            "proxmox.guest", "proxmox.guest.status", ("node", "vmid"),
+            {"node": {"type": "str", "description": "Exact node name returned by proxmox_guests."},
+             "vmid": {"type": "int", "description": "Exact VMID returned by proxmox_guests."}}),
+        "result_formatter": format_guest_status,
+        "synthesis_evidence": "answer",
+    },
     "proxmox_guest_config": _read(
         "Read allow-listed non-secret configuration for one exact Proxmox node and VMID. Ground both values in proxmox_guests. Read only.",
         "proxmox.guest", "proxmox.guest.config", ("node", "vmid"),

@@ -233,6 +233,7 @@ def test_router_spec_exposes_trusted_grounded_argument_descriptions():
     ) == {
         "project_key",
         "ticket_type",
+        "description",
     }
 
     assert (

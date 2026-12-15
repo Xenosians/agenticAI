@@ -122,6 +122,23 @@ def ha_result(**overrides):
     return worker_result(**values)
 
 
+def test_proxmox_guest_status_receipt_is_returned_without_model_restatement():
+    reading = (
+        "QEMU VM 101 (janus-ai-server) on node hummingbird is reported running. "
+        "Reported fields: memory_bytes=805306368, memory_total_bytes=1073741824."
+    )
+    result = worker_result(
+        agent_name="proxmox-specialist", proposed_tool="proxmox_guest_status",
+        proposed_arguments={"node": "hummingbird", "vmid": 101},
+        tool_result={"ok": True, "data": {"vmid": 101, "status": "running"}}, answer=reading,
+    )
+    inference = RecordingInference()
+    assistant = PrimaryAssistant(inference, "hub-main", response_max_new_tokens=64, synthesis_max_new_tokens=500)
+
+    assert asyncio.run(assistant.synthesize("Read guest 101 status.", [result])) == reading
+    assert inference.calls == []
+
+
 def test_a_one_line_complete_reading_is_the_answer_without_a_synthesis_model_call():
     # Live, synthesis turned this exact reading into "quorum means all required
     # nodes are online" plus a step to check the web UI, against its rules. A

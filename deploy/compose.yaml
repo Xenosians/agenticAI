@@ -122,6 +122,7 @@ services:
       EXTENSION_STORAGE_ROOT: /state/extensions
       USER_MODEL_ROOT: /state/user-models
       MODEL_ARTIFACT_CACHE_ROOT: /state/model-cache
+      JANUS_RUNTIME_LEARNING_ROOT: /state/learning
       CONTINUAL_STATE_DB: /state/learning/continuous/state.sqlite3
       LEARNING_TRAJECTORY_PATH: /state/learning/trajectories.jsonl
       LEARNING_CORRECTION_PATH: /state/learning/corrections.jsonl

@@ -79,6 +79,7 @@ def test_ticket_mutation_risk_and_approval_contract():
         "ticket_create": [
             "project_key",
             "ticket_type",
+            "description",
         ],
 
         "ticket_assign": [
@@ -169,6 +170,7 @@ def test_ticket_create_argument_role_contract():
         == [
             "project_key",
             "ticket_type",
+            "description",
         ]
     )
 

@@ -69,6 +69,10 @@ JIRA_FIELDS = (
     )
 )
 
+# Search results stay small; exact ticket reads also return the owner's
+# description so Work on it can plan from the actual request.
+JIRA_DETAIL_FIELDS = ",".join((*JIRA_FIELD_NAMES, "description"))
+
 
 class JiraTicketService(
     TicketService
@@ -318,6 +322,45 @@ class JiraTicketService(
             if normalized
             else None
         )
+
+    @classmethod
+    def _description_text(cls, value: Any) -> str | None:
+        """Flatten Jira's ADF description to bounded plain text; never render provider markup."""
+        pieces: list[str] = []
+
+        def visit(node: Any) -> None:
+            if isinstance(node, str):
+                pieces.append(node)
+                return
+            if isinstance(node, list):
+                for child in node:
+                    visit(child)
+                return
+            if not isinstance(node, dict):
+                return
+            if node.get("type") == "text":
+                text = node.get("text")
+                if isinstance(text, str):
+                    pieces.append(text)
+                return
+            if node.get("type") == "hardBreak":
+                pieces.append("\n")
+                return
+            children = node.get("content")
+            if isinstance(children, list):
+                for child in children:
+                    visit(child)
+            if node.get("type") in {"paragraph", "heading", "listItem", "blockquote", "codeBlock"}:
+                pieces.append("\n")
+
+        visit(value)
+        text = "".join(pieces)
+        lines = [" ".join(line.split()) for line in text.splitlines()]
+        normalized = "\n".join(line for line in lines if line).strip()
+        if not normalized:
+            return None
+        limit = 4_000
+        return normalized if len(normalized) <= limit else normalized[: limit - 1].rstrip() + "…"
 
     @staticmethod
     def _normalize_limit(
@@ -620,6 +663,8 @@ class JiraTicketService(
             )
         )
 
+        description = cls._description_text(fields.get("description"))
+
         status = (
             cls._nested_name(
                 fields.get(
@@ -688,6 +733,8 @@ class JiraTicketService(
                 key=key,
 
                 summary=summary,
+
+                description=description,
 
                 status=status,
 
@@ -1039,6 +1086,8 @@ class JiraTicketService(
     def get_ticket(
         self,
         ticket_key: str,
+        *,
+        include_description: bool = False,
     ) -> TicketLookupResult:
 
         (
@@ -1076,7 +1125,7 @@ class JiraTicketService(
 
                     params={
                         "fields":
-                            JIRA_FIELDS,
+                            JIRA_DETAIL_FIELDS if include_description else JIRA_FIELDS,
                     },
                 )
             )
@@ -1195,6 +1244,10 @@ class JiraTicketService(
                 error=None,
             )
         )
+
+    def get_ticket_for_work_plan(self, ticket_key: str) -> TicketLookupResult:
+        """The planner alone receives the ticket description; ordinary ticket_get stays metadata-only."""
+        return self.get_ticket(ticket_key, include_description=True)
 
     def search_tickets(
         self,

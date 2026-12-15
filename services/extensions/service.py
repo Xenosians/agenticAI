@@ -318,7 +318,7 @@ ACTIONS = frozenset({
     "skill_list", "skill_save", "skill_restore", "skill_enable", "skill_delete",
     "tool_enable", "tool_package_enable",
     # The account's own Proxmox and Tailscale links (services/extensions/links.py).
-    "link_list", "link_save", "link_remove",
+    "link_list", "link_save", "link_remove", "credential_once",
 })
 
 
@@ -334,8 +334,22 @@ async def command(owner: str, action: str, payload: dict, settings) -> dict:
             raise ValueError("Expected a text field")
         if len(encoded) > MAX_BASE64_BYTES:
             raise DocumentIngestionError("document_upload_too_large")
+    inspected = payload
+    if action in {"link_save", "credential_once"}:
+        # Admission sees the provider and public connection coordinates only.
+        # The secret is handled by the encrypted owner store and must never be
+        # copied into a Lua worker payload or its diagnostics.
+        # Keep this list tied to the typed provider schemas so new secret
+        # fields (such as Jira's API token) cannot accidentally enter Lua
+        # admission inspection or its diagnostics.
+        from services.extensions.links import SECRET_FIELD
+        secret_fields = set(SECRET_FIELD.values())
+        inspected = {key: value for key, value in payload.items() if key not in {"link", "credential"}}
+        link = payload.get("link", payload.get("credential"))
+        if isinstance(link, dict):
+            inspected["connection"] = {key: value for key, value in link.items() if key not in secret_fields}
     await inspect_data_async("source" if action.startswith(("dataset", "upload", "transform")) else "connection",
-                             "admission", payload, {"owner": owner, "action": action})
+                             "admission", inspected, {"owner": owner, "action": action})
     # Initialize the durable store on the application loop before dispatching
     # blocking filesystem/tokenizer/weight inspection to a worker thread.
     extension_store()
@@ -391,6 +405,10 @@ async def _command(owner: str, action: str, payload: dict, settings) -> dict:
             return links.save(owner, payload.get("kind"), payload.get("link"))
         if action == "link_remove":
             return links.remove(owner, payload.get("kind"))
+    if action == "credential_once":
+        from services.extensions.credential_leases import CredentialLeases
+        return CredentialLeases(store).save(
+            owner, payload.get("submission_id"), payload.get("kind"), payload.get("credential"))
     if action == "tool_package_enable":
         # Every tool of one package (one provider) on or off for this owner.
         from services.extensions.tool_switches import ToolSwitches

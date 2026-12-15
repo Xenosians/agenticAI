@@ -26,6 +26,16 @@ def require_internal(request: Request):
         raise HTTPException(401, "Internal authentication required")
 
 
+def internal_owner(request: Request) -> str:
+    """The ``owner`` an internal route names, read only after the internal token: an unauthenticated call is a 401
+    whatever its parameters, never a 422 that describes them (as api/automation.py reads its owner)."""
+    require_internal(request)
+    owner = request.query_params.get("owner", "")
+    if not 1 <= len(owner) <= 200:
+        raise HTTPException(422, "owner_required")
+    return owner
+
+
 class ExtensionCommand(BaseModel):
     model_config = ConfigDict(extra="forbid")
     owner: str = Field(min_length=1, max_length=200)

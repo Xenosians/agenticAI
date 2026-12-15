@@ -3,6 +3,8 @@ from .base import (
 )
 
 from .factory import (
+    TicketProviderNotConfigured,
+    build_request_scoped_ticket_service,
     build_ticket_service,
 )
 
@@ -54,10 +56,12 @@ __all__ = [
     "TicketLookupResult",
     "TicketMutationResult",
     "TicketMutationService",
+    "TicketProviderNotConfigured",
     "TicketRecord",
     "TicketSearchQuery",
     "TicketSearchResult",
     "TicketService",
     "build_ticket_mutation_service",
+    "build_request_scoped_ticket_service",
     "build_ticket_service",
 ]

@@ -46,6 +46,10 @@ HEADROOM_MIB = 512                  # free memory the node keeps beyond the VM's
 SETTLE_SECONDS = 120
 SETTLE_TRIES = 6
 AUTOMATION_OWNER = "automation:lab"
+# A failed stop waits before the watchdog tries again: 1, 2, 4, 8 minutes, at most 15 (live 10-11 Dec 2026: an
+# unreachable Proxmox made the watchdog retry two expired leases on every five-second tick, 965 failed stops).
+STOP_RETRY_FIRST_SECONDS = 60
+STOP_RETRY_MAX_SECONDS = 15 * 60
 
 
 class LeaseRefused(RuntimeError):
@@ -229,18 +233,42 @@ class LabLeases:
             with self._proxmox() as service:
                 receipt = service.guest_power(lease["node"], lease["vmid"], "shutdown",
                                               expected_type=lease["type"], expected_name=lease["name"])
-                if not receipt.get("ok") and receipt.get("status") == "conflict":
-                    # Already stopped (or no longer the leased guest): nothing of Janus's left to stop.
+                same_guest = (receipt.get("type") == lease["type"] and receipt.get("name") == lease["name"])
+                if receipt.get("status") == "not_found":
+                    # The leased guest is gone. Never act on a replacement guest using the same VMID.
+                    receipt, how = {"ok": True}, "not_found"
+                elif (not receipt.get("ok") and same_guest
+                      and receipt.get("observed_status") == "stopped"):
+                    # Proxmox read-back proves the exact leased guest already reached the desired state.
                     receipt, how = {"ok": True}, "already_stopped"
-                if not receipt.get("ok"):
+                elif (receipt.get("status") == "failed" and not receipt.get("retry_safe")
+                      and bool(receipt.get("task_exit_status")) and receipt.get("observed_status") == "running"
+                      and same_guest):
+                    # Escalate only after the graceful task finished unsuccessfully and read-back still proves this
+                    # exact VM is running. An unavailable read or an unknown task outcome sends no second action.
                     how = "force_stop"
                     receipt = service.guest_power(lease["node"], lease["vmid"], "force_stop",
                                                   expected_type=lease["type"], expected_name=lease["name"])
+                    same_guest = receipt.get("type") == lease["type"] and receipt.get("name") == lease["name"]
+                    if receipt.get("status") == "not_found":
+                        receipt, how = {"ok": True}, "not_found"
+                    elif (not receipt.get("ok") and same_guest
+                          and receipt.get("observed_status") == "stopped"):
+                        receipt, how = {"ok": True}, "already_stopped"
         except LeaseRefused:
             receipt = {"ok": False, "status": "proxmox_unavailable"}
         if not receipt.get("ok"):
+            failures = int(lease.get("stop_failures") or 0) + 1
+            wait = min(STOP_RETRY_MAX_SECONDS, STOP_RETRY_FIRST_SECONDS * 2 ** (failures - 1))
+            data = self._load()
+            if lease["id"] in data:
+                data[lease["id"]] = {**data[lease["id"]], "stop_failures": failures,
+                                     "stop_retry_at": self.clock() + wait}
+                self._save(data)
             self.ledger.record("lab_vm_stop_failed", subject=f"{lease['vmid']} {lease['name']}", reason=reason,
-                               details={"status": receipt.get("status"), "lease": lease["id"]})
+                               details={"status": receipt.get("status"),
+                                        "observed_status": receipt.get("observed_status"),
+                                        "lease": lease["id"], "failures": failures, "retry_in_seconds": wait})
             return False
         self._last_stop = self.clock()
         data = self._load()
@@ -347,21 +375,29 @@ class LabLeases:
                 self.ledger.record("lab_vm_restored", subject=f"{vmid} {entry['name']}", reason=reason,
                                    details={"vmid": vmid, "how": "started" if receipt.get("ok") else "already_running"})
             else:
+                failures = int(entry.get("restore_failures") or 0) + 1
+                wait = min(STOP_RETRY_MAX_SECONDS, STOP_RETRY_FIRST_SECONDS * 2 ** (failures - 1))
+                entry.update(restore_failures=failures, restore_retry_at=self.clock() + wait)
+                self._save_yielded(yielded)
                 self.ledger.record("lab_vm_restore_failed", subject=f"{vmid} {entry['name']}", reason=reason,
-                                   details={"vmid": vmid, "status": receipt.get("status")})
+                                   details={"vmid": vmid, "status": receipt.get("status"), "failures": failures,
+                                            "retry_in_seconds": wait})
 
     def restore_yielded(self) -> list[int]:
-        """Start every yielded VM no held lease still needs (the watchdog and a restarted process call this)."""
+        """Start every yielded VM no held lease still needs (the watchdog and a restarted process call this); a VM
+        whose last restore failed waits until its retry time."""
         with self._lock:
             held = {lease["id"] for lease in self._load().values()}
             yielded = self.yielded()
             for entry in yielded.values():
                 entry["needed_by"] = [item for item in entry.get("needed_by") or [] if item in held]
             self._save_yielded(yielded)
+            now = self.clock()
             free = [int(entry["vmid"]) for entry in yielded.values()
-                    if not entry["needed_by"] and float(entry.get("pending_until") or 0) <= self.clock()]
+                    if not entry["needed_by"] and float(entry.get("pending_until") or 0) <= now
+                    and float(entry.get("restore_retry_at") or 0) <= now]
             self._restore(free, reason="no lab work needs its room any more")
-            return free
+            return [vmid for vmid in free if str(vmid) not in self.yielded()]
 
     @contextmanager
     def lease(self, vmid: int, *, purpose: str, minutes: int) -> Iterator[dict]:
@@ -375,11 +411,13 @@ class LabLeases:
     # ---- watchdog ------------------------------------------------------------------------------------------
 
     def enforce(self) -> list[int]:
-        """Stop every lease past its deadline (the controller calls this on each tick)."""
+        """Stop every lease past its deadline (the controller calls this on each tick); a lease whose last stop
+        failed waits until its retry time."""
         stopped = []
         with self._lock:
             for lease in list(self._load().values()):
-                if self.clock() >= float(lease.get("deadline") or 0) and \
+                now = self.clock()
+                if now >= float(lease.get("deadline") or 0) and now >= float(lease.get("stop_retry_at") or 0) and \
                         self._stop(lease, f"lease expired ({lease.get('purpose')})"):
                     stopped.append(int(lease["vmid"]))
             self.restore_yielded()

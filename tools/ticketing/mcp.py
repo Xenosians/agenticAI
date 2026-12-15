@@ -38,6 +38,8 @@ class TicketLookupMCPResult(
 ):
     ok: bool
     status: str
+    provider: str | None = None
+    error_code: str | None = None
     ticket: TicketRecordResult | None = None
     error: str | None = None
 
@@ -47,6 +49,8 @@ class TicketSearchMCPResult(
 ):
     ok: bool
     status: str
+    provider: str | None = None
+    error_code: str | None = None
 
     tickets: list[
         TicketRecordResult
@@ -87,6 +91,7 @@ class TicketHistoryMCPResult(
     ok: bool
     status: str
     provider: str | None = None
+    error_code: str | None = None
     ticket_key: str | None = None
 
     history: list[
@@ -116,6 +121,7 @@ class TicketCommentsMCPResult(
     ok: bool
     status: str
     provider: str | None = None
+    error_code: str | None = None
     ticket_key: str | None = None
 
     comments: list[
@@ -176,6 +182,7 @@ class TicketLinksMCPResult(
     ok: bool
     status: str
     provider: str | None = None
+    error_code: str | None = None
     ticket_key: str | None = None
 
     links: list[
@@ -194,6 +201,7 @@ class TicketAssignedMCPResult(
     ok: bool
     status: str
     provider: str | None = None
+    error_code: str | None = None
     assignee_account_id: str | None = None
     assignee_display_name: str | None = None
 
@@ -422,6 +430,7 @@ def register_ticketing_tools(
         project_key: str,
         summary: str,
         ticket_type: str | None = None,
+        description: str | None = None,
         expected_project_id: str | None = None,
         expected_project_key: str | None = None,
         expected_project_name: str | None = None,
@@ -436,6 +445,9 @@ def register_ticketing_tools(
                 summary,
                 ticket_type=(
                     ticket_type
+                ),
+                description=(
+                    description
                 ),
                 expected_project_id=(
                     expected_project_id

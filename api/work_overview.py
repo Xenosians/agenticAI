@@ -22,7 +22,7 @@ import re
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 
-from api.extensions import require_internal
+from api.extensions import internal_owner, require_internal
 
 router = APIRouter()
 TICKET_LIMIT = 25
@@ -80,18 +80,24 @@ def queue_jql(status: str | None, project: str | None) -> str | None:
 def tickets_overview(request: Request, status: str | None = Query(default=None, max_length=100),
                      project: str | None = Query(default=None, max_length=20)):
     """The owner's ticket queue: up to 25 tickets, newest first."""
-    require_internal(request)
+    owner = internal_owner(request)
     runtime = require_ready_runtime(request)
     jql = queue_jql(_text(status), _text(project))
     if jql is None:
         return JSONResponse(status_code=422, content={"error": "tickets_filter_invalid"})
-    service = ticket_service_for(runtime.settings)
-    if service is None:
-        return JSONResponse(status_code=503, content={"error": "tickets_not_configured"})
-    try:
-        result = service._search_jql(jql, limit=TICKET_LIMIT)
-    finally:
-        service.close()
+    from services.provider_links import as_owner
+
+    with as_owner(owner):
+        try:
+            service = ticket_service_for(runtime.settings)
+        except RuntimeError:
+            return JSONResponse(status_code=503, content={"error": "tickets_not_configured"})
+        if service is None:
+            return JSONResponse(status_code=503, content={"error": "tickets_not_configured"})
+        try:
+            result = service._search_jql(jql, limit=TICKET_LIMIT)
+        finally:
+            service.close()
     if not result.ok:
         return JSONResponse(status_code=502, content={"error": "tickets_read_failed",
                                                       "message": result.error or "Jira could not be read."})
@@ -143,30 +149,48 @@ async def draft_with_owner_model(runtime, owner: str, messages: list[dict[str, s
             )
 
 
-@router.get("/internal/v1/tickets/{ticket_key}/work-plan")
-async def ticket_work_plan(request: Request, ticket_key: str, owner: str = Query(min_length=1, max_length=200)):
-    """Read one ticket and its comments, then draft a one-line plan and the request "Do it" would send."""
+async def draft_work_plan_for(runtime, owner: str, ticket_key: str) -> dict:
+    """Read one ticket and its comments and draft its plan; a refusal raises WorkPlanRefused.
+
+    Shared by the browser's work-plan route and the owner's auto-work queue, so an enqueue drafted from chat and
+    one drafted from Tasks are the same trusted read with the same refusals.
+    """
     from services.work_plan import WorkPlanRefused, build_work_plan, checked_key
 
-    require_internal(request)
-    runtime = require_ready_runtime(request)
     try:
         key = checked_key(ticket_key)
-    except WorkPlanRefused as refused:
-        return JSONResponse(status_code=refused.status, content={"error": refused.code})
-    service = ticket_service_for(runtime.settings)
+    except WorkPlanRefused:
+        raise
+    from services.provider_links import as_owner
+
+    with as_owner(owner):
+        try:
+            service = ticket_service_for(runtime.settings)
+        except RuntimeError:
+            raise WorkPlanRefused("tickets_not_configured", "Jira is not connected to this Janus.", status=503)
     if service is None:
-        return JSONResponse(status_code=503, content={"error": "tickets_not_configured"})
+        raise WorkPlanRefused("tickets_not_configured", "Jira is not connected to this Janus.", status=503)
 
     async def draft(messages):
         return await draft_with_owner_model(runtime, owner, messages)
 
     try:
         return await build_work_plan(service, key, draft)
+    finally:
+        service.close()
+
+
+@router.get("/internal/v1/tickets/{ticket_key}/work-plan")
+async def ticket_work_plan(request: Request, ticket_key: str):
+    """Read one ticket and its comments, then draft a one-line plan and the request "Do it" would send."""
+    from services.work_plan import WorkPlanRefused
+
+    owner = internal_owner(request)
+    runtime = require_ready_runtime(request)
+    try:
+        return await draft_work_plan_for(runtime, owner, ticket_key)
     except WorkPlanRefused as refused:
         content = {"error": refused.code}
         if refused.code == "tickets_read_failed":
             content["message"] = str(refused)
         return JSONResponse(status_code=refused.status, content=content)
-    finally:
-        service.close()

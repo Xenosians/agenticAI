@@ -59,6 +59,14 @@ def test_a_declared_chain_and_independent_steps_can_run(client):
     assert check(client, independent).json() == {"runnable": True}
 
 
+def test_independent_steps_on_one_specialist_can_run(client):
+    same_specialist = definition(
+        step("ticket_create", "a", arguments={"project_key": ["SUP"]}),
+        step("ticket_get", "b", arguments={"ticket_key": ["SUP-1"]}),
+    )
+    assert check(client, same_specialist).json() == {"runnable": True}
+
+
 def test_a_dependency_the_capability_does_not_declare_is_refused_with_a_fixed_code(client):
     response = check(client, definition(step("service_health", "health"),
                                         step("ticket_get", "read", arguments={"ticket_key": ["SUP-1"]}, after="health")))
@@ -73,8 +81,6 @@ def test_a_dependency_the_capability_does_not_declare_is_refused_with_a_fixed_co
     (definition(step("not_a_capability", "x")), "workflow_capability_unavailable"),
     (definition(step("ticket_get", "read", arguments={"summary": ["typed by hand"]})), "workflow_argument_not_allowed"),
     (definition(ACCOUNT, TICKET, step("service_health", "health")), "workflow_dependency_not_supported"),
-    (definition(step("ticket_create", "a", arguments={"project_key": ["SUP"]}),
-                step("ticket_get", "b", arguments={"ticket_key": ["SUP-1"]})), "workflow_steps_share_a_specialist"),
     ({"version": 1, "steps": [{"id": "x"}]}, "workflow_invalid"),
 ])
 def test_every_refusal_names_a_fixed_code_never_the_internal_reason(client, value, code):
@@ -103,7 +109,7 @@ def test_every_refusal_the_admission_raises_has_its_own_public_code():
     source = (Path(__file__).resolve().parents[3] / "agent/requested_workflow.py").read_text(encoding="utf-8")
     body = source.split("def admit_requested_workflow", 1)[1].split("\ndef ", 1)[0]
     raised = re.findall(r'raise ValueError\(\s*"([^"]+)"', body)
-    assert len(raised) >= 5
+    assert len(raised) >= 4
     for reason in raised:
         assert any(words in reason for words, _code, _message in workflow_check.REFUSALS), reason
 

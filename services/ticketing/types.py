@@ -13,6 +13,7 @@ class TicketRecord(
     key: str
     summary: str
     status: str
+    description: str | None = None
 
     ticket_type: (
         str | None
@@ -52,6 +53,10 @@ class TicketLookupResult(
 ):
     ok: bool
     status: str
+
+    provider: str | None = None
+
+    error_code: str | None = None
 
     ticket: (
         TicketRecord | None
@@ -146,6 +151,10 @@ class TicketSearchResult(
     ok: bool
     status: str
 
+    provider: str | None = None
+
+    error_code: str | None = None
+
     tickets: list[
         TicketRecord
     ] = Field(
@@ -210,6 +219,8 @@ class TicketHistoryResult(
         str | None
     ) = None
 
+    error_code: str | None = None
+
     ticket_key: (
         str | None
     ) = None
@@ -261,6 +272,8 @@ class TicketCommentsResult(
     provider: (
         str | None
     ) = None
+
+    error_code: str | None = None
 
     ticket_key: (
         str | None
@@ -325,6 +338,8 @@ class TicketLinksResult(
         str | None
     ) = None
 
+    error_code: str | None = None
+
     ticket_key: (
         str | None
     ) = None
@@ -354,6 +369,8 @@ class TicketAssignedResult(
     provider: (
         str | None
     ) = None
+
+    error_code: str | None = None
 
     assignee_account_id: (
         str | None

@@ -49,14 +49,25 @@ NEVER = frozenset({
     "strace", "ltrace", "script", "expect", "screen", "tmux", "watch", "crontab", "at",
 })
 # A program (and the first argument it needs) whose run only computes on its arguments and stdin inside the sandbox:
-# no approval. Every other run is approval-gated. None as the first argument means any arguments.
+# no approval. Every other run is approval-gated. None as the first argument means any arguments. A program that can
+# run code it is given is never a read (python3 -c, perl -e, awk's system(), sort's --compress-program, java's
+# -XX:OnError): the code could fork without end or start other programs, so it needs the owner's approval like any
+# other run. Their version queries stay reads, as the only argument.
 TRUSTED_READS: dict[str, frozenset[str] | None] = {
     "jq": None, "bc": None, "sha256sum": None, "sha1sum": None, "md5sum": None, "base64": None, "wc": None,
-    "sort": None, "uniq": None, "date": None, "awk": None, "cut": None, "tr": None, "expr": None, "factor": None,
+    "sort": None, "uniq": None, "date": None, "cut": None, "tr": None, "expr": None, "factor": None,
     "seq": None, "column": None, "numfmt": None, "openssl": frozenset({"dgst", "version", "rand", "base64"}),
-    "python3": frozenset({"-c", "--version"}), "perl": frozenset({"-e", "-v", "--version"}),
+    "python3": frozenset({"--version"}), "perl": frozenset({"-v", "--version"}),
     "java": frozenset({"-version", "--version"}), "file": None, "iconv": None, "xxd": None, "od": None,
 }
+# Trusted programs whose first argument is a version query: the query must be the only argument (java still runs the
+# -XX:OnError command given after -version).
+VERSION_QUERIES = frozenset({"python3", "perl", "java"})
+# Arguments with which a trusted read starts another program. Prefixes, since GNU getopt accepts any unambiguous
+# abbreviation: sort --co=python3 runs python3 on the data being sorted.
+STARTS_PROGRAMS: dict[str, tuple[str, ...]] = {"sort": ("--co",)}
+# Sets the process cap inside the sandbox (see _sandbox_command).
+PRLIMIT = Path("/usr/bin/prlimit")
 _PROGRAM = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}")
 MAX_NEED_CHARS = 200
 MAX_FOUND = 8
@@ -101,11 +112,17 @@ def _resolve(program: str) -> Path | None:
 
 
 def needs_approval(program: str, args: list[str]) -> bool:
-    """False only for a program (and first argument) on the trusted read list."""
+    """False only for a program (and first argument) on the trusted read list that cannot start other code."""
     if program not in TRUSTED_READS:
         return True
+    if any(arg.startswith(prefix) for arg in args for prefix in STARTS_PROGRAMS.get(program, ())):
+        return True
     first = TRUSTED_READS[program]
-    return first is not None and (not args or args[0] not in first)
+    if first is None:
+        return False
+    if not args or args[0] not in first:
+        return True
+    return program in VERSION_QUERIES and len(args) > 1
 
 
 def _check(program: Any, args: Any, stdin: Any, timeout_seconds: Any) -> dict[str, Any] | None:
@@ -159,13 +176,17 @@ def _sandbox_command(path: Path, args: list[str]) -> list[str]:
     venv = Path.home() / ".local/share/janus-cli/venv"
     if path.is_relative_to(venv) and venv.is_dir():
         command += ["--ro-bind", str(venv), str(venv)]
+    # The process cap is set inside the sandbox, after bubblewrap made its user namespace, so it counts only the
+    # sandbox's own processes. Set before bubblewrap it would count every process of the service user and stop
+    # the sandbox from starting at all.
     command += ["--proc", "/proc", "--dev", "/dev", "--size", str(TMP_BYTES), "--tmpfs", "/tmp",
-                "--size", str(WORK_BYTES), "--tmpfs", "/work", "--chdir", "/work", "--", str(path), *args]
+                "--size", str(WORK_BYTES), "--tmpfs", "/work", "--chdir", "/work",
+                "--", str(PRLIMIT), f"--nproc={MAX_PROCESSES}", "--", str(path), *args]
     return command
 
 
 def _limits() -> None:
-    """Runs in the child before exec: limits the sandbox cannot raise again."""
+    """Runs in the child before exec: limits the sandbox cannot raise again (the process cap: _sandbox_command)."""
     resource.setrlimit(resource.RLIMIT_AS, (MEMORY_BYTES, MEMORY_BYTES))
     resource.setrlimit(resource.RLIMIT_CPU, (CPU_SECONDS, CPU_SECONDS))
     resource.setrlimit(resource.RLIMIT_FSIZE, (WORK_BYTES, WORK_BYTES))
@@ -193,6 +214,8 @@ def run(program: str, args: list[str] | None = None, stdin: str | None = None,
                         f"'{program}' is not installed on this machine; cli_lookup lists what is.")
     if shutil.which("bwrap") is None:
         return _refusal("error", "sandbox_unavailable", "bubblewrap is not installed; nothing was run.")
+    if not PRLIMIT.is_file():
+        return _refusal("error", "sandbox_unavailable", "prlimit (util-linux) is not installed; nothing was run.")
     started = time.monotonic()
     try:
         completed = subprocess.run(_sandbox_command(path, args), input=(stdin or "").encode("utf-8"),

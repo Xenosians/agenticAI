@@ -26,6 +26,7 @@ def payload():
         "job_id": "isolated-job", "attempt": 1, "user_id": "owner-one",
         "message": "List available Jira projects", "context": [],
         "workflow_contract": reviewed.model_dump(), "workflow_contract_hash": reviewed.content_hash(),
+        "submission_id": "123e4567-e89b-42d3-a456-426614174000",
     }
 
 
@@ -49,8 +50,10 @@ def test_internal_request_preserves_exact_pair_and_legacy_absence():
     assert api.JobExecuteRequest.model_validate(value).model_dump() == value
     value.pop("workflow_contract")
     value.pop("workflow_contract_hash")
+    value.pop("submission_id")
     parsed = api.JobExecuteRequest.model_validate(value)
     assert parsed.workflow_contract is None and parsed.workflow_contract_hash is None
+    assert parsed.submission_id is None
 
 
 def test_authenticated_http_admission_checks_binding_before_scheduling(monkeypatch):

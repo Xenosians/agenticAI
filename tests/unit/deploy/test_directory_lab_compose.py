@@ -38,4 +38,7 @@ def test_the_domain_controller_keeps_the_identity_its_certificate_names():
     assert environment["SAMBA_NETBIOS"].endswith(":-ITSMDC}")
     assert environment["SAMBA_DOMAIN"].endswith(":-ITSM}")
     assert service["restart"] == "unless-stopped"
-    assert "1636:636" in service["ports"]
+    assert "127.0.0.1:1389:389" in service["ports"]
+    assert "127.0.0.1:1636:636" in service["ports"]
+    assert "1389:389" not in service["ports"]
+    assert "1636:636" not in service["ports"]

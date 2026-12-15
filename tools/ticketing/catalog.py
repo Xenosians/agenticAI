@@ -126,22 +126,16 @@ def format_ticket_create_approval(
         )
     )
 
-    if (
-        isinstance(
-            project_key,
-            str,
-        )
-        and project_key.strip()
-    ):
-
-        return (
-            "Creating a ticket in project "
-            f"{project_key} requires approval."
-        )
-
-    return (
-        "Creating the ticket requires approval."
-    )
+    lines = [
+        "Create ticket",
+        f"Project: {project_key}" if isinstance(project_key, str) and project_key.strip() else "Project: unspecified",
+    ]
+    for field, label in (("summary", "Summary"), ("ticket_type", "Type"), ("description", "Description")):
+        value = arguments.get(field)
+        if isinstance(value, str):
+            lines.append(f"{label}:\n{value}" if field == "description" else f"{label}: {value}")
+    lines.append("This creation requires approval.")
+    return "\n".join(lines)
 
 
 def _change_line(
@@ -621,7 +615,8 @@ TICKETING_TOOLS = {
         "description": (
             "CREATE exactly one new TICKET / ISSUE inside an explicitly "
             "specified existing project. Preserve an exact user-supplied "
-            "summary; otherwise compose its derived summary from the "
+            "summary and description when supplied; otherwise compose the "
+            "derived summary from the "
             "requested outcome and explicitly supplied verified workflow "
             "content, if present. If the user says create a Task, Bug, Story, issue, "
             "or ticket in project X, the PRIMARY resource being created "
@@ -656,6 +651,7 @@ TICKETING_TOOLS = {
         "grounded_arguments": [
             "project_key",
             "ticket_type",
+            "description",
         ],
 
         "derived_arguments": [
@@ -696,6 +692,18 @@ TICKETING_TOOLS = {
                 "description": (
                     "Optional ticket type explicitly supplied "
                     "by the user."
+                ),
+            },
+
+            "description": {
+                "type":
+                    "str",
+
+                "description": (
+                    "Optional ticket details explicitly supplied by the user or "
+                    "verified workflow content. Preserve the facts and wording; "
+                    "do not invent hosts, dates, scope, or provider state. Omit "
+                    "this argument when no description was supplied."
                 ),
             },
         },

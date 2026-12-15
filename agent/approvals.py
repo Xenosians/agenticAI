@@ -252,7 +252,7 @@ class ApprovalManager:
 
         # The proposing account, set by the trusted host for its request; the
         # approved action later runs with that account's own connections.
-        from services.extensions.context import current_owner
+        from services.extensions.context import current_owner, current_submission_id
 
         approval = (
             self.store.create(
@@ -269,6 +269,7 @@ class ApprovalManager:
                     effective_risk
                 ),
                 owner=current_owner(),
+                submission_id=current_submission_id(),
             )
         )
 
@@ -508,6 +509,8 @@ class ApprovalManager:
         try:
             # Run for the account that proposed it, never the deciding request's.
             owner_argument = {"owner": approval.owner} if approval.owner else {}
+            if approval.submission_id:
+                owner_argument["submission_id"] = approval.submission_id
             result = (
                 await
                 self.mcp.call_tool(

@@ -16,6 +16,28 @@ from services.provider_links import (
     owner_tailnet_service,
     proxmox_setup_missing,
 )
+from services.proxmox import ProxmoxConfig, ProxmoxService
+
+TEST_CA = """-----BEGIN CERTIFICATE-----
+MIIDGTCCAgGgAwIBAgIUFZ12fxYnmK88JBc6PXWnKbG9mgQwDQYJKoZIhvcNAQEL
+BQAwGzEZMBcGA1UEAwwQcHZlLmV4YW1wbGUudGVzdDAgFw0yNjEyMTQxOTAxNTla
+GA8yMTI2MTEyMDE5MDE1OVowGzEZMBcGA1UEAwwQcHZlLmV4YW1wbGUudGVzdDCC
+ASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAKaKZ7Q0da8pajcxCUE2bzuj
+wr+0odGEEXjh/wf+Rnx3+OSu0vGXdx8O9cwfHDSi2JruYyYtfVHROdpr993bleQ0
+isl6hNE+ZYx0836bO9FPQFuxDqPibwHWQolTARAR2lK2m+cKKv9qfA0z7ShBtygN
+TFPOV587nKAhFNovDAe21lWssYfpgqVQdcLng+3KokuGDJcDCxXCwZGcO2wfB5m9
+TxEK2VDGuMqXb4gC/KcgQzNAJh01dLtlTmgD8b7ib6QLVyIYoLXw4M0c5ZeKRH8B
+bfbDJuTx6CvtOrlxLs03ZfI49gCGfdvt1ePro9wPSBmDK8/X0rQoeHSeog0ZJjEC
+AwEAAaNTMFEwHQYDVR0OBBYEFCy1uHC2s2v04wShKjCVuFjr2pgZMB8GA1UdIwQY
+MBaAFCy1uHC2s2v04wShKjCVuFjr2pgZMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZI
+hvcNAQELBQADggEBACMUpOoL2gRZApODhGR5O1sXWRq29Tq1LvAE28PNYZ7Cp7i4
+FFIinvVo+6nMX9aDHZsbE8WZTtDdpeQqZsZiYNqtgcaR4SgB54HBGxVqs1NaTrOy
+miM5btyqDczve7lee90HpaGJiNP2RHgxjJZEcvrTDIqqCcu9dkbWP4TZBEcDlWLG
+zFHG+yiZQao8yS/J9cCI75de/ot997SE0LTDunuaLF0dodStnnR5RohOZQbuJluf
+4nGaxmEHU7p7TxlVGwyOo3qybYj981bD1qqeyzeIQvGx7E+4jMY+Xz9f00bGTANk
+uhYXfYKw3BRo7JZ8+lKQLfs9X8bPNp7ok82eHJA=
+-----END CERTIFICATE-----
+"""
 
 PROXMOX = {"url": "https://pve.example.test:8006", "token_id": "janus@pve!dashboard",
            "token_secret": "synthetic-proxmox-secret", "verify_tls": True}
@@ -48,6 +70,20 @@ def test_the_accounts_own_proxmox_link_wins_over_the_machine_default(store):
         assert service.config.token_id == "janus@pve!dashboard"
     finally:
         service.close()
+
+
+def test_the_accounts_private_ca_reaches_its_proxmox_service_and_a_bad_ca_is_refused(store):
+    OwnerLinks(store).save("alice", "proxmox", {**PROXMOX, "server_name": "pve.example.test", "ca_pem": TEST_CA})
+    service = as_owner("alice", lambda: owner_proxmox_service(MACHINE))
+    try:
+        assert service.config.ca_pem == TEST_CA.strip()
+        assert service.config.server_name == "pve.example.test"
+        assert service.config.token_id == "janus@pve!dashboard"
+    finally:
+        service.close()
+    with pytest.raises(ValueError):
+        ProxmoxService(ProxmoxConfig("https://pve.example.test:8006", "janus@pve!dashboard", "secret",
+                                     server_name="pve.example.test", ca_pem="not a certificate"))
 
 
 def test_an_account_without_a_link_uses_the_machine_default(store):

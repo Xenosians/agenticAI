@@ -64,11 +64,29 @@ def test_a_program_that_is_not_installed_is_reported_not_guessed(enabled, monkey
 def test_approval_is_needed_unless_the_program_and_its_first_argument_are_on_the_trusted_read_list():
     assert cli_agent.needs_approval("jq", ["-n", "1+1"]) is False
     assert cli_agent.needs_approval("bc", []) is False
-    assert cli_agent.needs_approval("python3", ["-c", "print(1)"]) is False
+    assert cli_agent.needs_approval("python3", ["--version"]) is False
     assert cli_agent.needs_approval("python3", ["script.py"]) is True
     assert cli_agent.needs_approval("java", ["-version"]) is False
     assert cli_agent.needs_approval("java", ["-jar", "x.jar"]) is True
     assert cli_agent.needs_approval("ffmpeg", ["-i", "a"]) is True
+
+
+@pytest.mark.parametrize("program, args", [
+    ("python3", ["-c", "import os\nwhile True: os.fork()"]),
+    ("perl", ["-e", "fork while 1"]),
+    ("awk", ["BEGIN { system(\"id\") }"]),
+    ("sort", ["-S", "1K", "--compress-program=python3"]),
+    ("sort", ["--co", "python3"]),
+    ("java", ["-version", "-XX:OnError=sh -c id"]),
+    ("python3", ["--version", "-c", "print(1)"]),
+])
+def test_an_interpreter_running_code_is_never_a_trusted_read(program, args):
+    """Security review, 15 Dec 2026: python3 -c, perl -e and awk ran without approval as 'trusted reads', but they
+    run arbitrary code (a fork bomb, awk's system()); so do sort's compressor and java's OnError command. They now
+    need the owner's approval like any other run; a version query alone stays a read."""
+    assert cli_agent.needs_approval(program, args) is True
+    assert cli_agent.needs_approval("perl", ["--version"]) is False
+    assert cli_agent.needs_approval("sort", ["-n", "-r"]) is False
 
 
 @needs_sandbox
@@ -98,6 +116,28 @@ def test_a_run_that_writes_too_much_or_too_long_is_stopped(enabled):
     assert big["ok"] is False
     slow = cli_agent.run("python3", ["-c", "import time; time.sleep(30)"], timeout_seconds=2)
     assert slow["ok"] is False and slow["status"] == "timeout"
+
+
+@needs_sandbox
+def test_a_run_cannot_start_more_than_the_process_cap(enabled):
+    """Security review, 15 Dec 2026: MAX_PROCESSES was defined but never applied, so a fork bomb in an approved run
+    could exhaust the service user's processes and take the AI, Phoenix or SurrealDB down with it. The probe stops
+    itself at 200 children, so the test is harmless even without the cap."""
+    probe = ("import os, time\n"
+             "n = 0\n"
+             "for _ in range(200):\n"
+             "    try:\n"
+             "        pid = os.fork()\n"
+             "    except OSError:\n"
+             "        break\n"
+             "    if pid == 0:\n"
+             "        time.sleep(3)\n"
+             "        os._exit(0)\n"
+             "    n += 1\n"
+             "print(n)\n")
+    result = cli_agent.run("python3", ["-c", probe], timeout_seconds=30)
+    assert result["exit_code"] == 0, result
+    assert 0 < int(result["stdout"].strip()) < cli_agent.MAX_PROCESSES
 
 
 @needs_sandbox

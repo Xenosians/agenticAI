@@ -135,6 +135,13 @@ class ApplicationRuntime:
         | None
     ) = None
 
+    # Owner-controlled auto-work queue for Jira tickets (services/ticket_queue.py). Phoenix claims entries and
+    # creates the durable jobs; the queue itself never calls a provider.
+    ticket_queue: (
+        object
+        | None
+    ) = None
+
     ready: bool = False
 
     learning_hooks: (

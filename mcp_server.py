@@ -76,6 +76,7 @@ from services.ticketing import (
     TicketMutationService,
     TicketService,
     build_ticket_mutation_service,
+    build_request_scoped_ticket_service,
     build_ticket_service,
 )
 
@@ -417,7 +418,7 @@ def create_mcp_server(
     ticket_service = (
         ticketing
         if ticketing is not None
-        else build_ticket_service(
+        else build_request_scoped_ticket_service(
             runtime_settings
         )
     )

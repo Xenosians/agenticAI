@@ -22,8 +22,8 @@ services:
       SAMBA_ADMIN_PASS: ${SAMBA_ADMIN_PASS:?SAMBA_ADMIN_PASS must be set}
 
     ports:
-      - "1389:389"
-      - "1636:636"
+      - "127.0.0.1:1389:389"
+      - "127.0.0.1:1636:636"
 
     volumes:
       - samba_etc:/etc/samba

@@ -51,14 +51,22 @@ class Proxmox:
 
     def guest_power(self, node, vmid, action, *, expected_type, expected_name):
         self.calls.append((action, vmid))
-        if action in self.fail:
-            return {"ok": False, "status": "failed", "error": "refused", "vmid": vmid, "action": action}
         guest = self.guests[vmid]
+        if action in self.fail:
+            return {"ok": False, "status": "failed", "error": "refused", "vmid": vmid, "action": action,
+                    "type": guest["type"], "name": guest["name"], "observed_status": guest["status"],
+                    "task_exit_status": "ERROR", "retry_safe": False}
         if (expected_type, expected_name) != (guest["type"], guest["name"]):
-            return {"ok": False, "status": "conflict", "error": "moved", "vmid": vmid, "action": action}
+            return {"ok": False, "status": "conflict", "error": "moved", "vmid": vmid, "action": action,
+                    "type": guest["type"], "name": guest["name"], "observed_status": guest["status"]}
+        if action == "shutdown" and guest["status"] == "stopped":
+            return {"ok": False, "status": "conflict", "error": "already stopped", "vmid": vmid,
+                    "action": action, "type": guest["type"], "name": guest["name"],
+                    "observed_status": "stopped", "retry_safe": True}
         self.inventory_lag[vmid] = guest["status"]          # the inventory still shows the old state
         guest["status"] = "running" if action == "start" else "stopped"
-        return {"ok": True, "status": "success", "vmid": vmid, "action": action, "upid": "UPID:x"}
+        return {"ok": True, "status": "success", "vmid": vmid, "action": action, "upid": "UPID:x",
+                "type": guest["type"], "name": guest["name"], "observed_status": guest["status"]}
 
     def close(self):
         self.closed += 1
@@ -210,6 +218,83 @@ def test_a_failed_stop_keeps_the_lease_so_the_watchdog_tries_again(lab):
     clock.now += 31 * 60
     assert leases.enforce() == [102]
     assert leases.active() == {}
+
+
+def test_a_failing_stop_waits_longer_after_each_failure_instead_of_retrying_every_tick(lab):
+    """Live 10-11 Dec 2026: Proxmox could not be read, and the watchdog retried two expired leases on every
+    controller tick: 965 failed stops in about ten hours buried the owner's ledger. A failed stop now waits
+    before the next try (1, 2, 4, 8 minutes, at most 15), and the lease is still stopped once Proxmox answers."""
+    leases, proxmox, ledger, clock = lab
+    leases.acquire(102, purpose="x", minutes=30)
+    proxmox.fail = {"shutdown", "force_stop"}
+    clock.now += 31 * 60
+    for _ in range(120):                                  # ten minutes of five-second controller ticks
+        assert leases.enforce() == []
+        clock.now += 5
+    failed = [row for row in reversed(ledger.recent(500)) if row["action"] == "lab_vm_stop_failed"]
+    assert [row["details"]["retry_in_seconds"] for row in failed] == [60, 120, 240, 480]
+    assert [row["details"]["failures"] for row in failed] == [1, 2, 3, 4]
+    assert list(leases.active()) == [102]
+    proxmox.fail = set()
+    clock.now += 15 * 60
+    assert leases.enforce() == [102]
+    assert leases.active() == {}
+
+
+def test_the_wait_after_a_failed_stop_is_capped_and_survives_a_restart(lab, tmp_path):
+    leases, proxmox, ledger, clock = lab
+    leases.acquire(102, purpose="x", minutes=30)
+    proxmox.fail = {"shutdown", "force_stop"}
+    clock.now += 31 * 60
+    for _ in range(8):
+        leases.enforce()
+        clock.now += 15 * 60
+    waits = [row["details"]["retry_in_seconds"] for row in ledger.recent(500)
+             if row["action"] == "lab_vm_stop_failed"]
+    assert len(waits) == 8 and max(waits) == 15 * 60
+    leases.enforce()                                      # tries now; the next try waits fifteen minutes
+    calls = len(proxmox.calls)
+    clock.now += 60
+    LabLeases(tmp_path / "leases.json", service=lambda: proxmox, ledger=ledger, clock=clock).enforce()
+    assert len(proxmox.calls) == calls                    # a restarted process keeps the wait
+
+
+def test_a_failed_state_read_does_not_escalate_to_force_stop(lab):
+    leases, proxmox, ledger, _clock = lab
+    lease = leases.acquire(102, purpose="x", minutes=30)
+    original = proxmox.guest_power
+
+    def unreadable_state(node, vmid, action, *, expected_type, expected_name):
+        proxmox.calls.append((action, vmid))
+        if action == "shutdown":
+            return {"ok": False, "status": "denied", "retry_safe": True, "type": None, "name": None,
+                    "observed_status": None}
+        return original(node, vmid, action, expected_type=expected_type, expected_name=expected_name)
+
+    proxmox.guest_power = unreadable_state
+    assert leases.release(lease["id"]) is False
+    assert proxmox.calls == [("start", 102), ("shutdown", 102)]
+    assert list(leases.active()) == [102]
+    assert ledger.recent()[0]["details"]["status"] == "denied"
+
+
+def test_a_verified_stopped_guest_resolves_its_lease_without_force_stop(lab):
+    leases, proxmox, _ledger, _clock = lab
+    lease = leases.acquire(102, purpose="x", minutes=30)
+    proxmox.guests[102]["status"] = "stopped"
+    assert leases.release(lease["id"]) is True
+    assert proxmox.calls == [("start", 102), ("shutdown", 102)]
+    assert leases.active() == {}
+
+
+def test_a_replaced_guest_is_never_force_stopped_by_a_stale_lease(lab):
+    leases, proxmox, ledger, _clock = lab
+    lease = leases.acquire(102, purpose="x", minutes=30)
+    proxmox.guests[102]["name"] = "different-guest"
+    assert leases.release(lease["id"]) is False
+    assert proxmox.calls == [("start", 102), ("shutdown", 102)]
+    assert list(leases.active()) == [102]
+    assert ledger.recent()[0]["details"]["status"] == "conflict"
 
 
 def test_every_start_is_judged_by_the_change_guard_as_janus_acting_on_its_own(lab, monkeypatch):
@@ -394,6 +479,25 @@ def test_paused_automation_neither_yields_nor_starts_but_still_restores(tmp_path
     ledger.pause(by="owner", reason="test")
     leases.release(lease["id"])
     assert proxmox.guests[101]["status"] == "running"                         # restoring is never blocked
+
+
+def test_a_failing_restore_waits_longer_after_each_failure_instead_of_retrying_every_tick(tmp_path):
+    """The watchdog restores yielded VMs on every tick: a restore that keeps failing (Proxmox unreachable) waits
+    before the next try, exactly as a failed stop does, and the VM is still started once Proxmox answers."""
+    leases, proxmox, ledger, clock = room_lab(tmp_path, free_gib=2.45)
+    lease = leases.acquire(102, purpose="CI: ai abc", minutes=30)
+    proxmox.fail = {"start"}
+    leases.release(lease["id"])
+    for _ in range(120):                                  # ten minutes of five-second controller ticks
+        leases.enforce()
+        clock.now += 5
+    failed = [row for row in reversed(ledger.recent(500)) if row["action"] == "lab_vm_restore_failed"]
+    assert [row["details"]["retry_in_seconds"] for row in failed] == [60, 120, 240, 480]
+    assert list(leases.yielded()) == ["101"]
+    proxmox.fail = set()
+    clock.now += 15 * 60
+    assert leases.restore_yielded() == [101]
+    assert proxmox.guests[101]["status"] == "running" and leases.yielded() == {}
 
 
 def test_a_failed_yield_starts_nothing(tmp_path):

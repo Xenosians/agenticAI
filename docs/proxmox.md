@@ -438,7 +438,7 @@ tailnet-only. Serve is tailnet-only and honours access-control rules.
      `:8006` to the AI host and point `ca_file` at it. Never set
      `verify_tls = false`.
 4. **Least-privilege API token.** In Proxmox, create a `pve` realm user
-   (e.g. `janus@pve`) and an API token for it (e.g. `janus@pve!dashboard`)
+   (e.g. `janus@pve`) and an API token for it (e.g. `janus@pve!janus-readonly`)
    with **no** privilege separation. Keep the printed secret in the AI host's
    protected link-secrets file only. Grant only:
    - `PVEAuditor` on `/` for the reads: `GET /cluster/status`,
@@ -489,14 +489,14 @@ links = {
   -- Serve path (preferred):
   proxmox = {
     url = "https://spare-pc.tail12345.ts.net",
-    token_id = "janus@pve!dashboard",
-    secret = "proxmox_api_token",
+    token_id = "<proxmox-token-id>",
+    secret = "<secret-key-name>",
     verify_tls = true,
   },
   -- Native path (direct :8006):
   -- proxmox = {
   --   url = "https://spare-pc.tail12345.ts.net:8006",
-  --   token_id = "janus@pve!dashboard",
+  --   token_id = "janus@pve!janus-readonly",
   --   secret = "proxmox_api_token",
   --   verify_tls = true,
   --   ca_file = "trust/pve-root-ca.pem",
@@ -505,7 +505,7 @@ links = {
   -- server_name is the name on the certificate. Verification stays on.
   -- proxmox = {
   --   url = "https://192.0.2.10:8006",
-  --   token_id = "janus@pve!dashboard",
+  --   token_id = "janus@pve!janus-readonly",
   --   secret = "proxmox_api_token",
   --   verify_tls = true,
   --   ca_file = "trust/pve-root-ca.pem",

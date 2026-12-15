@@ -115,12 +115,6 @@ def test_the_plan_is_the_contract_and_no_generation_runs(registry):
          "after_success_of": None},
         {"id": "identity", "capability": "account_create",
          "grounded_arguments": {"given_name": ["Mvp"]}, "after_success_of": "issue"}]},
-    # Two steps one specialist would have to carry: not supported by the runtime.
-    {"version": 1, "steps": [
-        {"id": "identity", "capability": "account_create",
-         "grounded_arguments": {"given_name": ["Mvp"]}, "after_success_of": None},
-        {"id": "status", "capability": "account_status",
-         "grounded_arguments": {"user_id": ["Mvp"]}, "after_success_of": None}]},
 ])
 def test_a_contract_the_runtime_cannot_carry_is_refused_before_dispatch(registry, bad):
     inference = Inference()

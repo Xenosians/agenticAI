@@ -60,10 +60,17 @@ def ticket(key, **fields):
 def client(monkeypatch):
     monkeypatch.setattr(extensions, "get_settings", lambda: SimpleNamespace(require_internal_job_token=lambda: TOKEN))
     state = SimpleNamespace(tickets=FakeTickets([ticket("SUP-26"), ticket("SUP-25", assignee="Alifio")]),
-                            assets=MockAssetService())
+                            assets=MockAssetService(), ticket_owners=[])
     runtime = SimpleNamespace(settings=SimpleNamespace(ticketing_backend="jira", asset_backend="mock"))
     monkeypatch.setattr(work_overview, "require_ready_runtime", lambda request: runtime)
-    monkeypatch.setattr(work_overview, "ticket_service_for", lambda settings: state.tickets)
+
+    def ticket_service_for(settings):
+        from services.extensions.context import current_owner
+
+        state.ticket_owners.append(current_owner())
+        return state.tickets
+
+    monkeypatch.setattr(work_overview, "ticket_service_for", ticket_service_for)
     monkeypatch.setattr(work_overview, "asset_service_for", lambda settings: state.assets)
     app = FastAPI()
     app.include_router(work_overview.router)
@@ -73,11 +80,13 @@ def client(monkeypatch):
 
 
 def get(client, path, **params):
+    if path == "/internal/v1/tickets/overview":
+        params.setdefault("owner", "owner-1")
     return client.get(path, params=params, headers={"x-internal-token": TOKEN})
 
 
 def test_the_ticket_queue_is_mine_plus_unassigned_open_service_desk_tickets_newest_first(client):
-    response = get(client, "/internal/v1/tickets/overview")
+    response = get(client, "/internal/v1/tickets/overview", owner="owner-queue")
     assert response.status_code == 200
     body = response.json()
     assert body["schema"] == "tickets-overview.v1"
@@ -87,6 +96,7 @@ def test_the_ticket_queue_is_mine_plus_unassigned_open_service_desk_tickets_newe
                    'AND statusCategory != Done ORDER BY created DESC')
     assert limit == 25
     assert client.state.tickets.closed
+    assert client.state.ticket_owners == ["owner-queue"]
 
 
 def test_status_and_project_filters_are_quoted_literals_never_raw_jql(client):
@@ -130,6 +140,7 @@ def test_the_asset_inventory_is_searched_with_bounded_filters(client):
 def test_the_routes_need_the_internal_token(client):
     for path in ("/internal/v1/tickets/overview", "/internal/v1/assets/overview"):
         assert client.get(path).status_code in (401, 403)
+    assert client.get("/internal/v1/tickets/overview", headers={"x-internal-token": TOKEN}).status_code == 422
 
 
 def test_work_plan_reads_the_ticket_directly_and_drafts_on_the_owner_model(client, monkeypatch):
@@ -147,6 +158,7 @@ def test_work_plan_reads_the_ticket_directly_and_drafts_on_the_owner_model(clien
     assert body["schema"] == "ticket-work-plan.v1" and body["ticket"]["key"] == "SUP-26"
     assert body["drafted_by"] == "model" and body["plan"] == "Answer the requester on SUP-26."
     assert drafts == ["owner-1"] and client.state.tickets.reads == ["SUP-26"] and client.state.tickets.closed
+    assert client.state.ticket_owners == ["owner-1"]
 
 
 def test_work_plan_refuses_a_bad_key_and_names_a_missing_ticket(client, monkeypatch):

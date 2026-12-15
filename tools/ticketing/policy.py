@@ -10,6 +10,7 @@ from config import (
 
 from services.ticketing import (
     JiraTicketService,
+    TicketProviderNotConfigured,
     build_ticket_service,
 )
 
@@ -26,6 +27,7 @@ from services.ticketing.jira_transition_policy import (
 )
 
 from services.ticketing.jira_create_policy import (
+    MAX_DESCRIPTION_LENGTH,
     prepare_jira_ticket_create,
 )
 
@@ -46,6 +48,18 @@ from services.ticketing.validation import (
 )
 
 
+def _jira_not_configured() -> dict[str, Any]:
+    return {
+        "ok": False,
+        "status": "error",
+        "provider": "jira",
+        "error_code": "not_configured",
+        "risk": "medium",
+        "requires_approval": False,
+        "error": "Connect Jira in Store > IT assets or provide credentials for this request.",
+    }
+
+
 def _provider_neutral_create_policy(
     *,
     project_key: str,
@@ -54,6 +68,7 @@ def _provider_neutral_create_policy(
         str
         | None
     ) = None,
+    description: str | None = None,
 ) -> dict[
     str,
     Any,
@@ -67,6 +82,20 @@ def _provider_neutral_create_policy(
     The exact user/model arguments remain immutable and creation
     remains approval-gated at medium risk.
     """
+
+    if description is not None and (
+        not isinstance(description, str)
+        or not description
+        or description != description.strip()
+        or len(description) > MAX_DESCRIPTION_LENGTH
+    ):
+        return {
+            "ok": False,
+            "status": "denied",
+            "risk": "medium",
+            "requires_approval": True,
+            "error": "Ticket description must be exact non-empty text up to 8000 characters.",
+        }
 
     execution_arguments: dict[
         str,
@@ -88,6 +117,9 @@ def _provider_neutral_create_policy(
         ] = (
             ticket_type
         )
+
+    if description is not None:
+        execution_arguments["description"] = description
 
     return {
         "ok":
@@ -117,6 +149,7 @@ def evaluate_ticket_create_policy(
         str
         | None
     ) = None,
+    description: str | None = None,
 ) -> dict[
     str,
     Any,
@@ -157,6 +190,10 @@ def evaluate_ticket_create_policy(
 
                 ticket_type=(
                     ticket_type
+                ),
+
+                description=(
+                    description
                 ),
             )
         )
@@ -207,9 +244,15 @@ def evaluate_ticket_create_policy(
                 ticket_type=(
                     ticket_type
                 ),
+
+                description=(
+                    description
+                ),
             )
         )
 
+    except TicketProviderNotConfigured:
+        return _jira_not_configured()
     except Exception:
         # Do not surface provider credentials, URLs, or arbitrary
         # initialization exception details through policy output.
@@ -317,6 +360,8 @@ def evaluate_ticket_add_comment_policy(
             comment=comment,
         )
 
+    except TicketProviderNotConfigured:
+        return _jira_not_configured()
     except Exception:
         return {
             "ok": False,
@@ -389,6 +434,8 @@ def evaluate_ticket_assign_policy(
             ticket_key=ticket_key,
             assignee=assignee,
         )
+    except TicketProviderNotConfigured:
+        return _jira_not_configured()
     except Exception:
         return {
             "ok": False,
@@ -455,6 +502,8 @@ def evaluate_ticket_transition_policy(
             ticket_key=ticket_key,
             status=status,
         )
+    except TicketProviderNotConfigured:
+        return _jira_not_configured()
     except Exception:
         return {
             "ok": False,
@@ -513,6 +562,8 @@ def _prepare_with_jira(
             }
 
         return prepare(service, **arguments)
+    except TicketProviderNotConfigured:
+        return _jira_not_configured()
     except Exception:
         return {
             "ok": False,

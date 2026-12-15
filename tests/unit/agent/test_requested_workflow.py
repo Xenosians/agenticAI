@@ -291,12 +291,15 @@ def test_shared_capability_admits_every_registered_owner_and_no_other(registry):
         validate_requested_plan(contract, stranger, owners)
 
 
-def test_admission_rejects_steps_that_could_land_on_one_specialist(registry):
+def test_admission_allows_independent_steps_that_could_land_on_one_specialist(registry):
     registry.register(AgentDefinition(name="generalist", description="fixture", model="fixture",
                                       tools=["account_create", "service_health"]))
     contract = contract_for(step(), step("service_health", step_id="health"))
-    with pytest.raises(ValueError, match="multiple operations from one specialist"):
-        admit_requested_workflow(contract, registry)
+    owners = admit_requested_workflow(contract, registry)
+    proposals = delegations(contract, owners, {
+        "account_create": "generalist", "service_health": "generalist",
+    })
+    validate_requested_plan(contract, proposals, owners)
 
 
 def test_dependency_names_the_specialist_that_carries_the_source_step(registry):
@@ -313,10 +316,31 @@ def test_dependency_names_the_specialist_that_carries_the_source_step(registry):
         validate_requested_plan(contract, proposals, owners)
 
 
-def test_admission_rejects_multiple_operations_for_one_specialist(registry):
+def test_admission_allows_multiple_operations_for_one_specialist(registry):
     contract = contract_for(step(), step("enable_user", step_id="enable", arguments={"user_id": ["fixture"]}))
-    with pytest.raises(ValueError, match="multiple operations from one specialist"):
-        admit_requested_workflow(contract, registry)
+    owners = admit_requested_workflow(contract, registry)
+    proposals = delegations(contract, owners, {
+        "account_create": "account-specialist", "enable_user": "account-specialist",
+    })
+    validate_requested_plan(contract, proposals, owners)
+
+
+def test_admission_allows_a_permutation_of_independent_capabilities(registry):
+    registry.register(AgentDefinition(name="generalist", description="fixture", model="fixture",
+                                      tools=["account_create", "service_health", "notify_user"]))
+    first = contract_for(
+        step("service_health", step_id="health"),
+        step("notify_user", step_id="notify"),
+        step(arguments={"given_name": ["Mvp"]}),
+    )
+    second = contract_for(
+        step(arguments={"given_name": ["Mvp"]}),
+        step("service_health", step_id="health"),
+        step("notify_user", step_id="notify"),
+    )
+    for contract in (first, second):
+        owners = admit_requested_workflow(contract, registry)
+        validate_requested_plan(contract, delegations(contract, owners), owners)
 
 
 @pytest.mark.parametrize(("capability", "argument"), [

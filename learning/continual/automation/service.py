@@ -27,6 +27,10 @@ from learning.continual.automation.config import (
 from learning.continual.automation.ledger import (
     AutomationLedger,
 )
+from learning.continual.automation.schedule import (
+    SCHEDULE_FILE,
+    WorkSchedule,
+)
 from services.lab_lease import LabLeases
 from learning.continual.automation.canary import (
     CanaryState,
@@ -175,7 +179,7 @@ def automation_policy() -> dict | None:
 
 
 def _scan_clock() -> datetime:
-    """Now, for the lab-scan rest (a separate name: _utc_now above returns ledger text)."""
+    """Now, for the lab-scan rest and the work schedule (a separate name: _utc_now above returns ledger text)."""
     return datetime.now(timezone.utc)
 
 
@@ -288,6 +292,8 @@ class ContinualAutomationService:
         self.ledger = AutomationLedger(
             self.settings.state_db_path.parent / "automation"
         )
+        # When each kind of idle work last ran, so its rhythm survives a restart (gap audit, 15 Dec 2026).
+        self.schedule = WorkSchedule(self.ledger.directory / SCHEDULE_FILE, clock=lambda: _scan_clock())
         # The owner's lab automation (CI, scans, VMs that yield room), from the machine profile; None = off.
         self.operator_automation, self._operator_automation_error = self._read_operator_automation()
         lab = self.operator_automation or {}
@@ -551,6 +557,23 @@ class ContinualAutomationService:
         owner = os.getenv("CONTINUAL_SELF_LEARNING_OWNER", "").strip()
         return owner or None
 
+    def _waiting_after_restart(self, kind: str, attribute: str, every: float, now: float) -> bool:
+        """At a kind's first check in this process, wait out the rest of its interval since its last run on disk
+        (the rhythm survives a restart) instead of running at once. True when it must wait; a kind that never
+        ran, or whose interval has passed, runs now."""
+        if getattr(self, attribute) != 0.0:
+            return False
+        wait = self.schedule.seconds_until_due(kind, every)
+        if wait <= 0.0:
+            return False
+        setattr(self, attribute, now + wait)
+        return True
+
+    def _next_due(self, kind: str, next_at: float, every: float, now: float) -> float:
+        """A kind's next run on the monotonic clock; before its first check in this process, from its last run on
+        disk."""
+        return next_at if next_at != 0.0 else now + self.schedule.seconds_until_due(kind, every)
+
     def board(self) -> dict:
         """The owner's Automation board (FR-141, slice 1): each kind of work this machine runs, its interval and when
         it runs next (soonest first), and the latest result of each. Counts and names only: no paths, addresses or
@@ -567,7 +590,8 @@ class ContinualAutomationService:
             ("model_store_sync", True, MODEL_SYNC_SECONDS, self._next_model_sync),
         ]
         schedule = sorted(
-            ({"kind": kind, "every_seconds": every, "due_in_seconds": round(max(0.0, due - now), 1)}
+            ({"kind": kind, "every_seconds": every,
+              "due_in_seconds": round(max(0.0, self._next_due(kind, due, every, now) - now), 1)}
              for kind, present, every, due in kinds if present),
             key=lambda row: (row["due_in_seconds"], row["kind"]),
         )
@@ -1226,7 +1250,10 @@ class ContinualAutomationService:
         now = time.monotonic()
         if now < self._next_crawl or self.runtime.active_jobs:
             return None
+        if self._waiting_after_restart("crawl", "_next_crawl", CRAWL_SECONDS, now):
+            return None
         self._next_crawl = now + CRAWL_SECONDS
+        self.schedule.ran("crawl")
         try:
             queued = scheduled_crawl_pass()
         except Exception as exc:
@@ -1252,6 +1279,9 @@ class ContinualAutomationService:
             return None
         if self._yield_reason() is not None:
             return None
+        if self._waiting_after_restart("model_store_sync", "_next_model_sync", MODEL_SYNC_SECONDS, now):
+            return None
+        self.schedule.ran("model_store_sync")
         store = self._model_store()
         if store is None:
             self._next_model_sync = now + MODEL_SYNC_SECONDS
@@ -1548,7 +1578,10 @@ class ContinualAutomationService:
         now = time.monotonic()
         if self.qa_user is None or now < self._next_qa or self.runtime.active_jobs or not self._idle_ready():
             return None
+        if self._waiting_after_restart("qa", "_next_qa", QA_SECONDS, now):
+            return None
         self._next_qa = now + QA_SECONDS
+        self.schedule.ran("qa")
 
         def idle() -> bool:
             scheduler = getattr(self.runtime, "gpu_scheduler", None)
@@ -1587,7 +1620,10 @@ class ContinualAutomationService:
         now = time.monotonic()
         if self.self_learner is None or now < self._next_self_learning or self.runtime.active_jobs:
             return None
+        if self._waiting_after_restart("self_learning", "_next_self_learning", SELF_LEARNING_SECONDS, now):
+            return None
         self._next_self_learning = now + SELF_LEARNING_SECONDS
+        self.schedule.ran("self_learning")
         try:
             result = await self.self_learner.learn_once()
         except Exception as exc:
@@ -1605,7 +1641,10 @@ class ContinualAutomationService:
         now = time.monotonic()
         if not self.repository_docs_owner or now < self._next_repository_docs or self.runtime.active_jobs:
             return None
+        if self._waiting_after_restart("repository_docs", "_next_repository_docs", REPOSITORY_DOCS_SECONDS, now):
+            return None
         self._next_repository_docs = now + REPOSITORY_DOCS_SECONDS
+        self.schedule.ran("repository_docs")
         # Only the repositories the machine names hold the owner's documentation (others, such as a test fixture
         # repository, are not knowledge); unset means none.
         named = {key.strip() for key in os.getenv("REPOSITORY_DOCS", "").split(",") if key.strip()}
@@ -1794,7 +1833,10 @@ class ContinualAutomationService:
         now = time.monotonic()
         if self.ci_runner is None or now < self._next_ci or self.runtime.active_jobs:
             return None
+        if self._waiting_after_restart("ci", "_next_ci", CI_SECONDS, now):
+            return None
         self._next_ci = now + CI_SECONDS
+        self.schedule.ran("ci")
         try:
             results = await asyncio.to_thread(self.ci_runner.run_pending)
         except Exception as exc:

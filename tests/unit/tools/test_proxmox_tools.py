@@ -1,7 +1,7 @@
 """Catalog and setup-state coverage for the Proxmox tool family."""
 from config.settings import Settings
 from services.integration_readiness import integration_readiness, provider_for_capability
-from tools.proxmox.catalog import PROXMOX_CHANGE_TOOLS, PROXMOX_TOOLS
+from tools.proxmox.catalog import PROXMOX_CHANGE_TOOLS, PROXMOX_TOOLS, format_guest_status
 from tools.proxmox.mcp import register_proxmox_tools
 from tools.registry import TOOLS
 
@@ -90,6 +90,35 @@ def test_guest_status_stays_read_only_and_agent_documents_database_filesystem_sc
     definition = Path("subagents/agents/proxmox-specialist.md").read_text(encoding="utf-8")
     assert "Read live status and resource counters" in tool["description"]
     assert "does not check database connectivity" in definition
+
+
+def test_guest_status_formatter_preserves_exact_provider_counters_in_one_line():
+    receipt = {
+        "ok": True,
+        "status": "success",
+        "provider": "proxmox",
+        "observed_at": "2026-12-15T03:00:00+00:00",
+        "data": {
+            "node": "hummingbird", "vmid": 101, "type": "qemu", "name": "janus-ai-server",
+            "status": "running", "uptime_seconds": 12345, "cpu_fraction": 0.0032, "cpu_count": 4,
+            "memory_bytes": 805306368, "memory_total_bytes": 1073741824, "disk_bytes": None,
+            "disk_total_bytes": 42949672960, "disk_read_bytes": 1234, "disk_write_bytes": 5678,
+            "network_in_bytes": 91011, "network_out_bytes": 1213, "lock": None,
+        },
+    }
+    answer = format_guest_status(receipt)
+    assert answer == (
+        "QEMU VM 101 (janus-ai-server) on node hummingbird is reported running. "
+        "Reported fields: uptime_seconds=12345, cpu_fraction=0.0032, cpu_count=4, memory_bytes=805306368, "
+        "memory_total_bytes=1073741824, disk_total_bytes=42949672960, disk_read_bytes=1234, disk_write_bytes=5678, "
+        "network_in_bytes=91011, network_out_bytes=1213. Observed at 2026-12-15T03:00:00+00:00."
+    )
+    assert "\n" not in answer
+    assert PROXMOX_TOOLS["proxmox_guest_status"]["result_formatter"] is format_guest_status
+    assert PROXMOX_TOOLS["proxmox_guest_status"]["synthesis_evidence"] == "answer"
+    assert format_guest_status({"ok": True, "data": {"vmid": True}}) == (
+        "The Proxmox guest status read returned incomplete identity or status data."
+    )
 
 
 def database_result(**changes):

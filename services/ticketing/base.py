@@ -25,6 +25,10 @@ class TicketService(
     ) -> TicketLookupResult:
         raise NotImplementedError
 
+    def get_ticket_for_work_plan(self, ticket_key: str) -> TicketLookupResult:
+        """Return work context; providers may add a bounded description for the planner only."""
+        return self.get_ticket(ticket_key)
+
     @abstractmethod
     def search_tickets(
         self,

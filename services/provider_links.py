@@ -19,11 +19,18 @@ TAILSCALE_LINK_MISSING = ("Tailscale link in Connections",)
 
 
 def _owner_link(kind: str) -> dict | None:
-    from services.extensions.context import current_owner
+    from services.extensions.context import current_owner, current_submission_id
 
     owner = current_owner()
     if owner is None:
         return None
+    submission_id = current_submission_id()
+    if submission_id:
+        from services.extensions.credential_leases import CredentialLeases
+        from services.extensions.service import extension_store
+        lease = CredentialLeases(extension_store()).get_for_submission(owner, submission_id, kind)
+        if lease is not None:
+            return lease
     from services.extensions.links import owner_links
 
     return owner_links().get(owner, kind)
@@ -35,9 +42,15 @@ def owner_proxmox_service(settings) -> proxmox.ProxmoxService | None:
     if link is None:
         return proxmox.build_proxmox_service(settings)
     return proxmox.ProxmoxService(proxmox.ProxmoxConfig(
-        link["url"], link["token_id"], link["token_secret"], link["verify_tls"], None, link["server_name"],
-        settings.proxmox_timeout_seconds, (), getattr(settings, "proxmox_read_attempts", 3),
-        getattr(settings, "proxmox_retry_wait_seconds", 0.5)))
+        base_url=link["url"],
+        token_id=link["token_id"],
+        token_secret=link["token_secret"],
+        verify_tls=link["verify_tls"],
+        server_name=link["server_name"],
+        timeout_seconds=settings.proxmox_timeout_seconds,
+        read_attempts=getattr(settings, "proxmox_read_attempts", 3),
+        retry_wait_seconds=getattr(settings, "proxmox_retry_wait_seconds", 0.5),
+        ca_pem=link.get("ca_pem")))
 
 
 def owner_tailnet_service(settings) -> tailnet.TailnetService | None:

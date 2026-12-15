@@ -584,6 +584,70 @@ def test_a_restart_keeps_the_scan_rhythm_instead_of_scanning_at_once(tmp_path, m
     assert service.lab_scanner.targets == [102]
 
 
+def test_a_restart_keeps_every_kind_of_works_rhythm_instead_of_running_them_all_at_once(tmp_path, monkeypatch):
+    """Gap audit, 15 Dec 2026: every kind of idle work except the lab scan kept its next run only in memory, so each
+    AI restart ran CI, self-learning, QA and the crawl pass back to back as soon as the machine was idle. Each kind
+    now keeps its last run on disk: after a restart it runs when its interval has passed since that run, not at
+    once, and a kind that never ran still runs at once."""
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    monkeypatch.setattr(service_module, "automation_policy", lambda: LAB)
+    crawls = []
+    monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: crawls.append(1) or [])
+    wall = [datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)]
+    monkeypatch.setattr(service_module, "_scan_clock", lambda: wall[0])
+    clock = [1000.0]
+    monkeypatch.setattr(service_module.time, "monotonic", lambda: clock[0])
+
+    def started():
+        service, _runtime, _specialists = build(tmp_path, monkeypatch)
+        service.lab_scanner = None
+        service.ci_runner, service.self_learner, service.qa_user = Ci(), Learner(), QaRunner()
+        service._last_activity = -10**6
+        return service
+
+    first = started()
+    asyncio.run(first.run_cycle())
+    assert (first.ci_runner.passes, first.self_learner.passes, first.qa_user.passes, len(crawls)) == (1, 1, 1, 1)
+
+    wall[0] += timedelta(minutes=10)                          # restarted ten minutes later: nothing is due yet
+    clock[0] = 50.0                                           # a new process: its monotonic clock starts afresh
+    second = started()
+    asyncio.run(second.run_cycle())
+    assert (second.ci_runner.passes, second.self_learner.passes, second.qa_user.passes, len(crawls)) == (0, 0, 0, 1)
+    due = {row["kind"]: row["due_in_seconds"] for row in second.board()["schedule"]}
+    assert due["qa"] == service_module.QA_SECONDS - 600 and due["ci"] == service_module.CI_SECONDS - 600
+
+    wall[0] += timedelta(minutes=11)                          # QA is due 20 minutes after its last pass
+    clock[0] += 11 * 60
+    asyncio.run(second.run_cycle())
+    assert (second.ci_runner.passes, second.self_learner.passes, second.qa_user.passes) == (0, 0, 1)
+
+
+def test_a_schedule_file_from_the_future_or_unreadable_never_blocks_work_for_long(tmp_path, monkeypatch):
+    """A clock that jumped back, or a damaged file, is read as 'run at most one interval from now', never later."""
+    from datetime import datetime, timezone
+
+    from learning.continual.automation import service as service_module
+    from learning.continual.automation.schedule import WorkSchedule
+
+    now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+    schedule = WorkSchedule(tmp_path / "schedule.json", clock=lambda: now)
+    (tmp_path / "schedule.json").write_text('{"qa": "2027-06-01T00:00:00Z", "ci": "not a time", "crawl": 7}',
+                                            encoding="utf-8")
+    assert schedule.seconds_until_due("qa", service_module.QA_SECONDS) == service_module.QA_SECONDS
+    assert schedule.seconds_until_due("ci", service_module.CI_SECONDS) == 0.0
+    assert schedule.seconds_until_due("crawl", service_module.CRAWL_SECONDS) == 0.0
+    (tmp_path / "schedule.json").write_text("{broken", encoding="utf-8")
+    assert schedule.seconds_until_due("qa", service_module.QA_SECONDS) == 0.0
+    schedule.ran("qa")
+    assert schedule.seconds_until_due("qa", service_module.QA_SECONDS) == service_module.QA_SECONDS
+
+
 def test_without_a_pinned_kali_key_there_is_no_scanner(tmp_path, monkeypatch):
     from learning.continual.automation import service as service_module
     from tests.unit.learning.continual.automation.test_service_specialists import build

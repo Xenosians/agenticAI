@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import (
     Path,
 )
@@ -30,10 +31,11 @@ REPOSITORY_ROOT = (
 # ============================================================
 
 
+_runtime_learning_root = os.getenv("JANUS_RUNTIME_LEARNING_ROOT", "").strip()
 RUNTIME_LEARNING_ROOT = (
-    REPOSITORY_ROOT
-    / ".runtime"
-    / "learning"
+    Path(_runtime_learning_root).expanduser()
+    if _runtime_learning_root
+    else REPOSITORY_ROOT / ".runtime" / "learning"
 )
 
 

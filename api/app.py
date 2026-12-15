@@ -5,6 +5,7 @@ from contextlib import (
 )
 
 import asyncio
+import os
 import uuid
 
 from dataclasses import (
@@ -177,6 +178,10 @@ class JobExecuteRequest(
     )
     workflow_contract: RequestedWorkflowContract | None = None
     workflow_contract_hash: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    submission_id: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+    )
 
     @model_validator(mode="after")
     def validate_workflow_binding(self):
@@ -529,6 +534,71 @@ def persist_completion(
     )
 
     runtime.outbox_wakeup.set()
+
+
+async def record_queue_outcome(
+    runtime: ApplicationRuntime,
+    payload: JobExecuteRequest,
+    *,
+    result_dict: dict[str, Any] | None = None,
+    status: str | None = None,
+    error: str | None = None,
+    retryable: bool = True,
+) -> None:
+    """Tell the ticket queue how this job ended; it is never allowed to change the job's own outcome.
+
+    A verified success may close the ticket when the owner's auto-complete switch is on. Jira work is blocking, so
+    the queue runs in a thread; auto-complete then never stalls the event loop's heartbeats or responses.
+    """
+    queue = getattr(runtime, "ticket_queue", None)
+    if queue is None or not payload.submission_id:
+        return
+    try:
+        if result_dict is not None:
+            from api.ticket_queue import queue_job_outcome
+
+            status, error, retryable = queue_job_outcome(result_dict)
+        await asyncio.to_thread(
+            queue.outcome,
+            submission_id=payload.submission_id,
+            job_id=payload.job_id,
+            status=status or "failed",
+            error=error,
+            retryable=retryable,
+        )
+    except Exception as queue_exc:
+        print(
+            "[TICKET_QUEUE] outcome record failed "
+            f"job_id={payload.job_id} "
+            f"error={type(queue_exc).__name__}"
+        )
+
+
+async def record_queue_approval(runtime: ApplicationRuntime, approval, response: dict[str, Any]) -> None:
+    """Tell the ticket queue how a waiting approval ended.
+
+    A continuation means the approved step was only the first of a dependent plan; the queue never treats that
+    partial plan as finished work, so it becomes ``needs_owner`` instead of auto-completing the ticket.
+    """
+    queue = getattr(runtime, "ticket_queue", None)
+    if queue is None or approval is None or not getattr(approval, "submission_id", None):
+        return
+    execution_status = str(response.get("execution_status") or "unresolved")
+    if response.get("continuation") is not None:
+        execution_status = "unresolved"
+    try:
+        await asyncio.to_thread(
+            queue.approval,
+            approval.submission_id,
+            execution_status=execution_status,
+            error=response.get("error"),
+        )
+    except Exception as queue_exc:
+        print(
+            "[TICKET_QUEUE] approval record failed "
+            f"approval_id={getattr(approval, 'approval_id', None)} "
+            f"error={type(queue_exc).__name__}"
+        )
 
 
 # ============================================================
@@ -1219,26 +1289,46 @@ async def execute_job(
         )
         from services.job_progress import job_progress
         from subagents.llm.runtime.scheduler import job_turn
-        async with job_progress(runtime.settings, job_id, payload.attempt):
-            with owner_execution(payload.user_id, payload.message) as (profile, has_dataset):
-                workflow_options = (
-                    {"workflow_contract": payload.workflow_contract}
-                    if payload.workflow_contract is not None else {}
-                )
-                # Jobs on the local model take turns (GpuScheduler.job_turns).
-                with job_turn():
-                    result = await runtime.hub.run(
-                        payload.message, context=conversation_context, **workflow_options,
+        from api.ticket_queue import queue_command_result
+
+        references: list = []
+        skills: dict = {}
+        fallbacks: list = []
+        private = False
+        workflow = None
+
+        # Exact owner commands for the ticket auto-work queue ("auto work on", "queue SUP-31", ...) are handled
+        # in trusted code before model routing; an ordinary message that merely mentions the queue runs normally.
+        command_result = await queue_command_result(runtime, payload)
+        if command_result is not None:
+            result = command_result
+            print(
+                "[JOB] Ticket queue command handled "
+                f"job_id={job_id} "
+                f"status={getattr(result, 'status', None)}"
+            )
+        else:
+            async with job_progress(runtime.settings, job_id, payload.attempt):
+                with owner_execution(payload.user_id, payload.message,
+                                     submission_id=payload.submission_id) as (profile, has_dataset):
+                    workflow_options = (
+                        {"workflow_contract": payload.workflow_contract}
+                        if payload.workflow_contract is not None else {}
                     )
-                # Citations of the reference passages a model was actually given,
-                # and the owner's skills that guided the answer.
-                references = answer_references()
-                skills = answer_skills()
-                # Steps that ran on the local model because the selected connection could not be reached.
-                fallbacks = answer_local_fallbacks()
-                private = private_request(profile, has_dataset)
-                from api.workflows import persist_workflow_continuation
-                workflow = persist_workflow_continuation(runtime, payload, result)
+                    # Jobs on the local model take turns (GpuScheduler.job_turns).
+                    with job_turn():
+                        result = await runtime.hub.run(
+                            payload.message, context=conversation_context, **workflow_options,
+                        )
+                    # Citations of the reference passages a model was actually given,
+                    # and the owner's skills that guided the answer.
+                    references = answer_references()
+                    skills = answer_skills()
+                    # Steps that ran on the local model because the selected connection could not be reached.
+                    fallbacks = answer_local_fallbacks()
+                    private = private_request(profile, has_dataset)
+                    from api.workflows import persist_workflow_continuation
+                    workflow = persist_workflow_continuation(runtime, payload, result)
 
         result_dict = (
             asdict(
@@ -1357,6 +1447,9 @@ async def execute_job(
             payload,
             callback_payload,
         )
+        await record_queue_outcome(runtime, payload, result_dict=result_dict)
+        if result_dict.get("status") not in {"approval_required", "waiting_approval", "awaiting_approval"}:
+            release_submission_credential(runtime, payload.user_id, payload.submission_id)
 
     except asyncio.CancelledError:
         print(
@@ -1364,6 +1457,7 @@ async def execute_job(
             f"job_id={job_id} "
             f"attempt={payload.attempt}"
         )
+        await record_queue_outcome(runtime, payload, status="cancelled", error="job_cancelled", retryable=False)
 
         raise
 
@@ -1388,6 +1482,14 @@ async def execute_job(
                 payload,
                 callback_payload,
             )
+            await record_queue_outcome(
+                runtime,
+                payload,
+                status="failed",
+                error=type(exc).__name__,
+                retryable=True,
+            )
+            release_submission_credential(runtime, payload.user_id, payload.submission_id)
 
         except Exception as outbox_exc:
             print(
@@ -1437,6 +1539,26 @@ def schedule_job(
     )
 
     return task
+
+
+def release_submission_credential(runtime, owner: str | None, submission_id: str | None) -> None:
+    """Remove a one-request secret after its last approval is settled."""
+    if not owner or not submission_id:
+        return
+    try:
+        approvals = runtime.approvals.store
+        still_in_use = any(
+            row.owner == owner and row.submission_id == submission_id
+            for row in approvals.list_pending() + approvals.list_executing()
+        )
+        if still_in_use:
+            return
+        from services.extensions.credential_leases import CredentialLeases
+        from services.extensions.service import extension_store
+        CredentialLeases(extension_store()).remove_for_submission(owner, submission_id)
+    except Exception as exc:
+        # Cleanup is best effort; the lease is owner/request-bound and expires.
+        print(f"[CREDENTIAL] One-request cleanup deferred error={type(exc).__name__}")
 
 
 def stop_job_attempt(
@@ -1677,6 +1799,30 @@ async def lifespan(
             )
         )
 
+        # Owner-controlled ticket auto-work queue: durable state beside the automation ledger, claims for
+        # Phoenix's queue worker, and trusted Jira completion (verified transition, never a bare status write).
+        from services.ticket_queue import TicketQueue
+        from services.ticket_queue_completion import complete_ticket_with_jira
+
+        ticket_queue_owner = runtime.continual_automation_service.automation_owner()
+        ticket_queue: TicketQueue | None = None
+
+        def complete_ticket(entry):
+            return complete_ticket_with_jira(
+                settings,
+                ticket_queue_owner,
+                entry["ticket_key"],
+                ticket_queue.done_status if ticket_queue is not None else "Done",
+            )
+
+        ticket_queue = TicketQueue(
+            runtime.continual_automation_service.ledger.directory / "ticket-queue.json",
+            owner=ticket_queue_owner,
+            completer=complete_ticket,
+            ledger=runtime.continual_automation_service.ledger,
+        )
+        runtime.ticket_queue = ticket_queue
+
         if (
             runtime
             .continual_automation_service
@@ -1786,10 +1932,20 @@ async def lifespan(
 # ============================================================
 
 
+def _api_docs_enabled() -> bool:
+    return os.getenv("AI_DOCS_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 app = FastAPI(
     title="ITSM AI Service",
     version="0.1.0",
     lifespan=lifespan,
+    # The service is internal. Interactive API documentation is an
+    # operator aid, not a public surface; enable it explicitly for a
+    # debugging session.
+    docs_url="/docs" if _api_docs_enabled() else None,
+    redoc_url="/redoc" if _api_docs_enabled() else None,
+    openapi_url="/openapi.json" if _api_docs_enabled() else None,
 )
 
 
@@ -2122,6 +2278,7 @@ async def approve(
     from api.extensions import require_internal
     require_internal(request)
     runtime = require_ready_runtime(request)
+    approval_before = runtime.approvals.store.get(approval_id)
 
     # A destructive approval carries the target name its owner typed. The
     # approval authority compares it with the frozen name; a missing or
@@ -2181,7 +2338,11 @@ async def approve(
             approval_result,
         )
         from api.workflows import continue_after_approval
-        return await continue_after_approval(runtime, approval_id, protocol_payload)
+        continued = await continue_after_approval(runtime, approval_id, protocol_payload)
+        await record_queue_approval(runtime, approval_before, continued)
+        if approval_before is not None:
+            release_submission_credential(runtime, approval_before.owner, approval_before.submission_id)
+        return continued
     except ValueError as exc:
         raise HTTPException(
             status_code=409,
@@ -2198,9 +2359,14 @@ async def reject(approval_id: str, request: Request) -> dict:
     from api.extensions import require_internal
     require_internal(request)
     runtime = require_ready_runtime(request)
+    approval_before = runtime.approvals.store.get(approval_id)
     approval_result = await runtime.approvals.reject_approval(approval_id)
     try:
-        return build_approval_protocol_payload(approval_id, approval_result)
+        response = build_approval_protocol_payload(approval_id, approval_result)
+        await record_queue_approval(runtime, approval_before, response)
+        if approval_before is not None:
+            release_submission_credential(runtime, approval_before.owner, approval_before.submission_id)
+        return response
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -2237,6 +2403,9 @@ async def approval_outcome(approval_id: str, request: Request) -> dict:
 @app.get("/v1/integrations")
 async def integration_status(request: Request):
     # Setup readiness from configuration (FR-081); never a provider check.
+    from api.extensions import require_internal
+
+    require_internal(request)
     runtime = require_ready_runtime(request)
     openwrt = openwrt_integration_status(runtime.settings)
     rows = []
@@ -2255,6 +2424,8 @@ from api.tailnet_overview import router as tailnet_router
 app.include_router(tailnet_router)
 from api.work_overview import router as work_overview_router  # noqa: E402
 app.include_router(work_overview_router)
+from api.ticket_queue import router as ticket_queue_router  # noqa: E402
+app.include_router(ticket_queue_router)
 from api.learning import router as learning_router
 app.include_router(learning_router)
 from api.engineering import router as engineering_router

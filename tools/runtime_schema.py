@@ -216,10 +216,11 @@ class ContractAwareMCPServer(MCPServer):
         copies the context, and the value is reset afterwards, so it never
         leaks into the next call. A call without the key runs with no owner.
         """
-        from agent.mcp_client import OWNER_META_KEY
-        from services.extensions.context import request_owner
+        from agent.mcp_client import OWNER_META_KEY, SUBMISSION_META_KEY
+        from services.extensions.context import request_owner, request_submission_id
 
         owner = None
+        submission_id = None
         if context is not None:
             try:
                 meta = context.request_context.meta
@@ -227,8 +228,12 @@ class ContractAwareMCPServer(MCPServer):
                 meta = None
             value = meta.get(OWNER_META_KEY) if isinstance(meta, dict) else None
             owner = value if isinstance(value, str) and 0 < len(value) <= 200 else None
+            submitted = meta.get(SUBMISSION_META_KEY) if isinstance(meta, dict) else None
+            submission_id = submitted if isinstance(submitted, str) and 16 <= len(submitted) <= 128 else None
         token = request_owner.set(owner)
+        submission_token = request_submission_id.set(submission_id)
         try:
             return await super().call_tool(name, arguments, context)
         finally:
+            request_submission_id.reset(submission_token)
             request_owner.reset(token)

@@ -33,6 +33,14 @@ CITATION_FIELDS = ("locator", "dataset_id", "chunk", "sha256", "content_sha256",
 # the job, never by a model. Host steps use it to read that owner's own data.
 request_owner: ContextVar[str | None] = ContextVar("request_owner", default=None)
 
+# The Phoenix-issued identity of this exact durable request. It scopes an
+# encrypted, use-once provider credential and is never model-provided.
+request_submission_id: ContextVar[str | None] = ContextVar("request_submission_id", default=None)
+
+
+def current_submission_id() -> str | None:
+    return request_submission_id.get()
+
 # Resource identifiers only. Continuations pin the original owner selection
 # without serializing API credentials or changing the user's preferences.
 execution_selection: ContextVar[dict | None] = ContextVar("execution_selection", default=None)
@@ -72,6 +80,7 @@ def owner_execution(
     message: str,
     *,
     selection: dict | None = None,
+    submission_id: str | None = None,
 ):
     from services.extensions.service import (
         extension_store,
@@ -146,6 +155,7 @@ def owner_execution(
     roles_token = execution_roles.set(roles)
     references_token = disclosed_references.set([])
     owner_token = request_owner.set(owner)
+    submission_token = request_submission_id.set(submission_id)
     from services.extensions.skills import SkillLibrary
     skills_token = request_skills.set(SkillLibrary(store).applicable(owner, message))
     applied_token = applied_skills.set([])
@@ -169,6 +179,7 @@ def owner_execution(
         applied_skills.reset(applied_token)
         request_skills.reset(skills_token)
         request_owner.reset(owner_token)
+        request_submission_id.reset(submission_token)
         disclosed_references.reset(references_token)
         execution_roles.reset(roles_token)
         execution_selection.reset(selection_token)

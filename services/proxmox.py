@@ -14,6 +14,7 @@ import ipaddress
 import json
 import math
 import re
+import ssl
 import time
 from pathlib import Path
 from typing import Literal, overload
@@ -141,6 +142,9 @@ class ProxmoxConfig:
     alt_origins: tuple[ProxmoxOrigin, ...] = ()
     read_attempts: int = READ_ATTEMPTS
     retry_wait_seconds: float = RETRY_WAIT_SECONDS
+    # A public CA certificate for an owner-saved link. Only this CA is trusted
+    # for that link; the machine link keeps using its pinned ca_file.
+    ca_pem: str | None = field(default=None, repr=False)
 
     def origin(self) -> str:
         return _https_origin(self.base_url)
@@ -404,6 +408,18 @@ def _disk_size_bytes(value) -> int | None:
     return int(match.group(1)) * SIZE_UNITS[match.group(2)]
 
 
+def _ca_context(pem: str) -> ssl.SSLContext:
+    """A strict TLS context that trusts exactly the supplied PEM CA certificate(s)."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = True
+    context.verify_mode = ssl.CERT_REQUIRED
+    try:
+        context.load_verify_locations(cadata=pem)
+    except (ssl.SSLError, ValueError):
+        raise ValueError("Proxmox CA certificate is invalid.") from None
+    return context
+
+
 class ProxmoxService:
     def __init__(self, config: ProxmoxConfig, client: httpx.Client | None = None):
         self.config = config
@@ -422,7 +438,12 @@ class ProxmoxService:
             if all(existing.url != url for existing in origins):
                 origins.append(ProxmoxOrigin(url, alt.server_name))
         self.origins = tuple(origins)
-        verify = str(config.ca_file) if config.ca_file is not None else config.verify_tls
+        if config.ca_pem is not None:
+            verify = _ca_context(config.ca_pem)
+        elif config.ca_file is not None:
+            verify = str(config.ca_file)
+        else:
+            verify = config.verify_tls
         self.client = client or lua_http_client(
             verify=verify, timeout=httpx.Timeout(config.timeout_seconds,
                                                  connect=min(config.timeout_seconds, CONNECT_TIMEOUT_SECONDS)))
@@ -1705,6 +1726,10 @@ class ProxmoxService:
             guest = self._guest_row(node, vmid)
         except ProviderResourceNotFound as error:
             return outcome(False, "not_found", str(error))
+        except ProxmoxRefused as error:
+            status = "denied" if error.status_code in (401, 403) else "error"
+            return outcome(False, status, f"Proxmox refused the guest-state read (HTTP {error.status_code}); "
+                           "nothing was sent.")
         except (httpx.HTTPError, RuntimeError):
             # The check before sending failed; nothing was sent, so a retry is safe.
             return outcome(False, "error", "Proxmox could not confirm the guest's current state; "

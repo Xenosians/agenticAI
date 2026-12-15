@@ -193,6 +193,27 @@ def test_a_failed_check_before_sending_is_a_plain_error_and_nothing_is_sent(fail
     assert "fixture-token-secret" not in repr(receipt)
 
 
+def test_a_permission_denied_guest_read_is_distinguished_before_any_action():
+    fake = FakeProxmox()
+
+    def answer(request):
+        if request.url.path.endswith("/cluster/resources"):
+            return httpx.Response(403, json={"data": None}, request=request)
+        return fake(request)
+
+    client = httpx.Client(transport=httpx.MockTransport(answer))
+    service = ProxmoxService(ProxmoxConfig("https://pve.example.test", TOKEN_ID, TOKEN_SECRET), client)
+    try:
+        receipt = service.guest_power("pve-a", 990, "shutdown", expected_type="lxc", expected_name="lab",
+                                      sleep=Clock().sleep, clock=Clock().monotonic)
+    finally:
+        client.close()
+    assert (receipt["ok"], receipt["status"], receipt["retry_safe"]) == (False, "denied", True)
+    assert "HTTP 403" in receipt["error"] and "nothing was sent" in receipt["error"].lower()
+    assert fake.posts() == []
+    assert "fixture-token-secret" not in repr(receipt)
+
+
 def test_a_failed_task_is_a_failed_receipt_with_the_proxmox_exit_status():
     fake = FakeProxmox(exitstatus="startup for container '990' failed", after="stopped")
     receipt = run(fake)

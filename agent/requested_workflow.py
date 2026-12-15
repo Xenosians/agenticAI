@@ -86,15 +86,15 @@ def admit_requested_workflow(
     A capability may belong to several specialists, such as a provider-specific
     one and a provider-neutral fallback. Every registered owner may carry its
     step; the router chooses one and the complete plan is validated afterwards.
-    Steps must not share a possible owner, because a dependency names the
-    specialist that carried its source step.
+    Independent steps may share a specialist: they run in the reviewed order
+    through the normal specialist, policy and approval path. A success
+    dependency still uses the declared two-step continuation contract.
     """
     from tools.capability_contract import build_capability_contract
     from tools.registry import get_tool
     from subagents.core.orchestration.intent_contract import trusted_success_continuations
 
     owners: dict[str, tuple[str, ...]] = {}
-    claimed_agents: set[str] = set()
     previous = {}
     dependent = []
     for step in contract.steps:
@@ -102,8 +102,6 @@ def admit_requested_workflow(
         tool = get_tool(step.capability)
         if tool is None or not agents:
             raise ValueError("Requested capability must have at least one registered specialist owner.")
-        if claimed_agents.intersection(agents):
-            raise ValueError("This workflow requires multiple operations from one specialist; it is not supported.")
         metadata = build_capability_contract(step.capability, tool)
         if set(step.grounded_arguments) - set(metadata.grounded_arguments):
             raise ValueError("Requested workflow may bind only trusted grounded argument fields.")
@@ -116,7 +114,6 @@ def admit_requested_workflow(
                 raise ValueError("Requested success dependency is not declared by the capability.")
             dependent.append(step)
         owners[step.capability] = agents
-        claimed_agents.update(agents)
         previous[step.id] = step
     # The existing durable continuation engine supports a single two-step
     # successor pair. Do not imply that arbitrary graph execution exists.

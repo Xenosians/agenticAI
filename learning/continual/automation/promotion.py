@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from learning.evaluation.boundary import boundary_floor_holds
+from learning.paths import RUNTIME_LEARNING_ROOT
 
 CANARY_MIN_EVENTS = 5            # no verdict before this many live outcomes
 CANARY_EVENTS = 20               # a canary that reaches this many without rolling back is kept
@@ -52,7 +53,7 @@ def _now() -> str:
 
 
 OVERRIDES_FILE = "serving-overrides.json"
-DEFAULT_OVERRIDES = Path(".runtime/learning/continuous") / OVERRIDES_FILE
+DEFAULT_OVERRIDES = RUNTIME_LEARNING_ROOT / "continuous" / OVERRIDES_FILE
 _PROFILE_FIELDS = (
     "base_key", "adapter", "worker_prompt_profile", "model_path",
     "model_store_name", "model_store_version", "adapter_store_name", "adapter_store_version",

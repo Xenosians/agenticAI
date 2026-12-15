@@ -25,8 +25,6 @@ REFUSALS = (
      "Only one step may wait for another, and only in a workflow of exactly those two steps."),
     ("registered specialist owner", "workflow_capability_unavailable",
      "A step uses a capability no specialist offers now."),
-    ("multiple operations from one specialist", "workflow_steps_share_a_specialist",
-     "Two steps would run on the same specialist; Janus runs one operation per specialist in a workflow."),
     ("trusted grounded argument fields", "workflow_argument_not_allowed",
      "A step names a target field it does not take. Fill in only the targets the step lists."),
 )

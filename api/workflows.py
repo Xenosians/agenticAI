@@ -48,7 +48,7 @@ def persist_workflow_continuation(runtime, payload, hub_result) -> dict[str, Any
     user_request = getattr(hub_result, "_grounding_request", None) or payload.message
     saved_plan = {"delegation": plan, "user_request": user_request,
                   "context": [turn.model_dump() for turn in payload.context],
-                  "selection": dict(selection)}
+                  "selection": dict(selection), "submission_id": getattr(payload, "submission_id", None)}
     contract = getattr(payload, "workflow_contract", None)
     contract_hash = getattr(payload, "workflow_contract_hash", None)
     verify_workflow_binding(contract, contract_hash)
@@ -143,7 +143,8 @@ async def _continue_after_approval_locked(runtime, approval_id: str,
         from services.job_progress import job_progress
 
         async with job_progress(runtime.settings, entry["job_id"], entry["attempt"]):
-            with owner_execution(entry["owner_id"], plan["user_request"], selection=plan["selection"]):
+            with owner_execution(entry["owner_id"], plan["user_request"], selection=plan["selection"],
+                                 submission_id=plan.get("submission_id")):
                 result = await runtime.hub.runtime.run(task)
 
         if (result.status != "approval_required" or result.proposed_tool != "ticket_create"

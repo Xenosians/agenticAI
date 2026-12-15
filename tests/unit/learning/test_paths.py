@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
 from pathlib import (
     Path,
 )
@@ -61,14 +65,14 @@ def test_learning_roots_are_derived_from_package_location(
         == package_root.parent
     )
 
-    assert (
-        RUNTIME_LEARNING_ROOT
-        == (
-            REPOSITORY_ROOT
-            / ".runtime"
-            / "learning"
-        )
+    configured_root = os.getenv("JANUS_RUNTIME_LEARNING_ROOT", "").strip()
+    expected_runtime_root = (
+        Path(configured_root).expanduser()
+        if configured_root
+        else REPOSITORY_ROOT / ".runtime" / "learning"
     )
+
+    assert RUNTIME_LEARNING_ROOT == expected_runtime_root
 
 
 def test_runtime_learning_paths_are_canonical(
@@ -350,4 +354,66 @@ def test_dataset_defaults_use_canonical_evaluation_suite_path(
         .DEFAULT_EVAL_DIRECTORY
         == EVALUATION_SUITE_ROOT
     )
+
+
+def test_runtime_learning_root_can_be_mounted_as_persistent_deployment_state(
+    tmp_path: Path,
+) -> None:
+
+    state_root = tmp_path / "janus-state" / "learning"
+    environment = os.environ.copy()
+    environment["JANUS_RUNTIME_LEARNING_ROOT"] = str(state_root)
+    script = (
+        "import json; from learning.paths import RUNTIME_LEARNING_ROOT, EVALUATIONS_ROOT, PROMOTIONS_ROOT; "
+        "from learning.continual.automation.promotion import DEFAULT_OVERRIDES; "
+        "from services.knowledge.licences import TRAINING_TEXT; "
+        "print(json.dumps([str(RUNTIME_LEARNING_ROOT), str(EVALUATIONS_ROOT), str(PROMOTIONS_ROOT), "
+        "str(DEFAULT_OVERRIDES), str(TRAINING_TEXT)]))"
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=REPOSITORY_ROOT,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert json.loads(result.stdout) == [
+        str(state_root),
+        str(state_root / "evaluations"),
+        str(state_root / "promotions"),
+        str(state_root / "continuous" / "serving-overrides.json"),
+        str(state_root / "continuous" / "crawl-licensed.txt"),
+    ]
+
+
+def test_runtime_learning_root_keeps_repository_default_when_unset(
+) -> None:
+
+    environment = os.environ.copy()
+    environment.pop("JANUS_RUNTIME_LEARNING_ROOT", None)
+    script = (
+        "import json; from learning.paths import REPOSITORY_ROOT, RUNTIME_LEARNING_ROOT; "
+        "from learning.continual.automation.promotion import DEFAULT_OVERRIDES; "
+        "from services.knowledge.licences import TRAINING_TEXT; "
+        "print(json.dumps([str(REPOSITORY_ROOT), str(RUNTIME_LEARNING_ROOT), str(DEFAULT_OVERRIDES), "
+        "str(TRAINING_TEXT)]))"
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=REPOSITORY_ROOT,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    repository_root, learning_root, overrides, training_text = json.loads(result.stdout)
+    default_root = Path(repository_root) / ".runtime" / "learning"
+    assert learning_root == str(default_root)
+    assert overrides == str(default_root / "continuous" / "serving-overrides.json")
+    assert training_text == str(default_root / "continuous" / "crawl-licensed.txt")
 

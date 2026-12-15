@@ -29,6 +29,8 @@ class ApprovalEntry:
     # The Janus account that proposed the action; its own connections run it.
     # None for an approval stored before owners were recorded.
     owner: str | None = None
+    # The exact durable request whose one-time provider credential may be used.
+    submission_id: str | None = None
 
 
 class ApprovalStore:
@@ -84,6 +86,8 @@ class ApprovalStore:
             if "owner" not in columns:
                 # Added after the first release; existing rows keep no owner.
                 connection.execute("ALTER TABLE approvals ADD COLUMN owner TEXT")
+            if "submission_id" not in columns:
+                connection.execute("ALTER TABLE approvals ADD COLUMN submission_id TEXT")
 
     @staticmethod
     def _create_table(connection: sqlite3.Connection, name: str) -> None:
@@ -102,6 +106,8 @@ class ApprovalStore:
                     DEFAULT CURRENT_TIMESTAMP,
                 updated_at TEXT NOT NULL
                     DEFAULT CURRENT_TIMESTAMP,
+                owner TEXT,
+                submission_id TEXT,
 
                 CHECK (
                     status IN (
@@ -128,15 +134,13 @@ class ApprovalStore:
               AND sql IS NOT NULL
             """
         ).fetchall()
+        prior_columns = {row["name"] for row in connection.execute("PRAGMA table_info(approvals)")}
+        columns = ["approval_id", "tool", "arguments", "risk", "status", "result", "created_at", "updated_at"]
+        columns.extend(name for name in ("owner", "submission_id") if name in prior_columns)
+        names = ", ".join(columns)
         self._create_table(connection, "approvals_with_rejection")
         connection.execute(
-            """
-            INSERT INTO approvals_with_rejection (
-                approval_id, tool, arguments, risk, status, result, created_at, updated_at
-            )
-            SELECT approval_id, tool, arguments, risk, status, result, created_at, updated_at
-            FROM approvals
-            """
+            f"INSERT INTO approvals_with_rejection ({names}) SELECT {names} FROM approvals"
         )
         connection.execute("DROP TABLE approvals")
         connection.execute("ALTER TABLE approvals_with_rejection RENAME TO approvals")
@@ -154,6 +158,7 @@ class ApprovalStore:
         arguments: dict[str, Any],
         risk: str,
         owner: str | None = None,
+        submission_id: str | None = None,
     ) -> ApprovalEntry:
         if not approval_id:
             raise ValueError(
@@ -194,9 +199,10 @@ class ApprovalStore:
                     risk,
                     status,
                     result,
-                    owner
+                    owner,
+                    submission_id
                 )
-                VALUES (?, ?, ?, ?, 'pending', NULL, ?)
+                VALUES (?, ?, ?, ?, 'pending', NULL, ?, ?)
                 """,
                 (
                     approval_id,
@@ -204,6 +210,7 @@ class ApprovalStore:
                     encoded_arguments,
                     risk,
                     owner,
+                    submission_id,
                 ),
             )
 
@@ -238,7 +245,8 @@ class ApprovalStore:
                     result,
                     created_at,
                     updated_at,
-                    owner
+                    owner,
+                    submission_id
                 FROM approvals
                 WHERE approval_id = ?
                 """,
@@ -269,7 +277,8 @@ class ApprovalStore:
                     result,
                     created_at,
                     updated_at,
-                    owner
+                    owner,
+                    submission_id
                 FROM approvals
                 WHERE status = 'pending'
                 ORDER BY created_at ASC
@@ -299,7 +308,8 @@ class ApprovalStore:
                     result,
                     created_at,
                     updated_at,
-                    owner
+                    owner,
+                    submission_id
                 FROM approvals
                 WHERE status = 'executing'
                 ORDER BY created_at ASC
@@ -680,4 +690,5 @@ class ApprovalStore:
                 "updated_at"
             ],
             owner=row["owner"],
+            submission_id=row["submission_id"],
         )

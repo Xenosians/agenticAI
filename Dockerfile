@@ -16,6 +16,7 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_O
     EXTENSION_STORAGE_ROOT=/state/extensions USER_MODEL_ROOT=/state/user-models \
     COMPLETION_OUTBOX_PATH=/state/completion_outbox.sqlite3 APPROVAL_STORE_PATH=/state/approvals.sqlite3 \
     MODEL_ARTIFACT_CACHE_ROOT=/state/model-cache PROCESS_WORKSPACE_ROOT=/workspace \
+    JANUS_RUNTIME_LEARNING_ROOT=/state/learning \
     CONTINUAL_STATE_DB=/state/learning/continuous/state.sqlite3 \
     LEARNING_TRAJECTORY_PATH=/state/learning/trajectories.jsonl \
     LEARNING_CORRECTION_PATH=/state/learning/corrections.jsonl \

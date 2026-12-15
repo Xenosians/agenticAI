@@ -24,6 +24,7 @@ DEFAULT_MCP_SERVER_PATH = (
 # model argument). Each account connects its own Proxmox and Tailscale, so the
 # server's tools read the connection of exactly this owner.
 OWNER_META_KEY = "janus.itsm/owner"
+SUBMISSION_META_KEY = "janus.itsm/submission-id"
 
 
 def _unconfirmed_result(code: str) -> dict:
@@ -192,6 +193,7 @@ class MCPRuntime:
         arguments: dict,
         *,
         owner: str | None = None,
+        submission_id: str | None = None,
     ) -> dict:
         """Call one tool for ``owner``, or for the owner of the executing request.
 
@@ -208,10 +210,17 @@ class MCPRuntime:
             )
 
         if owner is None:
-            from services.extensions.context import current_owner
+            from services.extensions.context import current_owner, current_submission_id
             owner = current_owner()
+            if submission_id is None:
+                submission_id = current_submission_id()
         # No owner, no metadata: such a call is sent exactly as before.
-        owner_meta = {"meta": {OWNER_META_KEY: owner}} if owner else {}
+        metadata = {}
+        if owner:
+            metadata[OWNER_META_KEY] = owner
+        if submission_id:
+            metadata[SUBMISSION_META_KEY] = submission_id
+        owner_meta = {"meta": metadata} if metadata else {}
 
         try:
             result = (

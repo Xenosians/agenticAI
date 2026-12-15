@@ -12,6 +12,8 @@ import hashlib
 import re
 from pathlib import Path
 
+from learning.paths import RUNTIME_LEARNING_ROOT
+
 TRAINABLE = frozenset({"CC-BY-4.0", "CC-BY-3.0", "CC-BY-SA-4.0", "CC-BY-SA-3.0", "CC0-1.0", "MIT", "Apache-2.0",
                        "BSD-2-Clause", "BSD-3-Clause"})
 
@@ -61,7 +63,7 @@ def trainable_pages(pages) -> list[dict]:
 
 # The continual corpus's licensed crawl text (config/continual_corpus_registry.json: source
 # "crawl-licensed-pages", a local `text` source for the hub). Append-only; each page once.
-TRAINING_TEXT = Path(".runtime/learning/continuous/crawl-licensed.txt")
+TRAINING_TEXT = RUNTIME_LEARNING_ROOT / "continuous" / "crawl-licensed.txt"
 _HEADER = "===== Janus licensed page {digest} =====\nSource: {source} | License: {licence} | Title: {title}\n\n"
 
 
