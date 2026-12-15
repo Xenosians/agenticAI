@@ -202,6 +202,8 @@ def test_ticket_create_catalog_uses_medium_risk_policy():
             "expected_project_name",
             "expected_ticket_type_id",
             "expected_ticket_type_name",
+            # The deployment's intake label (JIRA_CREATE_LABEL), frozen by trusted policy (owner, 15 Dec 2026).
+            "labels",
         ]
     )
 

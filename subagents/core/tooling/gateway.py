@@ -670,10 +670,18 @@ class ToolGateway:
         ),
         change_guard: Callable | None = None,
         changes_last_hour: Callable[[str | None], int] | None = None,
+        standing_approval: Callable | None = None,
     ) -> None:
 
         self.tool_lookup = (
             tool_lookup
+        )
+
+        # An owner's standing authorization for a narrow class of changes (``api/ticket_queue.standing_approval``):
+        # given the tool, its frozen arguments and the just-created approval, it either executes that exact
+        # approval through the approval manager and returns the manager's result, or returns None to ask the owner.
+        self.standing_approval = (
+            standing_approval
         )
 
         self.approval_creator = (
@@ -726,6 +734,42 @@ class ToolGateway:
             error=str(verdict.get("message") or "The change guard refused this change."),
             change_guard={"code": str(verdict.get("code") or "guard_unavailable"),
                           "policy_sha256": verdict.get("policy_sha256")},
+        )
+
+    async def _standing_execution(
+        self,
+        tool_name: str,
+        execution_arguments: dict[str, Any],
+        approval: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Run a just-created approval under the owner's standing authorization, or None to ask the owner.
+
+        The authority decides from trusted state only and executes the exact durable approval through the
+        approval manager: the same execution claim, change guard, machine check and frozen arguments an owner's
+        click uses. Only a confirmed success is reported as done; any other outcome is reported as refused and
+        never retried, because the approval may already have been claimed.
+        """
+        if self.standing_approval is None:
+            return None
+        try:
+            outcome = await self.standing_approval(tool_name, dict(execution_arguments), dict(approval))
+        except Exception as exc:  # noqa: BLE001 - an authority that cannot judge never reports success
+            print(f"[GATEWAY] Standing approval failed tool='{tool_name}' error={type(exc).__name__}")
+            outcome = {"ok": False, "error": "Janus could not confirm this automatic step, so it is not retried."}
+        if outcome is None:
+            return None
+        result = outcome.get("result") if isinstance(outcome, dict) else None
+        if isinstance(outcome, dict) and outcome.get("ok") is True and isinstance(result, dict):
+            return gateway_result(ok=True, status="success", decision_code="standing_approval", tool=tool_name,
+                                  approval_id=approval.get("id"), result=result)
+        error = outcome.get("error") if isinstance(outcome, dict) else None
+        return gateway_result(
+            ok=False,
+            status="denied",
+            decision_code="standing_approval_unconfirmed",
+            tool=tool_name,
+            approval_id=approval.get("id"),
+            error=str(error or "The automatic step did not confirm its outcome; it is left for the owner."),
         )
 
     async def execute(
@@ -1185,6 +1229,10 @@ class ToolGateway:
                     ),
                 )
             )
+
+            standing = await self._standing_execution(tool_name, execution_arguments, approval)
+            if standing is not None:
+                return standing
 
             return gateway_result(
                 ok=True,

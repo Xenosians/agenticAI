@@ -134,6 +134,9 @@ def format_ticket_create_approval(
         value = arguments.get(field)
         if isinstance(value, str):
             lines.append(f"{label}:\n{value}" if field == "description" else f"{label}: {value}")
+    labels = arguments.get("labels")
+    if isinstance(labels, list) and labels and all(isinstance(item, str) for item in labels):
+        lines.append(f"Labels: {', '.join(labels)}")
     lines.append("This creation requires approval.")
     return "\n".join(lines)
 
@@ -641,6 +644,7 @@ TICKETING_TOOLS = {
             "expected_project_name",
             "expected_ticket_type_id",
             "expected_ticket_type_name",
+            "labels",
         ],
 
         "required_arguments": [

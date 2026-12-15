@@ -36,6 +36,8 @@ MAX_REQUEST = 600
 MAX_PLAN = 240
 MAX_SUMMARY = 300
 MAX_ERROR = 300
+MAX_EVIDENCE = 12
+MAX_EVIDENCE_LINE = 400
 MAX_ENTRIES = 500
 MAX_AUDIT = 500
 ACTIVE_STATES = {"queued", "claimed", "dispatched", "awaiting_approval", "retry_wait", "needs_owner",
@@ -44,6 +46,8 @@ TERMINAL_STATES = {"completed", "cancelled", "failed"}
 # A plan that tells the requester what is missing must never close the ticket.
 INFORMATION_PREFIX = "add a comment to "
 CLOSED_STATUSES = {"done", "closed", "resolved", "cancelled", "canceled", "declined", "won't do"}
+# Who put an entry in the queue: the owner (chat, browser) or the ticket's own label (services/ticket_intake.py).
+SOURCES = frozenset({"owner", "label"})
 
 
 def _now() -> str:
@@ -117,6 +121,7 @@ class TicketQueue:
         *,
         owner: str | None = None,
         completer: Callable[[dict], dict] | None = None,
+        commenter: Callable[[dict, str], dict] | None = None,
         ledger=None,
         max_attempts: int = 3,
         retry_delay_seconds: int = 30,
@@ -127,6 +132,7 @@ class TicketQueue:
         self.path = Path(path)
         self.owner = owner
         self._completer = completer
+        self._commenter = commenter
         self._ledger = ledger
         self._now = now or _now
         self._lock = threading.RLock()
@@ -295,6 +301,50 @@ class TicketQueue:
             rows = [row for row in self._state["entries"] if row["ticket_key"] == key]
             return self._public_entry(rows[-1]) if rows else None
 
+    def taken_keys(self) -> frozenset[str]:
+        """Every ticket key the queue holds or has held, in any state (the label intake takes a ticket once)."""
+        with self._lock:
+            return frozenset(row["ticket_key"] for row in self._state["entries"])
+
+    def standing_comment(self, owner: str | None, submission_id: str | None, ticket_key: Any) -> dict | None:
+        """The running entry whose own job may comment on ``ticket_key`` without asking, or None.
+
+        Owner decision, 15 Dec 2026, 22:3x WIB: "Reads and ticket comments run on their own; any change waits for
+        my approval". The authorization is as narrow as that sentence: the queue is running, the request is the
+        entry's current attempt (its submission id) and belongs to the queue's owner, the entry is dispatched, and
+        the comment targets that entry's own ticket. Everything else still waits for the owner's approval.
+        """
+        if not owner or not submission_id or not isinstance(ticket_key, str) or not self.owner:
+            return None
+        if not secrets.compare_digest(owner.encode(), self.owner.encode()):
+            return None
+        with self._lock:
+            if not (self._state["enabled"] and not self._state["paused"]):
+                return None
+            entry = self._find_by_job(submission_id=submission_id)
+            if entry is None or entry["state"] != "dispatched" or entry["ticket_key"] != ticket_key.strip().upper():
+                return None
+            return self._public_entry(entry)
+
+    def record_standing_comment(self, submission_id: str | None, *, approval_id: str | None, ok: bool) -> None:
+        """Audit one comment the queue's standing authorization ran (both outcomes are kept)."""
+        with self._lock:
+            entry = self._find_by_job(submission_id=submission_id)
+            if entry is None:
+                return
+            action = "standing_comment_executed" if ok else "standing_comment_unconfirmed"
+            details = {"approval_id": _text(approval_id, 64) or None}
+            self._append_history(entry, action, details=details)
+            self._audit(action, entry=entry, details=details)
+            self._ledger_record(action, entry, "the owner lets queued work comment on its own ticket",
+                                details={"entry_id": entry["id"], **details})
+            self._save()
+
+    def running(self) -> bool:
+        """Whether the queue may take and run work now: owned, enabled and not paused."""
+        with self._lock:
+            return bool(self.owner and self._state["enabled"] and not self._state["paused"])
+
     def entry(self, entry_id: str) -> dict | None:
         with self._lock:
             row = next((item for item in self._state["entries"] if item["id"] == entry_id), None)
@@ -340,12 +390,16 @@ class TicketQueue:
     # ---------------------------------------------------------------- owner queue actions
 
     def enqueue(self, owner: str | None, ticket_key: str, *, request: str, plan: str = "",
-                summary: str = "", max_attempts: int | None = None, by: str | None = None) -> dict:
+                summary: str = "", max_attempts: int | None = None, by: str | None = None,
+                source: str = "owner") -> dict:
         self._require_owner(owner)
         key = _checked_key(ticket_key)
         request = _text(request, MAX_REQUEST)
         if not request:
             raise TicketQueueError("request_required", "The queue needs the exact request to run.", status=422)
+        if source not in SOURCES:
+            raise TicketQueueError("source_invalid", "A queue entry comes from the owner or the ticket label.",
+                                   status=422)
         limit = self._state["max_attempts"] if max_attempts is None else int(max_attempts)
         if not MAX_ATTEMPTS[0] <= limit <= MAX_ATTEMPTS[1]:
             raise TicketQueueError("max_attempts_invalid", "Attempts are between 1 and 5.", status=422)
@@ -359,6 +413,7 @@ class TicketQueue:
             entry = {
                 "id": uuid.uuid4().hex[:12],
                 "ticket_key": key,
+                "source": source,
                 "summary": _text(summary, MAX_SUMMARY),
                 "plan": _text(plan, MAX_PLAN),
                 "request": request,
@@ -382,10 +437,10 @@ class TicketQueue:
                 "ticket_status_after": None,
                 "history": [],
             }
-            self._append_history(entry, "owner_queued", by=by)
+            self._append_history(entry, "owner_queued" if source == "owner" else "label_queued", by=by)
             self._state["entries"].append(entry)
             self._trim_entries()
-            self._audit("owner_queued", entry=entry, by=by,
+            self._audit("owner_queued" if source == "owner" else "label_queued", entry=entry, by=by,
                         details={"attempts": entry["attempts"], "max_attempts": limit})
             self._save()
             return self._public_entry(entry)
@@ -550,16 +605,31 @@ class TicketQueue:
     # ---------------------------------------------------------------- outcomes
 
     def outcome(self, *, submission_id: str | None = None, job_id: str | None = None, status: str,
-                error: str | None = None, retryable: bool = True) -> dict | None:
-        """Record a finished job for its entry; success may complete the ticket when the owner allowed it."""
+                error: str | None = None, retryable: bool = True, evidence: list | None = None,
+                changed: bool | None = None, planned_change: bool | None = None) -> dict | None:
+        """Record a finished job for its entry; success may complete the ticket when the owner allowed it.
+
+        ``evidence`` is the job's trusted result lines (``services/ticket_result_comment.evidence_lines``).
+        ``changed`` says whether a governed change was verified; ``planned_change`` whether the job's plan held a
+        change at all. A completed job that changed nothing is finished work only when its plan was reads and it
+        produced evidence (owner, 15 Dec 2026: "Reads and ticket comments run on their own"); a planned change that
+        never happened goes to the owner. Callers that pass neither keep the earlier rule (completed = success).
+        """
         with self._lock:
             entry = self._find_by_job(submission_id=submission_id, job_id=job_id)
             if entry is None or entry["state"] in TERMINAL_STATES:
                 return None
             final = str(status or "").strip().lower()
             entry["updated_at"] = self._now()
+            self._keep_evidence(entry, evidence)
             if final in {"completed", "success", "succeeded"}:
-                self._succeed(entry, source="job")
+                if changed is False and planned_change is True:
+                    self._comment_result(entry)
+                    self._needs_owner(entry, "no_change_made", "no_change_made")
+                elif changed is False and not entry.get("evidence"):
+                    self._needs_owner(entry, "no_action", "no_action")
+                else:
+                    self._succeed(entry, source="job")
             elif final in {"waiting_approval", "approval_required", "awaiting_approval", "approval"}:
                 entry["state"] = "awaiting_approval"
                 entry["outcome"] = "waiting_approval"
@@ -584,7 +654,8 @@ class TicketQueue:
             self._save()
             return self._public_entry(entry)
 
-    def approval(self, submission_id: str | None, *, execution_status: str, error: str | None = None) -> dict | None:
+    def approval(self, submission_id: str | None, *, execution_status: str, error: str | None = None,
+                 evidence: list | None = None) -> dict | None:
         """A waiting entry's approval was decided; only a succeeded action counts as finished work."""
         with self._lock:
             entry = self._find_by_job(submission_id=submission_id)
@@ -593,6 +664,7 @@ class TicketQueue:
             final = str(execution_status or "").strip().lower()
             entry["updated_at"] = self._now()
             if final == "succeeded":
+                self._keep_evidence(entry, evidence)
                 self._succeed(entry, source="approval")
             elif final == "rejected":
                 self._needs_owner(entry, "approval_rejected", "approval_rejected")
@@ -614,6 +686,13 @@ class TicketQueue:
             self._append_history(entry, "ticket_not_closed", details={"reason": "information_request"})
             self._audit("ticket_not_closed", entry=entry, details={"reason": "information_request"})
             return
+        # The ticket hears what was done before anything closes it (owner, 15 Dec 2026). A comment that did not
+        # land, or whose outcome is unknown, leaves the ticket open for the owner.
+        commented = self._comment_result(entry)
+        if commented is not None and not commented.get("ok"):
+            self._needs_owner(entry, _text(commented.get("error"), MAX_ERROR) or "ticket_comment_failed",
+                              "ticket_comment_failed")
+            return
         if not self._state["auto_complete"]:
             entry["state"] = "completed"
             entry["completion_note"] = "auto_complete_off"
@@ -626,6 +705,57 @@ class TicketQueue:
             entry["last_error"] = _text(outcome.get("error"), MAX_ERROR) or "auto_complete_failed"
             self._append_history(entry, "auto_complete_failed", details={"error": entry["last_error"]})
             self._audit("auto_complete_failed", entry=entry, details={"error": entry["last_error"]})
+
+    def _keep_evidence(self, entry: dict, evidence: list | None) -> None:
+        """Add a finished step's trusted result lines to the entry (bounded); earlier lines are kept first."""
+        if not evidence:
+            return
+        lines = [line for line in (entry.get("evidence") or []) if isinstance(line, str)]
+        for line in evidence:
+            if isinstance(line, str) and line.strip():
+                text = _text(line, MAX_EVIDENCE_LINE)
+                if text not in lines:
+                    lines.append(text)
+        entry["evidence"] = lines[:MAX_EVIDENCE]
+
+    def _comment_result(self, entry: dict) -> dict | None:
+        """Post the entry's result comment once per attempt; None when there is nothing to post or no commenter.
+
+        The attempt is marked before the call, so a crash or an unknown outcome never leads to a second comment:
+        a comment Janus could not confirm goes to the owner instead (``ticket_comment_outcome_unknown``).
+        """
+        entry.setdefault("result_commented", False)
+        if self._commenter is None or entry.get("result_comment_attempt") == entry.get("attempts"):
+            return None
+        from services.ticket_result_comment import result_comment
+
+        lines = [line for line in (entry.get("evidence") or []) if isinstance(line, str)]
+        text = result_comment(entry["ticket_key"], {"results": []}, job_id=entry.get("job_id"),
+                              lines=lines)
+        if text is None:
+            return None
+        entry["result_comment_attempt"] = entry.get("attempts")
+        try:
+            outcome = self._commenter(entry, text)
+        except Exception as exc:  # noqa: BLE001 - a provider failure is reported, never raised into a job
+            print(f"[TICKET_QUEUE] result comment failed ticket={entry['ticket_key']} error={type(exc).__name__}")
+            outcome = {"ok": False, "error": "ticket_comment_failed"}
+        if not isinstance(outcome, dict) or not outcome.get("ok"):
+            error = _text(outcome.get("error") if isinstance(outcome, dict) else "", MAX_ERROR) \
+                or "ticket_comment_failed"
+            self._append_history(entry, "result_comment_failed", details={"error": error})
+            self._audit("result_comment_failed", entry=entry, details={"error": error})
+            return {"ok": False, "error": error}
+        entry["result_commented"] = True
+        entry["result_comment_id"] = _text(outcome.get("comment_id"), 64) or None
+        self._append_history(entry, "result_commented", details={"comment_id": entry["result_comment_id"]})
+        self._audit("ticket_commented_automatically", entry=entry,
+                    details={"comment_id": entry["result_comment_id"]})
+        self._ledger_record("ticket_commented_automatically", entry,
+                            "the owner's ticket queue reports finished work on the ticket",
+                            details={"entry_id": entry["id"], "job_id": entry.get("job_id"),
+                                     "comment_id": entry["result_comment_id"]})
+        return {"ok": True}
 
     def _finish_ticket(self, entry: dict, *, automatic: bool, by: str | None = None) -> dict:
         before = entry.get("ticket_status_before") or ""

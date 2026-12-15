@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import re
 from typing import (
     Any,
 )
@@ -19,10 +21,35 @@ MAX_PROJECT_KEY_LENGTH = 100
 MAX_SUMMARY_LENGTH = 500
 MAX_DESCRIPTION_LENGTH = 8_000
 MAX_TICKET_TYPE_LENGTH = 100
+# Jira labels hold no spaces; Janus adds at most a handful and checks each one.
+CREATE_LABEL = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+MAX_CREATE_LABELS = 5
 
 DEFAULT_TICKET_TYPE = (
     "Task"
 )
+
+
+def create_labels() -> list[str]:
+    """The labels Janus adds to every ticket it creates: the deployment's ``JIRA_CREATE_LABEL``, or none.
+
+    Owner decision, 15 Dec 2026: tickets created from Janus carry the intake label (``janus``) so the auto-work
+    queue picks them up. It is machine configuration, never code: an install without the setting adds nothing, and
+    a malformed value adds nothing rather than something the owner did not choose.
+    """
+    value = os.getenv("JIRA_CREATE_LABEL", "").strip()
+    return [value] if CREATE_LABEL.fullmatch(value) else []
+
+
+def checked_create_labels(value: object) -> list[str]:
+    """Frozen create labels as approved: a short list of distinct label strings, else ValueError."""
+    if not isinstance(value, list) or len(value) > MAX_CREATE_LABELS:
+        raise ValueError("Approved Jira labels must be a list of at most five labels.")
+    if any(not isinstance(item, str) or not CREATE_LABEL.fullmatch(item) for item in value):
+        raise ValueError("Approved Jira labels must be single words of letters, digits, dots, dashes or underscores.")
+    if len(set(value)) != len(value):
+        raise ValueError("Approved Jira labels must not repeat.")
+    return list(value)
 
 
 def _exact_string(
@@ -641,6 +668,11 @@ def prepare_jira_ticket_create(
 
         if requested_description is not None:
             execution_arguments["description"] = requested_description
+
+        # The deployment's intake label, frozen into the approval so the owner sees it (owner, 15 Dec 2026).
+        labels = create_labels()
+        if labels:
+            execution_arguments["labels"] = labels
 
         return {
             "ok":

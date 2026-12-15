@@ -436,6 +436,7 @@ def register_ticketing_tools(
         expected_project_name: str | None = None,
         expected_ticket_type_id: str | None = None,
         expected_ticket_type_name: str | None = None,
+        labels: list[str] | None = None,
     ) -> TicketMutationMCPResult:
 
         result = (
@@ -464,6 +465,8 @@ def register_ticketing_tools(
                 expected_ticket_type_name=(
                     expected_ticket_type_name
                 ),
+                # Only the Jira provider takes trusted labels; the mock refuses them like the other snapshot values.
+                labels=labels,
             )
         )
 

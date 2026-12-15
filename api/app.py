@@ -554,10 +554,13 @@ async def record_queue_outcome(
     if queue is None or not payload.submission_id:
         return
     try:
+        facts: dict[str, Any] = {}
         if result_dict is not None:
-            from api.ticket_queue import queue_job_outcome
+            from api.ticket_queue import queue_job_facts
 
-            status, error, retryable = queue_job_outcome(result_dict)
+            # Evidence, a verified change and a planned change decide finished work (owner, 15 Dec 2026).
+            status, error, retryable, evidence, changed, planned = queue_job_facts(result_dict)
+            facts = {"evidence": evidence, "changed": changed, "planned_change": planned}
         await asyncio.to_thread(
             queue.outcome,
             submission_id=payload.submission_id,
@@ -565,6 +568,7 @@ async def record_queue_outcome(
             status=status or "failed",
             error=error,
             retryable=retryable,
+            **facts,
         )
     except Exception as queue_exc:
         print(
@@ -586,12 +590,21 @@ async def record_queue_approval(runtime: ApplicationRuntime, approval, response:
     execution_status = str(response.get("execution_status") or "unresolved")
     if response.get("continuation") is not None:
         execution_status = "unresolved"
+    # The approved change's own result line (its tool's formatted answer) joins the ticket's evidence.
+    evidence: list[str] = []
+    result = response.get("result")
+    if execution_status == "succeeded" and isinstance(result, dict):
+        from services.ticket_result_comment import approval_evidence_line
+
+        line = approval_evidence_line(getattr(approval, "tool", None), result)
+        evidence = [line] if line else []
     try:
         await asyncio.to_thread(
             queue.approval,
             approval.submission_id,
             execution_status=execution_status,
             error=response.get("error"),
+            evidence=evidence,
         )
     except Exception as queue_exc:
         print(
@@ -1801,8 +1814,10 @@ async def lifespan(
 
         # Owner-controlled ticket auto-work queue: durable state beside the automation ledger, claims for
         # Phoenix's queue worker, and trusted Jira completion (verified transition, never a bare status write).
+        # The result comment is a verified Jira comment (owner, 15 Dec 2026: "Reads and ticket comments run on
+        # their own"); open tickets labelled for Janus enter the queue by themselves (services/ticket_intake.py).
         from services.ticket_queue import TicketQueue
-        from services.ticket_queue_completion import complete_ticket_with_jira
+        from services.ticket_queue_completion import comment_ticket_with_jira, complete_ticket_with_jira
 
         ticket_queue_owner = runtime.continual_automation_service.automation_owner()
         ticket_queue: TicketQueue | None = None
@@ -1815,13 +1830,22 @@ async def lifespan(
                 ticket_queue.done_status if ticket_queue is not None else "Done",
             )
 
+        def comment_ticket(entry, text):
+            return comment_ticket_with_jira(settings, ticket_queue_owner, entry["ticket_key"], text)
+
         ticket_queue = TicketQueue(
             runtime.continual_automation_service.ledger.directory / "ticket-queue.json",
             owner=ticket_queue_owner,
             completer=complete_ticket,
+            commenter=comment_ticket,
             ledger=runtime.continual_automation_service.ledger,
         )
         runtime.ticket_queue = ticket_queue
+        from api.ticket_queue import build_standing_approval, ticket_intake_worker
+
+        # Queued work comments on its own ticket without asking; every other change still waits for the owner.
+        tool_gateway.standing_approval = build_standing_approval(runtime)
+        runtime.ticket_intake_task = asyncio.create_task(ticket_intake_worker(runtime))
 
         if (
             runtime
@@ -1895,6 +1919,12 @@ async def lifespan(
             )
 
             runtime.continual_automation_task = None
+
+        intake_task = getattr(runtime, "ticket_intake_task", None) if runtime is not None else None
+        if intake_task is not None:
+            intake_task.cancel()
+            await asyncio.gather(intake_task, return_exceptions=True)
+            runtime.ticket_intake_task = None
 
         if (
             runtime is not None

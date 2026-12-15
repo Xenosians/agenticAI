@@ -230,6 +230,7 @@ class TicketMutationService(
         expected_project_name: str | None = None,
         expected_ticket_type_id: str | None = None,
         expected_ticket_type_name: str | None = None,
+        labels: list[str] | None = None,
     ) -> TicketMutationResult:
         raise NotImplementedError
 
@@ -729,6 +730,7 @@ class MockTicketMutationService(
         expected_project_name: str | None = None,
         expected_ticket_type_id: str | None = None,
         expected_ticket_type_name: str | None = None,
+        labels: list[str] | None = None,
     ) -> TicketMutationResult:
 
         trusted_snapshot_values = (
@@ -737,6 +739,7 @@ class MockTicketMutationService(
             expected_project_name,
             expected_ticket_type_id,
             expected_ticket_type_name,
+            labels,
         )
 
         if any(
@@ -2425,9 +2428,10 @@ class JiraTicketMutationService(
         ticket_key: str,
         *,
         include_description: bool = False,
+        include_labels: bool = False,
     ) -> dict[
         str,
-        str,
+        object,
     ]:
         """
         Read the exact provider state created by ticket_create.
@@ -2454,7 +2458,8 @@ class JiraTicketMutationService(
                     params={
                         "fields":
                             "summary,project,issuetype"
-                            + (",description" if include_description else ""),
+                            + (",description" if include_description else "")
+                            + (",labels" if include_labels else ""),
                     },
                 )
             )
@@ -2619,6 +2624,11 @@ class JiraTicketMutationService(
         }
         if include_description:
             snapshot["description"] = JiraTicketService._description_text(fields.get("description")) or ""
+        if include_labels:
+            labels = fields.get("labels")
+            if not isinstance(labels, list) or not all(isinstance(item, str) for item in labels):
+                raise RuntimeError("Jira ticket read-back did not contain valid labels.")
+            snapshot["labels"] = sorted(labels)
         return snapshot
 
     @staticmethod
@@ -2670,6 +2680,7 @@ class JiraTicketMutationService(
         expected_project_name: str | None = None,
         expected_ticket_type_id: str | None = None,
         expected_ticket_type_name: str | None = None,
+        labels: list[str] | None = None,
     ) -> TicketMutationResult:
         """
         Execute one exact approved Jira issue creation.
@@ -2712,6 +2723,13 @@ class JiraTicketMutationService(
                     field_name="description",
                     max_length=MAX_TICKET_DESCRIPTION_LENGTH,
                 )
+
+            # Trusted labels frozen by the create policy (the deployment's intake label); checked, never rewritten.
+            resolved_labels = None
+            if labels is not None:
+                from services.ticketing.jira_create_policy import checked_create_labels
+
+                resolved_labels = checked_create_labels(labels)
 
             if ticket_type is None:
                 resolved_ticket_type = (
@@ -2910,7 +2928,7 @@ class JiraTicketMutationService(
                 )
             )
 
-        request_body = {
+        request_body: dict[str, dict[str, object]] = {
             "fields": {
                 "project": {
                     "id":
@@ -2928,6 +2946,8 @@ class JiraTicketMutationService(
         }
         if resolved_description is not None:
             request_body["fields"]["description"] = _jira_adf_description(resolved_description)
+        if resolved_labels:
+            request_body["fields"]["labels"] = list(resolved_labels)
 
         # =====================================================
         # EXACTLY ONE MUTATING REQUEST
@@ -3172,6 +3192,7 @@ class JiraTicketMutationService(
                 self._read_created_ticket_snapshot(
                     created_ticket_key,
                     include_description=resolved_description is not None,
+                    include_labels=bool(resolved_labels),
                 )
             )
 
@@ -3218,6 +3239,13 @@ class JiraTicketMutationService(
         }
         if resolved_description is not None:
             expected["description"] = JiraTicketService._description_text(resolved_description) or ""
+        if resolved_labels:
+            # Every approved label must be on the created issue; a project's own automation may add others.
+            labels_seen = current.get("labels")
+            if not isinstance(labels_seen, list) or not set(resolved_labels) <= set(labels_seen):
+                current = {**current, "labels_missing": True}
+            else:
+                current = {key: value for key, value in current.items() if key != "labels"}
 
         if (
             current

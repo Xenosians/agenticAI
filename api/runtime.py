@@ -142,6 +142,12 @@ class ApplicationRuntime:
         | None
     ) = None
 
+    # Takes open tickets carrying the owner's label into that queue while it runs (services/ticket_intake.py).
+    ticket_intake_task: (
+        asyncio.Task
+        | None
+    ) = None
+
     ready: bool = False
 
     learning_hooks: (

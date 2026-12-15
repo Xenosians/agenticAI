@@ -143,6 +143,28 @@ optional exact `comment`.
 Limit: worklogs cannot be edited or deleted through this tool, and the start
 time is the provider's default (now).
 
+## Ticket auto-work queue
+
+The machine owner's queue (`services/ticket_queue.py`; switched from chat,
+"auto work on", or the browser) runs one Janus job per queued ticket.
+
+- **Intake by label.** While the queue runs, `services/ticket_intake.py` reads
+  the open tickets labelled `janus` once a minute (one bounded JQL search),
+  drafts each new one like "Work on it" and queues its request. A ticket is
+  taken once; a cancelled one is never taken again on its own.
+- **Label on create.** With `JIRA_CREATE_LABEL` set (e.g. `janus`), trusted
+  policy adds that label to every `ticket_create` as the trusted argument
+  `labels`; the approval card shows it and the read-back must contain it.
+  Unset, nothing is added.
+- **Comments without asking.** A queued job's `ticket_add_comment` on its own
+  ticket runs at once through the approval manager (same claim, change guard
+  and machine check); every other change still waits for approval.
+- **Result comment, then Done.** When the work finished with evidence, Janus
+  posts one comment built from the tools' own answers (never model prose),
+  then, with auto-complete on, moves the ticket to the owner's done status. A
+  comment that fails or cannot be confirmed leaves the ticket open for the
+  owner (`needs_owner`); a planned change that never happened is never closed.
+
 ## Mock provider
 
 `MockTicketService`/`MockTicketMutationService` keep all state in memory and

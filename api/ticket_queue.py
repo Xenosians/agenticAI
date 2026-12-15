@@ -217,6 +217,97 @@ def state_running(state: dict) -> bool:
     return bool(state.get("running"))
 
 
+INTAKE_SECONDS = 60
+# The one change class the owner lets queued work run without asking (15 Dec 2026, 22:3x WIB): "Reads and ticket
+# comments run on their own; any change waits for my approval".
+STANDING_COMMENT_TOOLS = frozenset({"ticket_add_comment"})
+
+
+def build_standing_approval(runtime):
+    """The gateway's standing-approval authority for the owner's ticket queue.
+
+    Given a just-created approval it answers None (ask the owner) unless every rule of
+    ``TicketQueue.standing_comment`` holds for the executing request; then it executes that exact durable approval
+    through the approval manager, which re-runs the change guard and the machine check on the frozen arguments and
+    claims it once, and records the outcome on the queue entry.
+    """
+    async def authority(tool_name: str, arguments: dict, approval: dict) -> dict | None:
+        import asyncio
+
+        from services.extensions.context import current_owner, current_submission_id
+
+        if tool_name not in STANDING_COMMENT_TOOLS:
+            return None
+        queue = getattr(runtime, "ticket_queue", None)
+        if not isinstance(queue, TicketQueue):
+            return None
+        submission = current_submission_id()
+        owner = current_owner()
+        if approval.get("owner") != owner:
+            return None
+        entry = await asyncio.to_thread(queue.standing_comment, owner, submission, arguments.get("ticket_key"))
+        if entry is None:
+            return None
+        approval_id = str(approval.get("id") or "")
+        outcome = await runtime.approvals.approve_approval(approval_id)
+        ok = isinstance(outcome, dict) and outcome.get("ok") is True
+        await asyncio.to_thread(queue.record_standing_comment, submission, approval_id=approval_id, ok=ok)
+        print(f"[TICKET_QUEUE] standing comment approval_id={approval_id} ticket={entry['ticket_key']} ok={ok}",
+              flush=True)
+        return outcome
+
+    return authority
+
+
+def build_ticket_intake(runtime):
+    """The label intake for this runtime's queue: Jira read as the machine owner, plans drafted like "Work on it"."""
+    from services.provider_links import as_owner
+    from services.ticket_intake import TicketIntake
+
+    queue = queue_for(runtime)
+
+    def tickets():
+        from api.work_overview import ticket_service_for
+
+        with as_owner(queue.owner):
+            try:
+                return ticket_service_for(runtime.settings)
+            except RuntimeError:
+                return None
+
+    async def draft(owner, key):
+        from api.work_overview import draft_work_plan_for
+
+        return await draft_work_plan_for(runtime, owner, key)
+
+    return TicketIntake(queue, tickets=tickets, draft=draft)
+
+
+async def ticket_intake_worker(runtime, *, interval: float = INTAKE_SECONDS, sleep=None) -> None:
+    """Take labelled tickets into the queue every ``interval`` seconds while it runs; never raises.
+
+    Nothing is read while the queue is off or paused, or while the machine-wide automation pause holds. A failed
+    pass is logged by kind only and the next pass tries again.
+    """
+    import asyncio
+
+    sleep = sleep or asyncio.sleep
+    intake = None
+    while True:
+        try:
+            if not _automation_paused(runtime):
+                intake = intake or build_ticket_intake(runtime)
+                taken = await intake.run_once()
+                if taken and (taken.get("queued") or taken.get("error")):
+                    print(f"[TICKET_INTAKE] seen={taken.get('seen')} queued={taken.get('queued')} "
+                          f"error={taken.get('error')}", flush=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - one failed pass never stops the intake
+            print(f"[TICKET_INTAKE] pass failed error={type(exc).__name__}", flush=True)
+        await sleep(interval)
+
+
 def _status_text(state: dict) -> str:
     if not state.get("owner_configured", True):
         return "Ticket auto-work has no configured owner, so it stays off."
@@ -278,6 +369,40 @@ def queue_job_outcome(result_dict: dict) -> tuple[str, str | None, bool]:
     if status == "waiting_approval":
         return status, None, False
     return status, result_dict.get("error") or result_dict.get("answer"), True
+
+
+def queue_job_facts(result_dict: dict) -> tuple[str, str | None, bool, list[str], bool, bool]:
+    """(status, error, retryable, evidence, changed, planned_change) for one finished job, for the ticket queue.
+
+    Owner decision, 15 Dec 2026 22:3x: "Reads and ticket comments run on their own; any change waits for my
+    approval", and a finished ticket is commented with evidence before it is closed. So a completed job is reported
+    as completed with its evidence (each successful step's trusted answer), whether a governed change was verified,
+    and whether the Hub's validated plan held a change at all; the queue decides from those facts. Nothing here is
+    model prose: evidence comes from tool answers, the effect from the validated semantic intent.
+    """
+    from api.app import completion_status
+    from services.ticket_result_comment import evidence_lines
+
+    status = completion_status(result_dict)
+    evidence = evidence_lines(result_dict)
+    changed = _verified_action(result_dict)
+    planned = _planned_change(result_dict)
+    if status in {"denied", "outcome_unknown"}:
+        return status, result_dict.get("error") or result_dict.get("answer"), False, evidence, changed, planned
+    if status in {"waiting_approval", "completed"}:
+        return status, None, False, evidence, changed, planned
+    return status, result_dict.get("error") or result_dict.get("answer"), True, evidence, changed, planned
+
+
+def _planned_change(result_dict: dict) -> bool:
+    results = result_dict.get("results")
+    if not isinstance(results, list):
+        return False
+    for row in results:
+        intent = row.get("semantic_intent") if isinstance(row, dict) else None
+        if isinstance(intent, dict) and intent.get("effect") == "mutation":
+            return True
+    return False
 
 
 def _verified_action(result_dict: dict) -> bool:

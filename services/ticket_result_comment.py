@@ -1,0 +1,101 @@
+"""The result comment Janus writes on a queued ticket when its work finished (owner decision, 15 December 2026,
+22:3x WIB: "Janus comments what it did, with evidence, and moves the ticket to Done").
+
+The comment is composed in trusted code from evidence only:
+
+* each successful step's tool name and the tool's own formatted answer (``tools.registry.format_tool_result``,
+  the text Janus already shows in chat), or an approved change's execution answer (``api/app._with_tool_answer``);
+* never model prose: a step without a tool, or one that failed or was refused, is not reported as done;
+* every line passes the shared sensitive-content check, and the whole comment stays far below Jira's limit.
+
+``None`` means there is nothing verified to report, and nothing is written.
+"""
+from __future__ import annotations
+
+import re
+from typing import Any
+
+MAX_COMMENT = 2000
+MAX_LINE = 400
+TICKET_KEY = re.compile(r"[A-Z][A-Z0-9_]{0,9}-[1-9][0-9]{0,8}")
+TOOL_NAME = re.compile(r"[a-z][a-z0-9_]{1,63}")
+WITHHELD = "[withheld by Janus: sensitive content]"
+
+
+def _line(tool: Any, answer: Any) -> str | None:
+    if not isinstance(tool, str) or not TOOL_NAME.fullmatch(tool):
+        return None
+    text = " ".join(str(answer or "").split())
+    if not text:
+        return None
+    from services.extensions.store import sensitive_content
+
+    if sensitive_content(text):
+        text = WITHHELD
+    elif len(text) > MAX_LINE:
+        text = text[: MAX_LINE - 1].rstrip() + "…"
+    return f"{tool}: {text}"
+
+
+def evidence_lines(job_result: dict | None) -> list[str]:
+    """One line per successful tool step of a finished job, from its trusted formatted answer."""
+    lines: list[str] = []
+    results = (job_result or {}).get("results")
+    if not isinstance(results, list):
+        return lines
+    for row in results:
+        if not isinstance(row, dict) or row.get("status") != "success":
+            continue
+        tool_result = row.get("tool_result")
+        if not isinstance(tool_result, dict) or tool_result.get("ok") is not True:
+            continue
+        line = _line(row.get("proposed_tool"), row.get("answer"))
+        if line is not None:
+            lines.append(line)
+    return lines
+
+
+def approval_evidence_line(tool: Any, execution_result: Any) -> str | None:
+    """The evidence line of an approved, succeeded change: its tool name and the tool's own formatted answer."""
+    if not isinstance(execution_result, dict):
+        return None
+    return _line(tool, execution_result.get("answer"))
+
+
+def result_comment(
+    ticket_key: str,
+    job_result: dict | None,
+    *,
+    job_id: str | None = None,
+    approval: tuple[str, dict] | None = None,
+    lines: list[str] | None = None,
+) -> str | None:
+    """The comment text for ``ticket_key``, or None when there is nothing verified to report.
+
+    ``lines`` are evidence lines already taken from earlier steps (``evidence_lines``), kept first and in order.
+    """
+    if not isinstance(ticket_key, str) or not TICKET_KEY.fullmatch(ticket_key):
+        raise ValueError("A ticket key looks like SUP-41.")
+    lines = [line for line in (lines or []) if isinstance(line, str) and line.strip()] + evidence_lines(job_result)
+    if approval is not None:
+        tool, execution = approval
+        if isinstance(execution, dict):
+            line = _line(tool, execution.get("answer"))
+            if line is not None:
+                lines.append(line)
+    if not lines:
+        return None
+    header = f"Janus worked on {ticket_key} automatically. What it did, from the tools' own results:"
+    footer = f"(Janus job {job_id})" if isinstance(job_id, str) and re.fullmatch(r"[a-f0-9]{1,64}", job_id) else ""
+    body: list[str] = [header]
+    used = len(header) + len(footer) + 2
+    for line in lines:
+        entry = f"- {line}"
+        if used + len(entry) + 1 > MAX_COMMENT:
+            body.append("- (more steps; see the job in Janus)")
+            break
+        body.append(entry)
+        used += len(entry) + 1
+    if footer:
+        body.append(footer)
+    return "\n".join(body)
