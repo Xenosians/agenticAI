@@ -24,6 +24,9 @@ from services.transport_tls import configured_context
 # the server is closing gets no response, so that request fails.
 KEEPALIVE_SECONDS = 4.0
 
+# Attempts at a TCP connection after the first one fails to connect (see _with_connect_retry).
+CONNECT_RETRIES = 1
+
 _shared_clients: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
@@ -61,12 +64,31 @@ def _options(options, hook):
     return options
 
 
+def _with_connect_retry(built, *, own_transport: bool):
+    """One more attempt at a TCP connection that could not be made, on the transport httpx built for the client.
+
+    Name lookups on the live machine stall at times (16 Dec 2026: `Temporary failure in name resolution` after up to
+    10 s, the next lookup answering at once), which failed Jira reads and with them the trusted create policy. A
+    request that never reached a server was never sent, so a second connection attempt is safe for every method;
+    nothing is retried once a connection exists (httpcore retries only ConnectError and ConnectTimeout). A caller's
+    own transport is left exactly as given, and environment proxies keep httpx's own transports.
+    """
+    if own_transport:
+        return built
+    pool = getattr(getattr(built, "_transport", None), "_pool", None)
+    if pool is not None and isinstance(getattr(pool, "_retries", None), int):
+        pool._retries = max(pool._retries, CONNECT_RETRIES)
+    return built
+
+
 def client(*args, **kwargs):
-    return httpx.Client(*args, **_options(kwargs, _request))
+    own = kwargs.get("transport") is not None
+    return _with_connect_retry(httpx.Client(*args, **_options(kwargs, _request)), own_transport=own)
 
 
 def async_client(*args, **kwargs):
-    return httpx.AsyncClient(*args, **_options(kwargs, _async_request))
+    own = kwargs.get("transport") is not None
+    return _with_connect_retry(httpx.AsyncClient(*args, **_options(kwargs, _async_request)), own_transport=own)
 
 
 @asynccontextmanager

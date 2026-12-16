@@ -17,6 +17,7 @@ import socket
 import httpcore
 import httpx
 
+from services.lua_adapters.http_clients import CONNECT_RETRIES
 from services.transport_tls import configured_context
 
 TAILNET = ipaddress.ip_network("100.64.0.0/10")
@@ -93,5 +94,7 @@ def link_transport(*, verify) -> httpx.HTTPTransport:
     transport = httpx.HTTPTransport(verify=context, trust_env=False)
     transport._pool = httpcore.ConnectionPool(  # the same pool httpx builds, with the checked network backend
         ssl_context=context, max_connections=100, max_keepalive_connections=20, keepalive_expiry=5.0,
-        network_backend=LinkAddressBackend())
+        network_backend=LinkAddressBackend(),
+        # One more connection attempt after a failed one (a stalled name lookup); every attempt is checked again.
+        retries=CONNECT_RETRIES)
     return transport
