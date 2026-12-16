@@ -105,10 +105,13 @@ class TicketIntake:
         request = str(plan.get("request") or "").strip()
         if not request:
             return "no_usable_draft"
-        ticket = plan.get("ticket") if isinstance(plan.get("ticket"), dict) else {}
+        ticket = plan.get("ticket")
+        ticket = ticket if isinstance(ticket, dict) else {}
+        changes = plan.get("changes")
         try:
             self.queue.enqueue(owner, key, request=request, plan=str(plan.get("plan") or ""),
-                               summary=str(ticket.get("summary") or ""), by="janus", source="label")
+                               summary=str(ticket.get("summary") or ""), by="janus", source="label",
+                               planned_change=changes if isinstance(changes, bool) else None)
         except TicketQueueError as refused:
             return refused.code
         return None

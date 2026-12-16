@@ -150,6 +150,15 @@ def test_a_model_failure_still_shows_the_ticket_and_an_empty_request():
     assert plan["ticket"]["key"] == "SUP-24"
 
 
+def test_a_provider_failure_logs_its_fixed_category_only(capsys):
+    from services.extensions.diagnostics import ExternalProviderError
+
+    plan = run(build_work_plan(Tickets(), "SUP-24", Model(ExternalProviderError("provider_output_truncated"))))
+    assert plan["drafted_by"] == "janus"
+    line = [row for row in capsys.readouterr().out.splitlines() if "Draft failed" in row][-1]
+    assert "error_type=ExternalProviderError category=provider_output_truncated" in line
+
+
 def test_missing_comments_do_not_stop_the_plan_but_are_named():
     plan = run(build_work_plan(Tickets(comments_ok=False), "SUP-24", Model(GOOD)))
     assert plan["ok"] is True and plan["comments_read"] is False and plan["comment_count"] == 0

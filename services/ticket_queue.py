@@ -391,7 +391,13 @@ class TicketQueue:
 
     def enqueue(self, owner: str | None, ticket_key: str, *, request: str, plan: str = "",
                 summary: str = "", max_attempts: int | None = None, by: str | None = None,
-                source: str = "owner") -> dict:
+                source: str = "owner", planned_change: bool | None = None) -> dict:
+        """Queue one ticket with its exact request.
+
+        ``planned_change`` is whether resolving the ticket changes something, as its draft said (None: unknown, an
+        owner-written request). A ticket that needs a change is never closed after a job that only read, even when
+        the request that ran was itself a read (live 16 Dec 2026, SUP-34).
+        """
         self._require_owner(owner)
         key = _checked_key(ticket_key)
         request = _text(request, MAX_REQUEST)
@@ -418,6 +424,7 @@ class TicketQueue:
                 "plan": _text(plan, MAX_PLAN),
                 "request": request,
                 "information_request": request.casefold().startswith(INFORMATION_PREFIX),
+                "planned_change": planned_change if isinstance(planned_change, bool) else None,
                 "state": "queued",
                 "attempts": 0,
                 "max_attempts": limit,
@@ -613,7 +620,9 @@ class TicketQueue:
         ``changed`` says whether a governed change was verified; ``planned_change`` whether the job's plan held a
         change at all. A completed job that changed nothing is finished work only when its plan was reads and it
         produced evidence (owner, 15 Dec 2026: "Reads and ticket comments run on their own"); a planned change that
-        never happened goes to the owner. Callers that pass neither keep the earlier rule (completed = success).
+        never happened goes to the owner. The ticket's own need counts too: an entry whose draft said resolving it
+        changes something (``entry["planned_change"]``) is a planned change even when the job only planned a read.
+        Callers that pass neither keep the earlier rule (completed = success).
         """
         with self._lock:
             entry = self._find_by_job(submission_id=submission_id, job_id=job_id)
@@ -622,8 +631,9 @@ class TicketQueue:
             final = str(status or "").strip().lower()
             entry["updated_at"] = self._now()
             self._keep_evidence(entry, evidence)
+            planned = planned_change is True or (changed is False and entry.get("planned_change") is True)
             if final in {"completed", "success", "succeeded"}:
-                if changed is False and planned_change is True:
+                if changed is False and planned:
                     self._comment_result(entry)
                     self._needs_owner(entry, "no_change_made", "no_change_made")
                 elif changed is False and not entry.get("evidence"):

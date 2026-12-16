@@ -129,6 +129,7 @@ async def enqueue_ticket(
 
     queue = queue_for(runtime)
     request = " ".join(str(request or "").split())
+    planned_change = None
     if not request:
         from api.work_overview import draft_work_plan_for
 
@@ -137,6 +138,10 @@ async def enqueue_ticket(
         plan = str(drafted.get("plan") or "").strip()
         ticket = drafted.get("ticket") if isinstance(drafted.get("ticket"), dict) else {}
         summary = str(ticket.get("summary") or "").strip()
+        # The draft says whether resolving the ticket changes something; an owner-written request leaves it to
+        # the job's own plan.
+        changes = drafted.get("changes")
+        planned_change = changes if isinstance(changes, bool) else None
         if not request:
             raise WorkPlanRefused(
                 "work_plan_needs_owner",
@@ -144,7 +149,7 @@ async def enqueue_ticket(
                 status=422,
             )
     return queue.enqueue(owner, ticket_key, request=request, plan=plan, summary=summary,
-                         max_attempts=max_attempts, by=by or owner)
+                         max_attempts=max_attempts, by=by or owner, planned_change=planned_change)
 
 
 def owner_status(runtime, owner: str) -> dict:
