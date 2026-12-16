@@ -23,6 +23,12 @@ WITHHELD = "[withheld by Janus: sensitive content]"
 
 
 def _line(tool: Any, answer: Any) -> str | None:
+    """``tool: answer`` as one line of at most MAX_LINE characters, the tool name included.
+
+    A longer reading is cut between words and marked with "…". Live 17 Dec 2026 (SUP-38): the answer alone was cut
+    to MAX_LINE, the tool name then pushed the line past the queue's own bound, and the queue cut it again
+    mid-timestamp without a mark ("Observed at 2026-12-16T22:").
+    """
     if not isinstance(tool, str) or not TOOL_NAME.fullmatch(tool):
         return None
     text = " ".join(str(answer or "").split())
@@ -32,9 +38,13 @@ def _line(tool: Any, answer: Any) -> str | None:
 
     if sensitive_content(text):
         text = WITHHELD
-    elif len(text) > MAX_LINE:
-        text = text[: MAX_LINE - 1].rstrip() + "…"
-    return f"{tool}: {text}"
+    prefix = f"{tool}: "
+    room = MAX_LINE - len(prefix)
+    if len(text) > room:
+        cut = text[: room - 1]
+        word_end = cut.rfind(" ")
+        text = (cut[:word_end] if word_end > room // 2 else cut).rstrip() + "…"
+    return prefix + text
 
 
 def evidence_lines(job_result: dict | None) -> list[str]:

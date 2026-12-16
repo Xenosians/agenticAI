@@ -76,3 +76,24 @@ def test_an_approved_changes_answer_becomes_one_evidence_line():
     assert approval_evidence_line("proxmox_guest_start", {"mutation_performed": True}) is None
     assert approval_evidence_line("Bad Tool", {"answer": "x"}) is None
     assert approval_evidence_line("proxmox_guest_start", None) is None
+
+
+def test_a_long_reading_is_cut_at_a_word_and_marked_within_the_whole_line_bound():
+    """Live 17 Dec 2026 (SUP-38): the comment ended "Observed at 2026-12-16T22:" with no mark. The answer was cut to
+    MAX_LINE before the tool name was added, so the queue cut the whole line again mid-word, without a mark."""
+    from services.ticket_queue import MAX_EVIDENCE_LINE
+    from services.ticket_result_comment import MAX_LINE
+
+    fields = " ".join(f"field_{number}=1234567890" for number in range(40))
+    answer = f"QEMU VM 101 (janus-ai-server) on node hummingbird is reported running. Reported fields: {fields}."
+    line, = evidence_lines({"status": "success", "results": [step("proxmox_guest_status", answer)]})
+    assert MAX_LINE <= MAX_EVIDENCE_LINE
+    assert len(line) <= MAX_LINE and line.endswith("…")
+    prefix = "proxmox_guest_status: "
+    assert line.startswith(prefix)
+    kept = line[len(prefix): -len("…")].rstrip()
+    assert answer.startswith(kept)
+    assert kept.split()[-1] in answer.split()  # cut between words, never inside one
+    short = "QEMU VM 101 is reported running."
+    assert evidence_lines({"status": "success", "results": [step("proxmox_guest_status", short)]}) == \
+        [f"proxmox_guest_status: {short}"]

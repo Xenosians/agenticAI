@@ -221,3 +221,17 @@ def test_evidence_is_bounded_and_kept_with_the_entry_for_the_owner(tmp_path):
     entry = q.outcome(submission_id=claim["submission_id"], status="completed", evidence=lines)
     assert len(entry["evidence"]) == 12
     assert all(isinstance(line, str) and len(line) <= 400 for line in entry["evidence"])
+
+
+def test_an_evidence_line_the_comment_module_bounded_is_kept_whole(tmp_path):
+    """The queue keeps a formatted evidence line as it is; cutting it again lost the end mark (live SUP-38)."""
+    from services.ticket_result_comment import evidence_lines
+
+    fields = " ".join(f"field_{number}=1234567890" for number in range(40))
+    job = {"results": [{"status": "success", "proposed_tool": "proxmox_guest_status", "tool_result": {"ok": True},
+                        "answer": f"QEMU VM 101 is reported running. Reported fields: {fields}."}]}
+    line, = evidence_lines(job)
+    q = queue(tmp_path, commenter=Calls())
+    claim = claimed(q)
+    entry = q.outcome(submission_id=claim["submission_id"], status="completed", evidence=[line])
+    assert entry["evidence"] == [line] and line.endswith("…")
