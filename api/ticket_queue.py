@@ -400,13 +400,22 @@ def queue_job_facts(result_dict: dict) -> tuple[str, str | None, bool, list[str]
 
 
 def _planned_change(result_dict: dict) -> bool:
+    """Whether the validated plan held a change. A step whose every allowed capability is a ticket comment is not
+    one (owner, 15 Dec 2026: "Reads and ticket comments run on their own"): live 17 Dec 2026 a read ticket (SUP-37)
+    was left open because the draft asked to "report its status in a comment" and that comment step asked for its
+    words. The queue posts its own result comment from the evidence anyway. Any other change, a mixed list or a
+    change step naming no capability still counts."""
     results = result_dict.get("results")
     if not isinstance(results, list):
         return False
     for row in results:
         intent = row.get("semantic_intent") if isinstance(row, dict) else None
-        if isinstance(intent, dict) and intent.get("effect") == "mutation":
-            return True
+        if not isinstance(intent, dict) or intent.get("effect") != "mutation":
+            continue
+        allowed = intent.get("allowed_tools")
+        if isinstance(allowed, list) and allowed and set(allowed) <= STANDING_COMMENT_TOOLS:
+            continue
+        return True
     return False
 
 

@@ -54,3 +54,33 @@ def test_a_failed_job_keeps_its_error_and_retries():
     status, error, retryable, evidence, _changed, _planned = queue_job_facts(
         {"status": "error", "error": "model_timeout", "results": []})
     assert (status, error, retryable, evidence) == ("failed", "model_timeout", True, [])
+
+
+def comment_step(allowed=("ticket_add_comment",), status="clarification_required"):
+    """A step the router planned and that never ran: it asked for the comment's exact words."""
+    return {"status": status, "proposed_tool": None, "answer": "Please provide the required comment before I continue.",
+            "semantic_intent": {"effect": "mutation", "allowed_tools": list(allowed)}, "tool_result": None}
+
+
+def test_a_comment_step_is_not_a_planned_change():
+    """Live 17 Dec 2026, SUP-37 ("is guest 101 on node hummingbird running?"): the draft's request ended "... and report
+    its status in a comment on SUP-37", the read succeeded, the comment step asked for its exact words, and the read
+    ticket was left open as a change that never happened. Ticket comments are not changes (owner, 15 Dec 2026:
+    "Reads and ticket comments run on their own"), and the queue posts its own result comment anyway."""
+    read = "QEMU VM 101 (janus-ai-server) on node hummingbird is reported running."
+    job = {"status": "success", "results": [step("proxmox_guest_status", read), comment_step()]}
+    status, _error, _retryable, evidence, changed, planned = queue_job_facts(job)
+    assert (status, changed, planned) == ("completed", False, False)
+    assert evidence == [f"proxmox_guest_status: {read}"]
+
+
+def test_every_other_change_step_is_still_a_planned_change():
+    job = {"status": "success", "results": [step("proxmox_guest_status", "VM 105 is reported stopped."),
+                                            comment_step(allowed=("proxmox_guest_start",))]}
+    assert queue_job_facts(job)[5] is True
+    # A step that may be a comment or something else is a change.
+    job["results"][1] = comment_step(allowed=("ticket_add_comment", "ticket_transition"))
+    assert queue_job_facts(job)[5] is True
+    # A change step that names no capability is never assumed harmless.
+    job["results"][1] = comment_step(allowed=())
+    assert queue_job_facts(job)[5] is True
