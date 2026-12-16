@@ -137,8 +137,11 @@ def _argument_lists(plan: Any) -> list[str]:
 
     The contract maps each argument name to a list of exact strings; a single
     string has exactly one list form. The value itself is unchanged and is
-    still checked against the user's message. Any other non-list value is left
-    for the contract to reject.
+    still checked against the user's message. A whole number (not a boolean)
+    has exactly one canonical decimal form, the form binding turns back into an
+    integer for an integer parameter, so it is wrapped the same way (live 16 Dec
+    2026: 9 of 83 routing repairs were "cores must be a list", a ~55 s repair
+    each). Any other non-list value is left for the contract to reject.
 
     A string that is itself ONE plain value in list brackets ('["hv-west"]',
     '[812]') is that one value: the QA user recorded the local Hub writing every
@@ -156,7 +159,10 @@ def _argument_lists(plan: Any) -> list[str]:
             if not isinstance(arguments, dict):
                 continue
             for name, value in arguments.items():
-                if isinstance(value, str) and value.strip():
+                if isinstance(value, int) and not isinstance(value, bool):
+                    arguments[name] = [str(value)]
+                    wrapped.append("argument_list")
+                elif isinstance(value, str) and value.strip():
                     single = _ONE_VALUE_IN_BRACKETS.fullmatch(value.strip())
                     inner = (single.group(1) or single.group(2)).strip() if single else ""
                     arguments[name] = [inner] if inner else [value]

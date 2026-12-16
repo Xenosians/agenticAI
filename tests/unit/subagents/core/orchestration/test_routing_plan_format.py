@@ -166,13 +166,29 @@ def test_a_lone_argument_value_becomes_its_one_element_list_and_nothing_else_is_
     assert intent["allowed_arguments"] == {"node": ["fixture-node"], "kept": ["v"]}
     assert intent["forbidden_arguments"] == {"user_id": ["mallory"]}
 
-    for value in (7, None, "", "  ", {"a": 1}, True):
+    for value in (None, "", "  ", {"a": 1}, True, False, 2.5):
         odd = json.dumps({"delegations": [{"agent": "a", "instructions": "b", "intent": {
             "summary": "c", "effect": "read", "allowed_tools": ["x"], "max_tool_calls": 1,
             "clarification_required": False, "allowed_arguments": {"node": value}}}]})
         parsed, repairs = parse_routing_plan(odd)
         assert repairs == ()
         assert parsed["delegations"][0]["intent"]["allowed_arguments"] == {"node": value}
+
+
+def test_a_lone_whole_number_becomes_its_one_decimal_string():
+    """Live 16 Dec 2026 (two logs): 9 of 83 routing repairs were "allowed_arguments.cores must be a list"; the QA
+    user's stored plans show the hub writing cores, memory_mib and disk_gib as bare numbers. A whole number has
+    exactly one decimal form, which grounding still checks against the request, so it is wrapped like a lone string
+    instead of costing a ~55 s repair generation. Booleans and fractions stay for the contract to refuse."""
+    plan = json.dumps({"delegations": [{"agent": "a", "instructions": "b", "intent": {
+        "summary": "c", "effect": "mutation", "allowed_tools": ["x"], "max_tool_calls": 1,
+        "clarification_required": False, "allowed_arguments": {"cores": 4, "memory_mib": 2048, "vmid": ["812"]},
+        "forbidden_arguments": {"cores": 64}}}]})
+    parsed, repairs = parse_routing_plan(plan)
+    intent = parsed["delegations"][0]["intent"]
+    assert intent["allowed_arguments"] == {"cores": ["4"], "memory_mib": ["2048"], "vmid": ["812"]}
+    assert intent["forbidden_arguments"] == {"cores": ["64"]}
+    assert repairs == ("argument_list",)
 
 
 # Recorded live by the QA user (5 Dec 2026, 20:59Z, four Proxmox cases in a row): the right capability, but each
