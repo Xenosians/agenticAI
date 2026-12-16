@@ -105,6 +105,18 @@ def _chat_id(*parts: Any) -> str:
     return uuid.uuid5(uuid.NAMESPACE_URL, "janus-ticket-queue-chat:" + seed.decode()).hex
 
 
+def _attempt_identity(entry: dict, attempt: int) -> tuple[str, str]:
+    """The submission id and chat id of one attempt of an entry's current run.
+
+    An owner retry starts a new run whose attempts count from 1 again. Phoenix creates jobs idempotently by
+    submission id, so a run that reused an earlier run's id was answered with that earlier, finished job and waited
+    for an outcome that never came (live 17 Dec 2026, SUP-37). An entry never retried keeps its original identity.
+    """
+    run = int(entry.get("owner_retries") or 0)
+    parts = (entry["id"], attempt) if run == 0 else (entry["id"], f"run{run}", attempt)
+    return _uuid_from(*parts), _chat_id(*parts)
+
+
 class TicketQueueError(ValueError):
     """A queue refusal with a stable code for the API and the browser."""
 
@@ -189,6 +201,11 @@ class TicketQueue:
             state["done_status"] = _text(value["done_status"], 60) or "Done"
         if isinstance(value.get("entries"), list):
             state["entries"] = [row for row in value["entries"] if self._valid_entry(row)]
+            for row in state["entries"]:
+                if not isinstance(row.get("owner_retries"), int):
+                    # Written before 17 Dec 2026, when a retry had no count of its own: the history holds it.
+                    row["owner_retries"] = sum(1 for item in row.get("history") or []
+                                               if isinstance(item, dict) and item.get("action") == "owner_retried")
         if isinstance(value.get("audit"), list):
             state["audit"] = [row for row in value["audit"] if isinstance(row, dict)][-MAX_AUDIT:]
         return state
@@ -427,6 +444,7 @@ class TicketQueue:
                 "planned_change": planned_change if isinstance(planned_change, bool) else None,
                 "state": "queued",
                 "attempts": 0,
+                "owner_retries": 0,
                 "max_attempts": limit,
                 "created_at": self._now(),
                 "updated_at": self._now(),
@@ -466,6 +484,12 @@ class TicketQueue:
                 "next_attempt_at": None, "claim_token": None, "claim_expires_at": None,
                 "job_id": None, "chat_id": None, "submission_id": None,
                 "auto_completed": False, "completed_by": None, "updated_at": self._now(),
+                # A retry is a new run: its own job identity (_attempt_identity), and the entry describes that run
+                # only, so its result comment carries its own evidence under its own job id. Comments the earlier
+                # run posted stay on the ticket.
+                "owner_retries": int(entry.get("owner_retries") or 0) + 1,
+                "evidence": [], "result_commented": False, "result_comment_id": None,
+                "result_comment_attempt": None, "completion_note": None,
             })
             self._append_history(entry, "owner_retried", by=by)
             self._audit("owner_retried", entry=entry, by=by)
@@ -550,8 +574,7 @@ class TicketQueue:
             due["claim_token"] = uuid.uuid4().hex
             due["claim_expires_at"] = (now + timedelta(seconds=self._claim_seconds)).strftime(
                 "%Y-%m-%dT%H:%M:%SZ")
-            due["submission_id"] = _uuid_from(due["id"], attempt)
-            due["chat_id"] = _chat_id(due["id"], attempt)
+            due["submission_id"], due["chat_id"] = _attempt_identity(due, attempt)
             due["updated_at"] = self._now()
             self._append_history(due, "claimed", details={"attempt": attempt})
             self._audit("entry_claimed", entry=due, details={"attempt": attempt})

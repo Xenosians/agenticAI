@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from services.ticket_queue import TicketQueue, TicketQueueError
+from services.ticket_queue import TicketQueue, TicketQueueError, _uuid_from
 
 
 class Clock:
@@ -246,6 +246,55 @@ def test_a_non_retryable_failure_needs_the_owner_and_a_manual_retry_is_audited(t
     retried = q.retry("owner-one", entry["id"], by="owner-one")
     assert retried["state"] == "queued" and retried["attempts"] == 0
     assert any(row["action"] == "owner_retried" for row in q._state["audit"])
+
+
+def test_an_owner_retry_runs_as_a_new_job_not_the_finished_one(tmp_path):
+    """Live 17 Dec 2026 (SUP-37): a retry restarts the attempt count, so the retried attempt 1 carried the first
+    attempt 1's submission id; Phoenix's idempotent job create answered with that finished job, and the entry waited
+    for an outcome that never came. Every run of an entry has its own identity."""
+    clock = Clock()
+    q = queue(tmp_path, clock=clock)
+    added(q)
+    q.configure("owner-one", enabled=True)
+    first = q.claim()
+    assert first["submission_id"] == _uuid_from(first["entry_id"], 1)  # an entry never retried keeps its identity
+    q.outcome(submission_id=first["submission_id"], status="denied")
+    q.retry("owner-one", first["entry_id"], by="owner-one")
+
+    second = q.claim()
+    assert second["attempt"] == 1
+    assert second["submission_id"] != first["submission_id"] and second["chat_id"] != first["chat_id"]
+    # A late outcome of the first job never settles the retried run.
+    assert q.outcome(submission_id=first["submission_id"], status="completed") is None
+    # Inside the retried run a lost dispatch still reuses its own identity (one idempotent job).
+    q.release(second["claim_token"], reason="phoenix_unavailable")
+    clock.add(31)
+    again = q.claim()
+    assert again["submission_id"] == second["submission_id"]
+    q.outcome(submission_id=again["submission_id"], status="denied")
+    q.retry("owner-one", first["entry_id"], by="owner-one")
+    third = q.claim()
+    assert third["submission_id"] not in {first["submission_id"], second["submission_id"]}
+
+
+def test_an_entry_retried_before_runs_had_their_own_identity_still_gets_a_new_job(tmp_path):
+    """A queue file written before 17 Dec 2026 has no retry count: an entry retried then and still waiting would
+    reuse its first run's identity. The count is taken from the entry's history when the file is read."""
+    path = tmp_path / "automation" / "ticket-queue.json"
+    q = queue(tmp_path)
+    added(q)
+    q.configure("owner-one", enabled=True)
+    first = q.claim()
+    q.outcome(submission_id=first["submission_id"], status="denied")
+    q.retry("owner-one", first["entry_id"], by="owner-one")
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    for row in stored["entries"]:
+        row.pop("owner_retries", None)
+    path.write_text(json.dumps(stored), encoding="utf-8")
+
+    again = TicketQueue(path, owner="owner-one", now=Clock()).claim()
+    assert again is not None
+    assert again["attempt"] == 1 and again["submission_id"] != first["submission_id"]
 
 
 def test_a_denied_or_unknown_outcome_is_not_retried_automatically(tmp_path):

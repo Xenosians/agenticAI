@@ -139,6 +139,31 @@ def test_an_approved_change_is_commented_with_the_earlier_reads_and_its_own_resu
     assert text.index("reported stopped") < text.index("Started QEMU VM 105")
 
 
+def test_an_owner_retry_is_a_fresh_run_with_its_own_evidence_and_result_comment(tmp_path):
+    """After the owner retries, the entry describes the new run only. Before 17 Dec 2026 the comment marker was the
+    attempt number, which a retry restarts at 1: a retried change was closed without its own comment, and earlier
+    evidence would have been posted under the new job's id. The first run's comment stays on the ticket."""
+    commenter, completer = Calls(), Calls()
+    q = queue(tmp_path, commenter=commenter, completer=completer, auto_complete=True)
+    claim = claimed(q, request="Start VM 105 on node hummingbird.")
+    first = q.outcome(submission_id=claim["submission_id"], status="completed", changed=False, planned_change=True,
+                      evidence=["proxmox_guest_status: QEMU VM 105 (lab-web) is reported stopped."])
+    assert first["state"] == "needs_owner" and first["outcome"] == "no_change_made"
+    assert len(commenter.calls) == 1
+
+    q.retry("owner-one", first["id"], by="owner-one")
+    again = q.claim()
+    waiting = q.outcome(submission_id=again["submission_id"], status="waiting_approval")
+    assert waiting["state"] == "awaiting_approval" and waiting["evidence"] == []
+    entry = q.approval(again["submission_id"], execution_status="succeeded",
+                       evidence=["proxmox_guest_start: Started QEMU VM 105 (lab-web); it is running."])
+    assert entry["state"] == "completed" and entry["auto_completed"] is True
+    assert len(commenter.calls) == 2
+    _key, text = commenter.calls[1]
+    assert "Started QEMU VM 105" in text and "reported stopped" not in text
+    assert entry["result_commented"] is True
+
+
 def test_success_without_evidence_still_completes_but_posts_nothing(tmp_path):
     commenter, completer = Calls(), Calls()
     q = queue(tmp_path, commenter=commenter, completer=completer)
