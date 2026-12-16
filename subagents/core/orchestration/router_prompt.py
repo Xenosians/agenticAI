@@ -2,6 +2,13 @@
 from subagents.core.orchestration.router_catalog import render_router_catalog
 from subagents.prompts.prompt_loader import load_prompt
 
+# A compact repair keeps its first routing's system prompt byte for byte (the hub reuses that prompt's cached prefix;
+# live 16 Dec 2026, a prompt changed near its end spilled the 6 GB GPU), so the repair's one extra rule travels in the
+# trusted feedback instead of the system prompt.
+COMPACT_REPAIR_WITHOUT_WORKFLOW = (
+    "Conditional workflow generation is disabled for this repair: emit no \"when\" field."
+)
+
 
 def build_compact_router_system_prompt(
     specialists: list[dict], *, include_workflow_protocol: bool = True,

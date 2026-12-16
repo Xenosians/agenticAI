@@ -325,7 +325,10 @@ def test_local_candidate_miss_widens_once_and_keeps_feedback_and_adapter(registr
     assert '"process_exec"' in repair["messages"][0]["content"]
     assert repair["messages"][-1] == {"role": "user", "content": request}
     assert any("TRUSTED VALIDATION FEEDBACK" in item["content"] for item in repair["messages"])
-    assert "Conditional workflow generation is disabled" in repair["messages"][0]["content"]
+    # The conditional-workflow ban travels in the trusted feedback; the system prompt stays the cached broad prompt
+    # (tests/unit/subagents/core/orchestration/test_compact_repair_prefix.py, live 16 Dec 2026).
+    assert any("Conditional workflow generation is disabled" in item["content"]
+               for item in repair["messages"] if "TRUSTED VALIDATION FEEDBACK" in item["content"])
     assert estimate_messages_tokens(repair["messages"]) + repair["max_new_tokens"] <= 24000
 
 

@@ -25,6 +25,7 @@ from subagents.core.orchestration.candidate_selector import (
 )
 from subagents.llm.runtime.stages import InferenceStage, resolve_stage_policy
 from subagents.core.orchestration.router_prompt import (
+    COMPACT_REPAIR_WITHOUT_WORKFLOW,
     build_compact_router_system_prompt,
     build_router_system_prompt,
 )
@@ -346,10 +347,16 @@ class LLMRouter:
         validation, approval policy or tool execution.
         """
         candidates: CandidateSet | None = None
+        # A compact repair keeps the system prompt of its first routing, byte for byte: the hub reuses that prompt's
+        # cached prefix, and a prompt changed near its end left ~460 tokens uncached beside a 19k-token cache, which
+        # spilled the 6 GB GPU into shared memory (live 16 Dec 2026: every broad repair ran at 1.6 tokens/s, 64 s;
+        # kept, 24 s). route() puts the repair's conditional-workflow ban in the trusted feedback instead. The
+        # standard prompt, which the hub's trained adapters are bound to, keeps its repair form below.
+        compact_protocol = include_workflow_protocol or repair_mode
         if full_catalog and selected_profile(stage=InferenceStage.SEMANTIC_ROUTING):
             # A small provider budget cannot take the full catalog; the repair
             # then keeps the existing candidate path below.
-            broad = self._broad_selected_input(user_request, include_workflow_protocol)
+            broad = self._broad_selected_input(user_request, compact_protocol)
             if broad is not None:
                 return broad
         if selected_profile(stage=InferenceStage.SEMANTIC_ROUTING):
@@ -359,7 +366,7 @@ class LLMRouter:
             fallback = selection.fallback_required or not selection.candidates
             if not fallback:
                 specialists = build_candidate_agent_specs(selection, self.registry)
-                system = self._compact_system(specialists, include_workflow_protocol)
+                system = self._compact_system(specialists, compact_protocol)
                 fallback = not self._fits_stage(InferenceStage.SEMANTIC_ROUTING, system, user_request)
                 if not fallback:
                     candidates = selection
@@ -370,13 +377,13 @@ class LLMRouter:
             )
             if candidates is not None:
                 return specialists, system, InferenceStage.SEMANTIC_ROUTING, candidates
-            broad = self._broad_selected_input(user_request, include_workflow_protocol)
+            broad = self._broad_selected_input(user_request, compact_protocol)
             if broad is not None:
                 return broad
 
         if self.router_prompt_profile == "compact":
             return self._local_compact_input(
-                user_request, include_workflow_protocol=include_workflow_protocol,
+                user_request, include_workflow_protocol=compact_protocol,
                 full_catalog=full_catalog,
             )
 
@@ -670,6 +677,12 @@ class LLMRouter:
                 include_workflow_protocol=include_workflow_protocol,
                 full_catalog=full_catalog,
             )
+            # A compact prompt kept its conditional-workflow section for the cached prefix (_routing_input); the
+            # repair's ban on it travels in the trusted feedback. The standard repair prompt omits it itself.
+            if (repair_mode and not include_workflow_protocol
+                    and (origin_stage is not InferenceStage.CONTROL_ROUTING
+                         or self.router_prompt_profile == "compact")):
+                repair_error = ((repair_error or "").strip() + "\n" + COMPACT_REPAIR_WITHOUT_WORKFLOW).strip()
 
         messages = [
             {
