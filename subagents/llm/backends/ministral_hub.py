@@ -22,6 +22,7 @@ from transformers import (
 
 from services.lua_adapters.model_loading import from_pretrained as lua_from_pretrained
 from subagents.llm.runtime.background import check_not_yielded, with_stop_criteria
+from subagents.llm.runtime.plan_constraint import TokenTable, plan_constraint
 
 from subagents.llm.runtime.base import (
     GenerationOutput,
@@ -440,7 +441,7 @@ class MinistralHubBackend(
         # Owner background work stops at its next decode step once a user
         # job starts (subagents/llm/runtime/background.py); user work is never
         # given a stop.
-        kwargs = with_stop_criteria(kwargs)
+        kwargs = self._with_plan_constraint(with_stop_criteria(kwargs))
 
         try:
             from peft import PeftModel
@@ -884,6 +885,11 @@ class MinistralHubBackend(
         # A background generation stopped for a user is not an answer.
         check_not_yielded()
 
+        used = getattr(self, "_plan_constraint_used", None)
+        if used is not None:
+            self._plan_constraint_used = None
+            print(f"[PLAN_CONSTRAINT] {used.summary()}", flush=True)
+
         generated_tokens = (
             output[
                 input_length:
@@ -919,6 +925,35 @@ class MinistralHubBackend(
                 first_token_seconds=None,
             )
         )
+
+    def _with_plan_constraint(self, generate_kwargs: dict) -> dict:
+        """``generate_kwargs`` plus the routing-plan format rules inside a routing plan generation; else unchanged.
+
+        Only the router's local compact plan generation opens ``plan_constraint.routing_plan`` (16 Dec 2026): there
+        every closer must match its container, and in the repair a read intent's list ends after its first disclosed
+        capability. Answers, specialists and any tokenizer without byte pieces get nothing added.
+        """
+        constraint = plan_constraint(self._plan_tokens)
+        if constraint is None:
+            return generate_kwargs
+        from transformers import LogitsProcessorList
+
+        self._plan_constraint_used = constraint
+        existing = generate_kwargs.get("logits_processor")
+        return {**generate_kwargs, "logits_processor": LogitsProcessorList([*(existing or []), constraint])}
+
+    def _plan_tokens(self) -> TokenTable | None:
+        """Every token id's bytes for this tokenizer (Tekken byte pieces), built once; None when unavailable."""
+        table = getattr(self, "_plan_token_table", None)
+        if table is None:
+            try:
+                raw = self.tokenizer.tokenizer.instruct_tokenizer.tokenizer
+                table = TokenTable([raw.id_to_byte_piece(token_id) for token_id in range(raw.n_words)])
+            except Exception as exc:  # noqa: BLE001 - a missing byte table leaves the plan unconstrained, as before
+                print(f"[PLAN_CONSTRAINT] not used error_type={type(exc).__name__}", flush=True)
+                return None
+            self._plan_token_table = table
+        return table
 
     def _prefix_cache_for_this_process(self):
         """The routing-prefix cache when HUB_PREFIX_CACHE_DIR is set (decision 5 Dec 2026), else None."""
@@ -968,7 +1003,8 @@ class MinistralHubBackend(
                 return None
             output = cache.generate(
                 self.model, ids, identity=identity, stable_tokens=stable,
-                **with_stop_criteria({"max_new_tokens": max_new_tokens, "do_sample": False}),
+                **self._with_plan_constraint(
+                    with_stop_criteria({"max_new_tokens": max_new_tokens, "do_sample": False})),
             )
         except Exception as exc:  # noqa: BLE001 - reuse is an optimisation; any failure generates normally
             print(f"[PREFIX_CACHE] not used error_type={type(exc).__name__}", flush=True)

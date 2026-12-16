@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import nullcontext
 from contextvars import ContextVar
 from typing import Any
 from agent.requested_workflow import (
@@ -23,6 +24,7 @@ from subagents.core.orchestration.candidate_selector import (
     build_candidate_agent_specs,
     validate_candidate_set,
 )
+from subagents.llm.runtime.plan_constraint import routing_plan
 from subagents.llm.runtime.stages import InferenceStage, resolve_stage_policy
 from subagents.core.orchestration.router_prompt import (
     COMPACT_REPAIR_WITHOUT_WORKFLOW,
@@ -117,6 +119,16 @@ def _copied_placeholder(value: Any) -> bool:
     )
 
 
+def _capability_names(specialists: list[dict]) -> tuple[str, ...]:
+    """Every capability name in the trusted specialist descriptors the router disclosed, in catalog order."""
+    return tuple(
+        capability["name"]
+        for spec in specialists
+        for capability in spec.get("capabilities", ())
+        if isinstance(capability, dict) and isinstance(capability.get("name"), str)
+    )
+
+
 def _every_required_value_bound(intent: Any) -> bool:
     """Whether the intent's one capability has required values and the contract bound each from the request."""
     if intent is None or len(intent.allowed_tools) != 1 or intent.missing_required_arguments:
@@ -172,6 +184,7 @@ class LLMRouter:
         model_profile_resolver=None,
         candidate_selector: CandidateSelector | None = None,
         router_prompt_profile: str = "standard",
+        plan_constraint: bool = True,
     ) -> None:
 
         self.registry = (
@@ -179,6 +192,11 @@ class LLMRouter:
         )
 
         self._broad_specs: dict[bool, tuple[list[dict], str]] = {}
+
+        # The local hub writes a compact plan under generation-time format rules (closers of the right kind; in the
+        # repair, a read intent lists one disclosed capability; subagents/llm/runtime/plan_constraint.py). Off
+        # restores the free plan.
+        self.plan_constraint = plan_constraint
 
         self.inference = (
             inference
@@ -748,28 +766,22 @@ class LLMRouter:
         # generation: a local fallback during it must not change what was chosen.
         connection_selected = selected_profile(stage=InferenceStage.SEMANTIC_ROUTING) is not None
 
-        response = (
-            await self.inference.generate(
-                model_key=(
-                    self.model_key
-                ),
+        # The local hub writes the compact plan under generation-time format rules (subagents/llm/runtime/
+        # plan_constraint.py): every closer matches its container, and in the repair a read intent's list ends after
+        # its first capability disclosed here (live 16 Dec 2026: 15 first plans were invalid JSON, 17 listed two or
+        # more capabilities). Only the format: the plan is validated exactly as before.
+        rules = (routing_plan(_capability_names(specialists), one_read=repair_mode)
+                 if self.plan_constraint and local_compact else nullcontext())
 
-                messages=(
-                    messages
-                ),
-
-                max_new_tokens=(
-                    output_tokens
-                ),
-
-                priority=(
-                    InferencePriority
-                    .HUB_ROUTING
-                ),
+        with rules:
+            response = await self.inference.generate(
+                model_key=self.model_key,
+                messages=messages,
+                max_new_tokens=output_tokens,
+                priority=InferencePriority.HUB_ROUTING,
                 stage=InferenceStage.REPAIR if repair_mode else origin_stage,
                 repair_of=origin_stage if repair_mode else None,
             )
-        )
 
         logger.info(
             "routing_generation stage=%s repair=%s input_estimate=%d response_chars=%d",

@@ -928,6 +928,14 @@ class Settings(
         False
     )
 
+    # The local hub writes its compact routing plan under generation-time format rules (16 Dec 2026): every closer
+    # matches its container, and in the repair a read intent's capability list ends after its first disclosed name
+    # (subagents/llm/runtime/plan_constraint.py). Measured live: 15 first plans that day were invalid JSON, 17 listed
+    # two or more capabilities. Shapes format only: the plan is validated exactly as before. False = the free plan.
+    hub_plan_constraint: bool = (
+        True
+    )
+
     # External model first, local model when it cannot be reached (owner decision 8 Dec 2026). A step whose
     # selected connection cannot be reached (no connection, a timeout, or the provider turning the request away
     # for now) runs on the local model that step uses without a connection, and the rest of the request stays

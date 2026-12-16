@@ -293,6 +293,8 @@ def build_hub(
                 .hub_router_max_new_tokens
             ),
 
+            plan_constraint=settings.hub_plan_constraint,
+
             model_profile_resolver=(
                 model_manager.model_profile
             ),
