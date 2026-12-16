@@ -83,8 +83,9 @@ def build_hub(
 
     Runtime ownership belongs to the composition root.
 
-    ``hub_fallback`` (the live service only) gives a specialist whose output cannot be parsed one second try on the
-    hub model. Evaluation leaves it off: a candidate is scored on its own output, never rescued by the hub.
+    ``hub_fallback`` (the live service only) gives a specialist one second try on the hub model when its output is
+    unusable (not exactly one tool call, or a call the checks refused for a value it made up). Evaluation leaves
+    it off: a candidate is scored on its own output, never rescued by the hub.
 
     Security boundaries:
 

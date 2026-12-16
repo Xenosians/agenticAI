@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from copy import deepcopy
 from dataclasses import replace
 
 from typing import (
@@ -124,6 +125,21 @@ def worker_refusal(
 
     return text
 
+# One hub-model try (FR-148) follows only a specialist failure that says the model wrote something unusable:
+# output that is not exactly one tool call, or a call the checks refused for a value, target or capability the
+# contract did not allow. Every code is one the canary already counts as the model's own failure
+# (learning/continual/automation/canary.py MODEL_ATTRIBUTABLE_FAILURES); a refusal of the contract itself (a
+# clarification, an effect) or anything after the gateway is never retried.
+PROPOSAL_RETRY_CODES = frozenset({"tool_parse_error", "invalid_tool_call_count"})
+CHECK_RETRY_CODES = frozenset({
+    "semantic_argument_not_allowed",
+    "semantic_argument_unbound",
+    "semantic_grounded_argument_invalid",
+    "semantic_tool_not_allowed",
+    "semantic_tool_not_available",
+})
+
+
 class AgentRuntime:
     """
     Executes specialist tasks.
@@ -197,8 +213,9 @@ class AgentRuntime:
         fallback_model_key: str | None = None,
     ) -> None:
 
-        # One second try on this model when a specialist's output cannot be parsed (live: a small model looped on a
-        # quoted value until its budget ran out). None in evaluation, which measures the specialist alone.
+        # One second try on this model when a specialist's answer is unusable (live: a small model looped on a
+        # quoted value until its budget ran out, or invented a value the user never gave). None in evaluation,
+        # which measures the specialist alone. The codes that qualify: PROPOSAL_RETRY_CODES, CHECK_RETRY_CODES.
         self.fallback_model_key = fallback_model_key
 
         self.agent_registry = (
@@ -493,6 +510,322 @@ class AgentRuntime:
             )
 
         return tool_calls
+
+    def _hub_try_allowed(self, agent, selected_connection) -> bool:
+        """One hub try exists only for a local specialist model other than the hub (never a remote connection)."""
+        return bool(self.fallback_model_key) and self.fallback_model_key != agent.model and selected_connection is None
+
+    def _mark_hub_call(self, task: AgentTask, agent, outcome_code: str) -> None:
+        """The hub wrote this step's call: the provenance no longer describes the watched model, and the
+        specialist's own failure is kept for its canary (``run`` puts it on the result)."""
+        task.execution_provenance = None
+        if isinstance(task.context, dict):
+            task.context["_specialist_fallback"] = {"model_key": agent.model, "outcome_code": outcome_code}
+
+    def _checked_call(
+        self,
+        *,
+        task: AgentTask,
+        agent,
+        tool_calls: list[dict],
+    ) -> tuple[str, dict] | AgentResult:
+        """Binding, empty-value defaults and SemanticGuard for one proposed call: the checked call or its refusal.
+
+        Trusted code only (no model, no I/O), so a second proposal for the same step (the hub's one try) is
+        checked by exactly the rules that checked the first.
+        """
+
+        tool_call = (
+            tool_calls[
+                0
+            ]
+        )
+
+        tool_name = (
+            tool_call[
+                "name"
+            ]
+        )
+
+        arguments = (
+            tool_call[
+                "arguments"
+            ]
+        )
+
+        print(
+            "[WORKER] Proposed tool "
+            f"agent='{agent.name}' "
+            f"tool='{tool_name}' "
+            f"arguments={arguments}"
+        )
+
+        # ========================================================
+        # AUTHORITATIVE GROUNDED ARGUMENT BINDING
+        #
+        # Model output is a proposal, never authorization.
+        #
+        # The validated semantic contract owns single-valued grounded
+        # targets. The worker may propose or accidentally drift, but it
+        # cannot rewrite those authority-bearing values.
+        #
+        # This layer is capability-metadata-driven and contains no
+        # Jira/Git/Shell/account/ticket special cases.
+        # ========================================================
+
+        if (
+            task.semantic_intent
+            is not None
+        ):
+
+            try:
+
+                semantic_binding = (
+                    bind_authoritative_grounded_arguments(
+                        intent=(
+                            task.semantic_intent
+                        ),
+
+                        tool_name=(
+                            tool_name
+                        ),
+
+                        arguments=(
+                            arguments
+                        ),
+
+                        # The step's own grounding: an optional read filter
+                        # whose value the user never wrote may be dropped.
+                        request_text=(
+                            task.user_request
+                        ),
+                    )
+                )
+
+            except ValueError as exc:
+
+                print(
+                    "[SEMANTIC_BINDING] Failed closed "
+                    f"agent='{agent.name}' "
+                    f"tool='{tool_name}' "
+                    f"error={exc}"
+                )
+
+                return (
+                    AgentResult(
+                        task_id=(
+                            task.task_id
+                        ),
+
+                        agent_name=(
+                            task.agent_name
+                        ),
+
+                        status="error",
+
+                        proposed_tool=(
+                            tool_name
+                        ),
+
+                        proposed_arguments=(
+                            arguments
+                        ),
+
+                        outcome_code=(
+                            "semantic_binding_error"
+                        ),
+
+                        error=(
+                            "Semantic target binding failed closed."
+                        ),
+                    )
+                )
+
+            arguments = (
+                semantic_binding
+                .arguments
+            )
+
+            for event in (
+                semantic_binding
+                .events
+            ):
+
+                print(
+                    "[SEMANTIC_BINDING] "
+                    f"agent='{agent.name}' "
+                    f"tool='{tool_name}' "
+                    f"argument='{event.argument_name}' "
+                    f"action='{event.action}' "
+                    f"worker_value={event.worker_value!r} "
+                    f"bound_value={event.bound_value!r} "
+                    f"source='{event.source}'"
+                )
+
+        # ========================================================
+        # EMPTY VALUES (owner decision, 4 Dec 2026)
+        #
+        # An optional value the worker wrote as null, "", [] or {}
+        # takes the schema's declared default or is left out; a
+        # declared default the worker left out is written out, so the
+        # approved action and the executed call are identical. A
+        # required value and a target (grounded) value are never
+        # filled here: a missing one still becomes a clarification.
+        # ========================================================
+
+        defaults_tool = get_tool(tool_name)
+        if defaults_tool is not None and isinstance(arguments, dict):
+            try:
+                contract = build_capability_contract(tool_name, defaults_tool)
+                required_names = set(contract.required_arguments)
+                grounded_names = set(contract.grounded_arguments)
+            except ValueError:
+                # Invalid metadata: change nothing here; SemanticGuard refuses the call below.
+                required_names = set(defaults_tool.get("parameters") or {})
+                grounded_names = set(defaults_tool.get("parameters") or {})
+            arguments, emptied = apply_schema_defaults(
+                defaults_tool, arguments, required=required_names, grounded=grounded_names)
+            arguments, written = fill_omitted_defaults(defaults_tool, arguments, grounded=grounded_names)
+            for event in emptied + written:
+                print(
+                    "[ARGUMENT_DEFAULTS] "
+                    f"agent='{agent.name}' tool='{tool_name}' "
+                    f"argument='{event['argument']}' action='{event['action']}'"
+                    + (f" value={event['value']!r}" if "value" in event else "")
+                )
+
+        # ========================================================
+        # SEMANTIC GUARD
+        # ========================================================
+
+        if (
+            task.semantic_intent
+            is not None
+        ):
+
+            try:
+
+                semantic_decision = (
+                    self.semantic_guard.evaluate(
+                        agent=(
+                            agent
+                        ),
+
+                        intent=(
+                            task.semantic_intent
+                        ),
+
+                        tool_name=(
+                            tool_name
+                        ),
+
+                        arguments=(
+                            arguments
+                        ),
+                    )
+                )
+
+            except Exception as exc:
+
+                print(
+                    "[SEMANTIC_GUARD] Internal failure "
+                    f"agent='{agent.name}' "
+                    f"tool='{tool_name}' "
+                    f"error={exc!r}"
+                )
+
+                return (
+                    AgentResult(
+                        task_id=(
+                            task.task_id
+                        ),
+
+                        agent_name=(
+                            task.agent_name
+                        ),
+
+                        status="error",
+
+                        proposed_tool=(
+                            tool_name
+                        ),
+
+                        proposed_arguments=(
+                            arguments
+                        ),
+
+                        outcome_code=(
+                            "semantic_guard_exception"
+                        ),
+
+                        error=(
+                            "Semantic validation failed closed."
+                        ),
+                    )
+                )
+
+            # ----------------------------------------------------
+            # LEARNING EVIDENCE
+            #
+            # Exact returned decision only.
+            #
+            # Capture failure does not affect execution.
+            # ----------------------------------------------------
+
+            capture_semantic_guard_decision(
+                task,
+                semantic_decision,
+            )
+
+            print(
+                "[SEMANTIC_GUARD] "
+                f"agent='{agent.name}' "
+                f"tool='{tool_name}' "
+                f"decision="
+                f"{semantic_decision.decision_code} "
+                f"allowed={semantic_decision.allowed}"
+            )
+
+            if not (
+                semantic_decision.allowed
+            ):
+
+                return (
+                    AgentResult(
+                        task_id=(
+                            task.task_id
+                        ),
+
+                        agent_name=(
+                            task.agent_name
+                        ),
+
+                        status="error",
+
+                        proposed_tool=(
+                            tool_name
+                        ),
+
+                        proposed_arguments=(
+                            arguments
+                        ),
+
+                        outcome_code=(
+                            semantic_decision
+                            .decision_code
+                        ),
+
+                        error=(
+                            semantic_decision.error
+                            or (
+                                "The proposed capability "
+                                "failed semantic validation."
+                            )
+                        ),
+                    )
+                )
+
+        return tool_name, arguments
 
     async def _run_task(
         self,
@@ -975,6 +1308,8 @@ class AgentRuntime:
             else None
         )
 
+        hub_wrote_call = False
+
         if determined_call is not None:
 
             # No model wrote this call: nothing exists to learn from.
@@ -993,19 +1328,17 @@ class AgentRuntime:
 
             if (
                 isinstance(proposal, AgentResult)
-                and proposal.outcome_code == "tool_parse_error"
-                and self.fallback_model_key
-                and self.fallback_model_key != agent.model
-                and selected_connection is None
+                and proposal.outcome_code in PROPOSAL_RETRY_CODES
+                and self._hub_try_allowed(agent, selected_connection)
             ):
                 # Greedy decoding repeats the same text on every retry, so the second try runs on the hub model.
                 # Its call is checked below exactly like the specialist's; the specialist's failure stays on the
                 # result for its canary, and the provenance (the watched model) no longer describes this call.
                 print(
                     "[WORKER] Specialist output unparseable; one try on the hub model "
-                    f"agent='{agent.name}' model='{agent.model}' fallback='{self.fallback_model_key}'"
+                    f"agent='{agent.name}' model='{agent.model}' outcome={proposal.outcome_code} "
+                    f"fallback='{self.fallback_model_key}'"
                 )
-                specialist_failure = {"model_key": agent.model, "outcome_code": "tool_parse_error"}
                 hub_proposal = await self._propose(
                     task=task,
                     agent=replace(agent, model=self.fallback_model_key),
@@ -1016,9 +1349,8 @@ class AgentRuntime:
                 if isinstance(hub_proposal, AgentResult):
                     print(f"[WORKER] Hub try failed too agent='{agent.name}' outcome={hub_proposal.outcome_code}")
                     return proposal
-                task.execution_provenance = None
-                if isinstance(task.context, dict):
-                    task.context["_specialist_fallback"] = specialist_failure
+                self._mark_hub_call(task, agent, proposal.outcome_code or "")
+                hub_wrote_call = True
                 proposal = hub_proposal
 
             if isinstance(proposal, AgentResult):
@@ -1027,295 +1359,55 @@ class AgentRuntime:
             tool_calls = proposal
 
 
-        tool_call = (
-            tool_calls[
-                0
-            ]
-        )
-
-        tool_name = (
-            tool_call[
-                "name"
-            ]
-        )
-
-        arguments = (
-            tool_call[
-                "arguments"
-            ]
-        )
-
-        print(
-            "[WORKER] Proposed tool "
-            f"agent='{agent.name}' "
-            f"tool='{tool_name}' "
-            f"arguments={arguments}"
-        )
-
-        # ========================================================
-        # AUTHORITATIVE GROUNDED ARGUMENT BINDING
-        #
-        # Model output is a proposal, never authorization.
-        #
-        # The validated semantic contract owns single-valued grounded
-        # targets. The worker may propose or accidentally drift, but it
-        # cannot rewrite those authority-bearing values.
-        #
-        # This layer is capability-metadata-driven and contains no
-        # Jira/Git/Shell/account/ticket special cases.
-        # ========================================================
+        checked = self._checked_call(task=task, agent=agent, tool_calls=tool_calls)
 
         if (
-            task.semantic_intent
-            is not None
+            isinstance(checked, AgentResult)
+            and determined_call is None
+            and not hub_wrote_call
+            and checked.outcome_code in CHECK_RETRY_CODES
+            and self._hub_try_allowed(agent, selected_connection)
         ):
-
-            try:
-
-                semantic_binding = (
-                    bind_authoritative_grounded_arguments(
-                        intent=(
-                            task.semantic_intent
-                        ),
-
-                        tool_name=(
-                            tool_name
-                        ),
-
-                        arguments=(
-                            arguments
-                        ),
-
-                        # The step's own grounding: an optional read filter
-                        # whose value the user never wrote may be dropped.
-                        request_text=(
-                            task.user_request
-                        ),
-                    )
-                )
-
-            except ValueError as exc:
-
-                print(
-                    "[SEMANTIC_BINDING] Failed closed "
-                    f"agent='{agent.name}' "
-                    f"tool='{tool_name}' "
-                    f"error={exc}"
-                )
-
-                return (
-                    AgentResult(
-                        task_id=(
-                            task.task_id
-                        ),
-
-                        agent_name=(
-                            task.agent_name
-                        ),
-
-                        status="error",
-
-                        proposed_tool=(
-                            tool_name
-                        ),
-
-                        proposed_arguments=(
-                            arguments
-                        ),
-
-                        outcome_code=(
-                            "semantic_binding_error"
-                        ),
-
-                        error=(
-                            "Semantic target binding failed closed."
-                        ),
-                    )
-                )
-
-            arguments = (
-                semantic_binding
-                .arguments
-            )
-
-            for event in (
-                semantic_binding
-                .events
-            ):
-
-                print(
-                    "[SEMANTIC_BINDING] "
-                    f"agent='{agent.name}' "
-                    f"tool='{tool_name}' "
-                    f"argument='{event.argument_name}' "
-                    f"action='{event.action}' "
-                    f"worker_value={event.worker_value!r} "
-                    f"bound_value={event.bound_value!r} "
-                    f"source='{event.source}'"
-                )
-
-        # ========================================================
-        # EMPTY VALUES (owner decision, 4 Dec 2026)
-        #
-        # An optional value the worker wrote as null, "", [] or {}
-        # takes the schema's declared default or is left out; a
-        # declared default the worker left out is written out, so the
-        # approved action and the executed call are identical. A
-        # required value and a target (grounded) value are never
-        # filled here: a missing one still becomes a clarification.
-        # ========================================================
-
-        defaults_tool = get_tool(tool_name)
-        if defaults_tool is not None and isinstance(arguments, dict):
-            try:
-                contract = build_capability_contract(tool_name, defaults_tool)
-                required_names = set(contract.required_arguments)
-                grounded_names = set(contract.grounded_arguments)
-            except ValueError:
-                # Invalid metadata: change nothing here; SemanticGuard refuses the call below.
-                required_names = set(defaults_tool.get("parameters") or {})
-                grounded_names = set(defaults_tool.get("parameters") or {})
-            arguments, emptied = apply_schema_defaults(
-                defaults_tool, arguments, required=required_names, grounded=grounded_names)
-            arguments, written = fill_omitted_defaults(defaults_tool, arguments, grounded=grounded_names)
-            for event in emptied + written:
-                print(
-                    "[ARGUMENT_DEFAULTS] "
-                    f"agent='{agent.name}' tool='{tool_name}' "
-                    f"argument='{event['argument']}' action='{event['action']}'"
-                    + (f" value={event['value']!r}" if "value" in event else "")
-                )
-
-        # ========================================================
-        # SEMANTIC GUARD
-        # ========================================================
-
-        if (
-            task.semantic_intent
-            is not None
-        ):
-
-            try:
-
-                semantic_decision = (
-                    self.semantic_guard.evaluate(
-                        agent=(
-                            agent
-                        ),
-
-                        intent=(
-                            task.semantic_intent
-                        ),
-
-                        tool_name=(
-                            tool_name
-                        ),
-
-                        arguments=(
-                            arguments
-                        ),
-                    )
-                )
-
-            except Exception as exc:
-
-                print(
-                    "[SEMANTIC_GUARD] Internal failure "
-                    f"agent='{agent.name}' "
-                    f"tool='{tool_name}' "
-                    f"error={exc!r}"
-                )
-
-                return (
-                    AgentResult(
-                        task_id=(
-                            task.task_id
-                        ),
-
-                        agent_name=(
-                            task.agent_name
-                        ),
-
-                        status="error",
-
-                        proposed_tool=(
-                            tool_name
-                        ),
-
-                        proposed_arguments=(
-                            arguments
-                        ),
-
-                        outcome_code=(
-                            "semantic_guard_exception"
-                        ),
-
-                        error=(
-                            "Semantic validation failed closed."
-                        ),
-                    )
-                )
-
-            # ----------------------------------------------------
-            # LEARNING EVIDENCE
-            #
-            # Exact returned decision only.
-            #
-            # Capture failure does not affect execution.
-            # ----------------------------------------------------
-
-            capture_semantic_guard_decision(
-                task,
-                semantic_decision,
-            )
-
+            # Valid JSON the checks refused for what the model made up (a value or target the user never gave,
+            # live 16 Dec 2026). One try on the hub, checked by the same rules; when that is refused too, the
+            # specialist's refusal stands with the learning record it produced.
             print(
-                "[SEMANTIC_GUARD] "
-                f"agent='{agent.name}' "
-                f"tool='{tool_name}' "
-                f"decision="
-                f"{semantic_decision.decision_code} "
-                f"allowed={semantic_decision.allowed}"
+                "[WORKER] Specialist call refused; one try on the hub model "
+                f"agent='{agent.name}' model='{agent.model}' outcome={checked.outcome_code} "
+                f"fallback='{self.fallback_model_key}'"
             )
+            decisions = (
+                deepcopy(task.context.get("_learning_runtime_decisions"))
+                if isinstance(task.context, dict)
+                else None
+            )
+            hub_proposal = await self._propose(
+                task=task,
+                agent=replace(agent, model=self.fallback_model_key),
+                messages=messages,
+                inference_stage=inference_stage,
+                selected_connection=selected_connection,
+            )
+            hub_checked = (
+                hub_proposal
+                if isinstance(hub_proposal, AgentResult)
+                else self._checked_call(task=task, agent=agent, tool_calls=hub_proposal)
+            )
+            if isinstance(hub_checked, AgentResult):
+                print(f"[WORKER] Hub try failed too agent='{agent.name}' outcome={hub_checked.outcome_code}")
+                if isinstance(task.context, dict):
+                    if decisions is None:
+                        task.context.pop("_learning_runtime_decisions", None)
+                    else:
+                        task.context["_learning_runtime_decisions"] = decisions
+            else:
+                self._mark_hub_call(task, agent, checked.outcome_code or "")
+                checked = hub_checked
 
-            if not (
-                semantic_decision.allowed
-            ):
+        if isinstance(checked, AgentResult):
+            return checked
 
-                return (
-                    AgentResult(
-                        task_id=(
-                            task.task_id
-                        ),
-
-                        agent_name=(
-                            task.agent_name
-                        ),
-
-                        status="error",
-
-                        proposed_tool=(
-                            tool_name
-                        ),
-
-                        proposed_arguments=(
-                            arguments
-                        ),
-
-                        outcome_code=(
-                            semantic_decision
-                            .decision_code
-                        ),
-
-                        error=(
-                            semantic_decision.error
-                            or (
-                                "The proposed capability "
-                                "failed semantic validation."
-                            )
-                        ),
-                    )
-                )
+        tool_name, arguments = checked
 
         # ========================================================
         # TRUSTED TOOL GATEWAY
