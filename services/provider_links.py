@@ -70,7 +70,8 @@ def owner_proxmox_service(settings) -> proxmox.ProxmoxService | None:
         timeout_seconds=settings.proxmox_timeout_seconds,
         read_attempts=getattr(settings, "proxmox_read_attempts", 3),
         retry_wait_seconds=getattr(settings, "proxmox_retry_wait_seconds", 0.5),
-        ca_pem=link.get("ca_pem")))
+        ca_pem=link.get("ca_pem"),
+        checked_addresses=True))
 
 
 def owner_tailnet_service(settings) -> tailnet.TailnetService | None:

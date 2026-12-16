@@ -76,11 +76,15 @@ def build_hub(
     model_manager: ModelManager,
     inference: InferenceEngine,
     tool_gateway: ToolGateway,
+    hub_fallback: bool = False,
 ) -> Orchestrator:
     """
     Build the Hub reasoning and specialist orchestration graph.
 
     Runtime ownership belongs to the composition root.
+
+    ``hub_fallback`` (the live service only) gives a specialist whose output cannot be parsed one second try on the
+    hub model. Evaluation leaves it off: a candidate is scored on its own output, never rescued by the hub.
 
     Security boundaries:
 
@@ -248,6 +252,7 @@ def build_hub(
             # A read the validated contract fixes runs without a specialist
             # model step; every change still asks the model and an approval.
             determined_reads=True,
+            fallback_model_key=(settings.hub_model_key if hub_fallback else None),
         )
     )
 

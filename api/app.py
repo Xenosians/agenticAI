@@ -1753,6 +1753,8 @@ async def lifespan(
                 tool_gateway=(
                     tool_gateway
                 ),
+                # The live service only: an unparseable specialist answer gets one try on the hub model.
+                hub_fallback=True,
             )
         )
 

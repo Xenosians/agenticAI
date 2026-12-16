@@ -100,6 +100,27 @@ from learning.training.hub_training_materializer import (
 )
 
 
+def specialist_step_outcomes(steps) -> list[tuple[str, str, str]]:
+    """(agent, model key, outcome code) for each step a specialist model produced, as its canary counts them.
+
+    A step whose call the hub wrote after the specialist's output could not be parsed (``specialist_fallback``)
+    still counts as that specialist's own failure: the hub saving the job must not hide a regressed model. A step
+    without a model (a determined read, the owner's own connection) has no key and is left to the caller to skip.
+    """
+    outcomes = []
+    for step in steps:
+        agent = getattr(step, "agent_name", None)
+        fallback = getattr(step, "specialist_fallback", None)
+        if isinstance(fallback, dict) and fallback.get("model_key"):
+            outcomes.append((agent, str(fallback["model_key"]), str(fallback.get("outcome_code") or "").strip()))
+            continue
+        provenance = getattr(step, "execution_provenance", None)
+        key = provenance.get("model_key") if isinstance(provenance, dict) else None
+        code = getattr(step, "outcome_code", None)
+        outcomes.append((agent, key, code.strip() if isinstance(code, str) else ""))
+    return outcomes
+
+
 def activate_promotion(runtime, promotions, agent: str, model_key: str) -> None:
     """Serve a specialist Janus just promoted, in this running process (owner decision, 1 Dec 2026).
 
@@ -1062,14 +1083,10 @@ class ContinualAutomationService:
         if not watched:
             return []
         codes: dict[str, list[str]] = {}
-        for step in getattr(result, "results", None) or []:
-            agent = getattr(step, "agent_name", None)
-            provenance = getattr(step, "execution_provenance", None)
-            key = provenance.get("model_key") if isinstance(provenance, dict) else None
+        for agent, key, code in specialist_step_outcomes(getattr(result, "results", None) or []):
             if agent not in watched or not key or key != watched[agent]:
                 continue
-            code = getattr(step, "outcome_code", None)
-            codes.setdefault(agent, []).append(code.strip() if isinstance(code, str) else "")
+            codes.setdefault(agent, []).append(code)
         rolled_back = []
         for agent, outcome_codes in codes.items():
             verdict = self.promotions.observe(

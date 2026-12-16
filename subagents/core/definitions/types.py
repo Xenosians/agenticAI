@@ -352,6 +352,17 @@ class AgentResult:
         | None
     ) = None
 
+    # The specialist's own failure when the hub model wrote this step instead (one second try after output that
+    # could not be parsed): {"model_key", "outcome_code"}. Evidence for the specialist's canary only; the step's
+    # call came from the hub and was checked like any other.
+    specialist_fallback: (
+        dict[
+            str,
+            str,
+        ]
+        | None
+    ) = None
+
 
 @dataclass
 class HubResult:

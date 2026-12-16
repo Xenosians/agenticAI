@@ -113,9 +113,12 @@ def build_ticket_service(settings: Settings) -> TicketService:
                 "The one-time Jira credential for this request has expired; provide it again to continue."
             ) from None
         if link is not None:
+            from services.extensions.link_addresses import link_transport
+
+            # An account's own Jira: every connection is checked when it opens (never this machine or metadata).
             return JiraTicketService(
                 base_url=link["base_url"], email=link["email"], api_token=link["api_token"],
-                timeout_seconds=settings.jira_http_timeout_seconds,
+                timeout_seconds=settings.jira_http_timeout_seconds, transport=link_transport(verify=True),
             )
         from services.machine_profile import machine_profile_allowed
 

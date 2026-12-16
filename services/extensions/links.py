@@ -8,12 +8,13 @@ the secret, and used for that owner's chat, tools and dashboard. The machine
 profile's link is only the default for an account that saved none.
 
 A link is validated before it is stored: an HTTPS origin without credentials,
-path or loopback host, an exact token identity, and bounded secrets. Reaching
-the provider is not checked here; the first read says whether it answers.
+path or address of this machine, an exact token identity, and bounded secrets.
+Reaching the provider is not checked here; the first read says whether it
+answers. Each connection a link opens is checked again when it opens
+(services/extensions/link_addresses.py): a name may resolve somewhere else later.
 """
 from __future__ import annotations
 
-import ipaddress
 import json
 import re
 import ssl
@@ -53,15 +54,17 @@ def _https_origin(value) -> str:
         port = parts.port
     except ValueError:
         port = -1
-    host = (parts.hostname or "").lower()
+    host = (parts.hostname or "").lower().rstrip(".")
     if (parts.scheme != "https" or not host or parts.username or parts.password or port == -1
             or parts.path not in ("", "/") or parts.query or parts.fragment):
         raise LinkError("link_url_invalid", "Enter the HTTPS address of the server, without a path.")
-    try:
-        loopback = ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        loopback = False
-    if loopback or host == "localhost" or host.endswith(".localhost"):
+    from services.extensions.link_addresses import link_address_allowed, literal_address
+
+    # An IP literal in any spelling (127.1, 2130706433, ::ffff:127.0.0.1) is checked as the address it names; a
+    # name is checked again each time a connection opens (services/extensions/link_addresses.py).
+    literal = literal_address(host)
+    if host == "localhost" or host.endswith(".localhost") or (
+            literal is not None and not link_address_allowed(str(literal))):
         raise LinkError("link_url_invalid", "Enter the server's own address, not a loopback alias.")
     return value.strip().rstrip("/")
 

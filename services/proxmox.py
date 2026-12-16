@@ -145,6 +145,9 @@ class ProxmoxConfig:
     # A public CA certificate for an owner-saved link. Only this CA is trusted
     # for that link; the machine link keeps using its pinned ca_file.
     ca_pem: str | None = field(default=None, repr=False)
+    # An account's own link: each connection is checked when it opens and never reaches this machine or a
+    # metadata address (services/extensions/link_addresses.py). The machine's own link keeps its direct client.
+    checked_addresses: bool = False
 
     def origin(self) -> str:
         return _https_origin(self.base_url)
@@ -444,10 +447,16 @@ class ProxmoxService:
             verify = str(config.ca_file)
         else:
             verify = config.verify_tls
-        self.client = client or lua_http_client(
-            verify=verify, timeout=httpx.Timeout(config.timeout_seconds,
-                                                 connect=min(config.timeout_seconds, CONNECT_TIMEOUT_SECONDS)))
+        timeout = httpx.Timeout(config.timeout_seconds, connect=min(config.timeout_seconds, CONNECT_TIMEOUT_SECONDS))
         self.owns_client = client is None
+        if client is not None:
+            self.client = client
+        elif config.checked_addresses:
+            from services.extensions.link_addresses import link_transport
+
+            self.client = lua_http_client(timeout=timeout, transport=link_transport(verify=verify))
+        else:
+            self.client = lua_http_client(verify=verify, timeout=timeout)
 
     def close(self) -> None:
         if self.owns_client:

@@ -455,8 +455,13 @@ class BrowserEvidence:
             if (
                 "/api/v2/jobs/"
                 in url
-                and response.request.method
-                == "GET"
+                and (
+                    response.request.method
+                    == "GET"
+                    # The UI takes a decision's outcome from the approve/reject reply itself (no later read), so
+                    # that reply is a job snapshot too.
+                    or url.rstrip("/").endswith(("/approve", "/reject"))
+                )
             ):
                 try:
                     payload = (
@@ -790,14 +795,10 @@ def new_chat(
     page,
     timeout_ms: int,
 ) -> None:
-    page.get_by_title(
-        "More"
-    ).click()
-
-    page.get_by_role(
-        "button",
-        name="New chat",
-        exact=True,
+    # The sidebar's own "New chat" control (Ctrl+Alt+N). An empty conversation shows a second "New chat" button,
+    # so an unscoped role locator is ambiguous; the sidebar control is always there.
+    page.locator(
+        "button.new-session"
     ).click()
 
     page.locator(

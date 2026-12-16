@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 
 from typing import (
     Callable,
@@ -193,7 +194,12 @@ class AgentRuntime:
             int | None
         ) = None,
         determined_reads: bool = False,
+        fallback_model_key: str | None = None,
     ) -> None:
+
+        # One second try on this model when a specialist's output cannot be parsed (live: a small model looped on a
+        # quoted value until its budget ran out). None in evaluation, which measures the specialist alone.
+        self.fallback_model_key = fallback_model_key
 
         self.agent_registry = (
             agent_registry
@@ -253,7 +259,18 @@ class AgentRuntime:
         # Inference for this task resolves the connection assigned to its
         # specialist role (if any) instead of the main selection.
         with specialist_role(task.agent_name):
-            return await self._run_task(task)
+            result = await self._run_task(task)
+
+        # The hub wrote this step's call after the specialist's output could not be parsed: every outcome from
+        # here on (success, a guard refusal, an approval) keeps the specialist's own failure for its canary.
+        specialist_failure = (
+            task.context.pop("_specialist_fallback", None)
+            if isinstance(task.context, dict)
+            else None
+        )
+        if isinstance(specialist_failure, dict):
+            result = replace(result, specialist_fallback=specialist_failure)
+        return result
 
     async def _propose(
         self,
@@ -498,6 +515,7 @@ class AgentRuntime:
                 "_learning_runtime_decisions",
                 None,
             )
+            task.context.pop("_specialist_fallback", None)
 
         # ========================================================
         # AGENT RESOLUTION
@@ -972,6 +990,36 @@ class AgentRuntime:
                 inference_stage=inference_stage,
                 selected_connection=selected_connection,
             )
+
+            if (
+                isinstance(proposal, AgentResult)
+                and proposal.outcome_code == "tool_parse_error"
+                and self.fallback_model_key
+                and self.fallback_model_key != agent.model
+                and selected_connection is None
+            ):
+                # Greedy decoding repeats the same text on every retry, so the second try runs on the hub model.
+                # Its call is checked below exactly like the specialist's; the specialist's failure stays on the
+                # result for its canary, and the provenance (the watched model) no longer describes this call.
+                print(
+                    "[WORKER] Specialist output unparseable; one try on the hub model "
+                    f"agent='{agent.name}' model='{agent.model}' fallback='{self.fallback_model_key}'"
+                )
+                specialist_failure = {"model_key": agent.model, "outcome_code": "tool_parse_error"}
+                hub_proposal = await self._propose(
+                    task=task,
+                    agent=replace(agent, model=self.fallback_model_key),
+                    messages=messages,
+                    inference_stage=inference_stage,
+                    selected_connection=selected_connection,
+                )
+                if isinstance(hub_proposal, AgentResult):
+                    print(f"[WORKER] Hub try failed too agent='{agent.name}' outcome={hub_proposal.outcome_code}")
+                    return proposal
+                task.execution_provenance = None
+                if isinstance(task.context, dict):
+                    task.context["_specialist_fallback"] = specialist_failure
+                proposal = hub_proposal
 
             if isinstance(proposal, AgentResult):
                 return proposal
