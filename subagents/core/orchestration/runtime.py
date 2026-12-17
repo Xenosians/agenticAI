@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
 
@@ -70,6 +71,10 @@ from subagents.core.tooling.prompt import (
 
 from subagents.llm.runtime.inference import (
     InferenceEngine,
+)
+
+from subagents.llm.runtime.plan_constraint import (
+    specialist_call,
 )
 
 from subagents.llm.runtime.scheduler import (
@@ -211,12 +216,15 @@ class AgentRuntime:
         ) = None,
         determined_reads: bool = False,
         fallback_model_key: str | None = None,
+        specialist_constraint: bool = True,
     ) -> None:
 
         # One second try on this model when a specialist's answer is unusable (live: a small model looped on a
         # quoted value until its budget ran out, or invented a value the user never gave). None in evaluation,
         # which measures the specialist alone. The codes that qualify: PROPOSAL_RETRY_CODES, CHECK_RETRY_CODES.
         self.fallback_model_key = fallback_model_key
+        # A specialist generation is constrained to one canonical disclosed call or a refusal (17 Dec 2026).
+        self.specialist_constraint = specialist_constraint
 
         self.agent_registry = (
             agent_registry
@@ -297,6 +305,7 @@ class AgentRuntime:
         messages: list[dict],
         inference_stage,
         selected_connection,
+        capability_catalog=None,
     ) -> list[dict] | AgentResult:
         """The specialist model's proposal: exactly one parsed tool call, or the failure result."""
 
@@ -308,30 +317,31 @@ class AgentRuntime:
             task.execution_provenance = None
 
         try:
+            scope = specialist_call(capability_catalog) if self.specialist_constraint else nullcontext()
+            with scope:
+                response = (
+                    await
+                    self.inference
+                    .generate(
+                        stage=inference_stage,
+                        model_key=(
+                            agent.model
+                        ),
 
-            response = (
-                await
-                self.inference
-                .generate(
-                    stage=inference_stage,
-                    model_key=(
-                        agent.model
-                    ),
+                        messages=(
+                            messages
+                        ),
 
-                    messages=(
-                        messages
-                    ),
+                        max_new_tokens=(
+                            self.max_new_tokens
+                        ),
 
-                    max_new_tokens=(
-                        self.max_new_tokens
-                    ),
-
-                    priority=(
-                        InferencePriority
-                        .SPECIALIST
-                    ),
+                        priority=(
+                            InferencePriority
+                            .SPECIALIST
+                        ),
+                    )
                 )
-            )
 
         except Exception as exc:
 
@@ -1324,6 +1334,7 @@ class AgentRuntime:
                 messages=messages,
                 inference_stage=inference_stage,
                 selected_connection=selected_connection,
+                capability_catalog=capability_catalog,
             )
 
             if (
@@ -1345,6 +1356,7 @@ class AgentRuntime:
                     messages=messages,
                     inference_stage=inference_stage,
                     selected_connection=selected_connection,
+                    capability_catalog=capability_catalog,
                 )
                 if isinstance(hub_proposal, AgentResult):
                     print(f"[WORKER] Hub try failed too agent='{agent.name}' outcome={hub_proposal.outcome_code}")
@@ -1387,6 +1399,7 @@ class AgentRuntime:
                 messages=messages,
                 inference_stage=inference_stage,
                 selected_connection=selected_connection,
+                capability_catalog=capability_catalog,
             )
             hub_checked = (
                 hub_proposal

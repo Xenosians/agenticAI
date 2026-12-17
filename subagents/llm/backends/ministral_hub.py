@@ -22,7 +22,12 @@ from transformers import (
 
 from services.lua_adapters.model_loading import from_pretrained as lua_from_pretrained
 from subagents.llm.runtime.background import check_not_yielded, with_stop_criteria
-from subagents.llm.runtime.plan_constraint import TokenTable, plan_constraint
+from subagents.llm.runtime.plan_constraint import (
+    CallTokenTable,
+    current_specialist,
+    plan_constraint,
+    specialist_constraint,
+)
 
 from subagents.llm.runtime.base import (
     GenerationOutput,
@@ -890,6 +895,11 @@ class MinistralHubBackend(
             self._plan_constraint_used = None
             print(f"[PLAN_CONSTRAINT] {used.summary()}", flush=True)
 
+        used = getattr(self, "_specialist_constraint_used", None)
+        if used is not None:
+            self._specialist_constraint_used = None
+            print(f"[SPECIALIST_CONSTRAINT] {used.summary()}", flush=True)
+
         generated_tokens = (
             output[
                 input_length:
@@ -927,30 +937,37 @@ class MinistralHubBackend(
         )
 
     def _with_plan_constraint(self, generate_kwargs: dict) -> dict:
-        """``generate_kwargs`` plus the routing-plan format rules inside a routing plan generation; else unchanged.
+        """``generate_kwargs`` plus the routing-plan or specialist format rules; else unchanged.
 
         Only the router's local compact plan generation opens ``plan_constraint.routing_plan`` (16 Dec 2026): there
         every closer must match its container, and in the repair a read intent's list ends after its first disclosed
-        capability. Answers, specialists and any tokenizer without byte pieces get nothing added.
+        capability. A specialist generation opens ``plan_constraint.specialist_call`` (17 Dec 2026): there the
+        disclosed catalog fixes the canonical call shape or a refusal. Answers, specialists and any tokenizer without
+        byte pieces get nothing added.
         """
         constraint = plan_constraint(self._plan_tokens)
-        if constraint is None:
-            return generate_kwargs
+        if constraint is not None:
+            self._plan_constraint_used = constraint
+        else:
+            constraint = specialist_constraint(self._plan_tokens)
+            if constraint is None:
+                return generate_kwargs
+            self._specialist_constraint_used = constraint
         from transformers import LogitsProcessorList
 
-        self._plan_constraint_used = constraint
         existing = generate_kwargs.get("logits_processor")
         return {**generate_kwargs, "logits_processor": LogitsProcessorList([*(existing or []), constraint])}
 
-    def _plan_tokens(self) -> TokenTable | None:
+    def _plan_tokens(self) -> CallTokenTable | None:
         """Every token id's bytes for this tokenizer (Tekken byte pieces), built once; None when unavailable."""
         table = getattr(self, "_plan_token_table", None)
         if table is None:
             try:
                 raw = self.tokenizer.tokenizer.instruct_tokenizer.tokenizer
-                table = TokenTable([raw.id_to_byte_piece(token_id) for token_id in range(raw.n_words)])
-            except Exception as exc:  # noqa: BLE001 - a missing byte table leaves the plan unconstrained, as before
-                print(f"[PLAN_CONSTRAINT] not used error_type={type(exc).__name__}", flush=True)
+                table = CallTokenTable([raw.id_to_byte_piece(token_id) for token_id in range(raw.n_words)])
+            except Exception as exc:  # noqa: BLE001 - a missing byte table leaves the generation unconstrained
+                tag = "SPECIALIST_CONSTRAINT" if current_specialist() is not None else "PLAN_CONSTRAINT"
+                print(f"[{tag}] not used error_type={type(exc).__name__}", flush=True)
                 return None
             self._plan_token_table = table
         return table

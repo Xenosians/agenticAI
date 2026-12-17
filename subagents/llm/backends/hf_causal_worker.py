@@ -23,6 +23,12 @@ from subagents.llm.runtime.base import (
     LLMBackend,
 )
 
+from subagents.llm.runtime.plan_constraint import (
+    CallTokenTable,
+    hf_call_table,
+    specialist_constraint,
+)
+
 from subagents.llm.runtime.hf_prompt import (
     render_hf_causal_fallback_prompt,
 )
@@ -102,6 +108,27 @@ class HFCausalWorkerBackend(
     # LIFECYCLE
     # ========================================================
 
+    def _call_tokens(self) -> CallTokenTable | None:
+        table = getattr(self, "_call_token_table", None)
+        if table is None:
+            try:
+                table = hf_call_table(self.tokenizer)
+            except Exception as exc:  # noqa: BLE001 - an unsupported tokenizer leaves the generation unconstrained
+                print(f"[SPECIALIST_CONSTRAINT] not used error_type={type(exc).__name__}", flush=True)
+                return None
+            self._call_token_table = table
+        return table
+
+    def _with_specialist_constraint(self, generate_kwargs: dict) -> dict:
+        constraint = specialist_constraint(self._call_tokens)
+        if constraint is None:
+            return generate_kwargs
+        from transformers import LogitsProcessorList
+
+        self._specialist_constraint_used = constraint
+        existing = generate_kwargs.get("logits_processor")
+        return {**generate_kwargs, "logits_processor": LogitsProcessorList([*(existing or []), constraint])}
+
     def _require_open(
         self,
     ) -> None:
@@ -130,6 +157,12 @@ class HFCausalWorkerBackend(
             "model",
         ):
             del self.model
+
+        if hasattr(
+            self,
+            "_call_token_table",
+        ):
+            del self._call_token_table
 
         if hasattr(
             self,
@@ -359,17 +392,22 @@ class HFCausalWorkerBackend(
 
             generated = (
                 self.model.generate(
-                    **with_stop_criteria({
+                    **self._with_specialist_constraint(with_stop_criteria({
                         **model_inputs,
                         "max_new_tokens": max_new_tokens,
                         "do_sample": False,
                         "pad_token_id": pad_token_id,
-                    })
+                    }))
                 )
             )
 
         # A background generation stopped for a user is not an answer.
         check_not_yielded()
+
+        used = getattr(self, "_specialist_constraint_used", None)
+        if used is not None:
+            self._specialist_constraint_used = None
+            print(f"[SPECIALIST_CONSTRAINT] {used.summary()}", flush=True)
 
         generated_token_ids = (
             generated[

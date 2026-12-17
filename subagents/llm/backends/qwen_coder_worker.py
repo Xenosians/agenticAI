@@ -15,6 +15,7 @@ from subagents.llm.runtime.background import check_not_yielded, with_stop_criter
 from subagents.llm.runtime.base import (
     LLMBackend,
 )
+from subagents.llm.runtime.plan_constraint import CallTokenTable, hf_call_table, specialist_constraint
 
 
 class QwenCoderWorkerBackend(
@@ -66,6 +67,27 @@ class QwenCoderWorkerBackend(
         )
 
         self.model.eval()
+
+    def _call_tokens(self) -> CallTokenTable | None:
+        table = getattr(self, "_call_token_table", None)
+        if table is None:
+            try:
+                table = hf_call_table(self.tokenizer)
+            except Exception as exc:  # noqa: BLE001 - an unsupported tokenizer leaves the generation unconstrained
+                print(f"[SPECIALIST_CONSTRAINT] not used error_type={type(exc).__name__}", flush=True)
+                return None
+            self._call_token_table = table
+        return table
+
+    def _with_specialist_constraint(self, generate_kwargs: dict) -> dict:
+        constraint = specialist_constraint(self._call_tokens)
+        if constraint is None:
+            return generate_kwargs
+        from transformers import LogitsProcessorList
+
+        self._specialist_constraint_used = constraint
+        existing = generate_kwargs.get("logits_processor")
+        return {**generate_kwargs, "logits_processor": LogitsProcessorList([*(existing or []), constraint])}
 
     @staticmethod
     def _clean_response(
@@ -201,17 +223,22 @@ class QwenCoderWorkerBackend(
         with torch.no_grad():
             output = (
                 self.model.generate(
-                    **with_stop_criteria({
+                    **self._with_specialist_constraint(with_stop_criteria({
                         **inputs,
                         "max_new_tokens": max_new_tokens,
                         "do_sample": False,
                         "pad_token_id": self.tokenizer.eos_token_id,
-                    })
+                    }))
                 )
             )
 
         # A background generation stopped for a user is not an answer.
         check_not_yielded()
+
+        used = getattr(self, "_specialist_constraint_used", None)
+        if used is not None:
+            self._specialist_constraint_used = None
+            print(f"[SPECIALIST_CONSTRAINT] {used.summary()}", flush=True)
 
         generated_tokens = output[
             0,

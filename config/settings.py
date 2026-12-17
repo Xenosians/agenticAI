@@ -936,6 +936,13 @@ class Settings(
         True
     )
 
+    # A specialist generation writes one canonical call [{"name":"<disclosed tool>","arguments":{...}}] or a
+    # refusal (subagents/llm/runtime/plan_constraint.py, 17 Dec 2026): the disclosed catalog fixes the shape and
+    # typed argument values while the call is being written. Off = the free worker output.
+    hub_specialist_constraint: bool = (
+        True
+    )
+
     # External model first, local model when it cannot be reached (owner decision 8 Dec 2026). A step whose
     # selected connection cannot be reached (no connection, a timeout, or the provider turning the request away
     # for now) runs on the local model that step uses without a connection, and the rest of the request stays

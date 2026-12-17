@@ -254,6 +254,7 @@ def build_hub(
             # model step; every change still asks the model and an approval.
             determined_reads=True,
             fallback_model_key=(settings.hub_model_key if hub_fallback else None),
+            specialist_constraint=settings.hub_specialist_constraint,
         )
     )
 
