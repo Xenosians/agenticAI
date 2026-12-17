@@ -99,6 +99,49 @@ def test_the_ticket_and_its_comments_are_read_directly_and_the_draft_is_returned
     assert "User needs 5 new different email addresses" in text and "Names: a, b, c, d, e." in text
 
 
+def test_status_questions_direct_the_draft_to_a_read_only_lookup():
+    messages = work_plan_messages(record(summary="Is guest 101 on node hummingbird running?"), [])
+
+    assert "requested current state is a fact to look up" in messages[0]["content"]
+    assert "read-only status lookup" in messages[0]["content"]
+    assert "Do not ask the requester to report the current state" in messages[0]["content"]
+    assert "queue posts its own evidence comment" in messages[0]["content"]
+
+
+def test_queue_owned_trailing_comment_clause_is_removed_from_plan_and_request():
+    """The queue posts the evidence comment after work; a second planned comment only causes needless clarification."""
+    reply = ('{"plan": "Check whether guest 101 is running and add a comment to SUP-24 stating the result.", '
+             '"request": "Look up whether guest 101 is running and add a comment to SUP-24 stating whether it is running."}')
+    plan = run(build_work_plan(Tickets(), "SUP-24", Model(reply)))
+
+    assert plan["drafted_by"] == "model"
+    assert plan["plan"] == "Check whether guest 101 is running"
+    assert plan["request"] == "Look up whether guest 101 is running"
+
+
+def test_a_comment_as_the_primary_information_request_is_preserved():
+    reply = ('{"plan": "Ask the requester which VPN client they use.", '
+             '"request": "Add a comment to SUP-24: \\"Which VPN client and version are you using?\\""}')
+    plan = run(build_work_plan(Tickets(), "SUP-24", Model(reply)))
+
+    assert plan["drafted_by"] == "model"
+    assert plan["request"] == 'Add a comment to SUP-24: "Which VPN client and version are you using?"'
+
+
+def test_a_trailing_comment_clause_for_another_ticket_is_still_refused():
+    reply = ('{"plan": "Check the guest status.", '
+             '"request": "Check the guest status and add a comment to SUP-99 stating the result."}')
+
+    assert plan_from_model(reply, "SUP-24") is None
+
+
+def test_a_same_ticket_comment_suffix_cannot_hide_another_ticket_reference():
+    reply = ('{"plan": "Check the guest status.", '
+             '"request": "Check the guest status and add a comment to SUP-24 with the result from SUP-99."}')
+
+    assert plan_from_model(reply, "SUP-24") is None
+
+
 def test_an_unusable_draft_leaves_the_request_for_the_owner_to_write():
     for reply in ['{"plan": "Do it.", "request": "Close SUP-99 now."}',
                   '{"plan": "line one\\nline two", "request": "Work on SUP-24."}',

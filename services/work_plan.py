@@ -111,7 +111,11 @@ def work_plan_messages(ticket, comments) -> list[dict[str, str]]:
         "(a system, an account, a setting), false when the ticket only asks a question or for information. If the "
         "ticket lacks a value the work needs, the action is a reply asking for "
         f'it, written exactly as: Add a comment to {key_text}: "<the reply, in quotes>". Use the ticket key you were '
-        "given and no other. "
+        "given and no other. A requested current state is a fact to look up, not a missing requester input. When the "
+        "ticket names a system or asset and gives enough identifiers, make the request a read-only status lookup for "
+        "that target. Do not ask the requester to report the current state; ask only for a missing identifier needed "
+        "to select the target. The ticket queue posts its own evidence comment, so do not add a separate comment to "
+        "report a lookup. "
         "Never invent names, addresses, hosts, dates, times or values the ticket does not state, not even as an "
         "example. Plain text only, no markdown. Never propose moving the ticket to Done; the agent decides that "
         "separately, with approval."
@@ -188,6 +192,27 @@ def _json_object(text: str) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
+def _trim_queue_result_comment(text: str, key: str) -> str:
+    """Remove only a trailing same-ticket comment action that auto-work performs from its own evidence.
+
+    A comment-only information request is real work and must stay intact. A different ticket key is left in place so
+    the existing cross-ticket check refuses the draft instead of silently rewriting its target.
+    """
+    if text.casefold().startswith(INFORMATION_PREFIX):
+        return text
+    suffix = re.search(
+        rf"\s+and\s+add\s+a\s+comment\s+to\s+{re.escape(key)}\b.*\Z",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if suffix is None:
+        return text
+    if any(found != key for found in _ANY_KEY.findall(text[suffix.start():])):
+        return text
+    prefix = text[:suffix.start()].rstrip()
+    return prefix or text
+
+
 def draft_refusal(text: str, key: str, ticket_text: str = "") -> tuple[tuple[str, str] | None, str]:
     """((plan, request), "") when the model's draft is usable for this ticket, else (None, <fixed reason name>).
 
@@ -204,6 +229,8 @@ def draft_refusal(text: str, key: str, ticket_text: str = "") -> tuple[tuple[str
     if not isinstance(plan, str) or not isinstance(request, str):
         return None, "not_text"
     plan, request = _MARKDOWN.sub("", plan).strip(), _MARKDOWN.sub("", request).strip()
+    plan = _trim_queue_result_comment(plan, key)
+    request = _trim_queue_result_comment(request, key)
     if not plan or not request:
         return None, "empty"
     if any(found not in ticket_text for found in _DATE_OR_TIME.findall(plan + " " + request)):
