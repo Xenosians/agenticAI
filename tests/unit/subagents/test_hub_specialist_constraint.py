@@ -1,4 +1,11 @@
-"""The specialist-call constraint switch is on by default and reaches the live hub runtime (17 Dec 2026)."""
+"""The specialist-call constraint switch defaults off until it wins the fixed test set, and reaches the live hub
+runtime (17 Dec 2026).
+
+Measured on the Jira held-out set (40 cases, served jira-func-trained): 32/40 without the constraint, 29/40 with it.
+It removed both invalid-JSON answers, but its name-first order made the trained model (which writes "arguments"
+first) close six calls before an argument the user gave. Owner rule (15 Dec 2026): a decoding change switches on
+only when it wins the fixed set.
+"""
 from config import ModelProfileSettings, Settings
 from subagents.hub import build_hub
 
@@ -29,18 +36,18 @@ def _hub(tmp_path, monkeypatch, settings):
     return build_hub(settings=settings, model_manager=Models(), inference=object(), tool_gateway=object())
 
 
-def test_the_specialist_constraint_defaults_on_and_can_be_switched_off(tmp_path):
-    assert _settings(tmp_path).hub_specialist_constraint is True
-    assert _settings(tmp_path, hub_specialist_constraint=False).hub_specialist_constraint is False
-
-
-def test_the_environment_can_turn_the_specialist_constraint_off(tmp_path, monkeypatch):
-    monkeypatch.setenv("HUB_SPECIALIST_CONSTRAINT", "false")
+def test_the_specialist_constraint_defaults_off_until_it_wins_the_fixed_set(tmp_path):
     assert _settings(tmp_path).hub_specialist_constraint is False
+    assert _settings(tmp_path, hub_specialist_constraint=True).hub_specialist_constraint is True
+
+
+def test_the_environment_can_turn_the_specialist_constraint_on(tmp_path, monkeypatch):
+    monkeypatch.setenv("HUB_SPECIALIST_CONSTRAINT", "true")
+    assert _settings(tmp_path).hub_specialist_constraint is True
 
 
 def test_the_hub_passes_the_specialist_constraint_switch_to_its_runtime(tmp_path, monkeypatch):
-    assert _hub(tmp_path, monkeypatch, _settings(tmp_path)).runtime.specialist_constraint is True
+    assert _hub(tmp_path, monkeypatch, _settings(tmp_path)).runtime.specialist_constraint is False
     assert _hub(
-        tmp_path, monkeypatch, _settings(tmp_path, hub_specialist_constraint=False),
-    ).runtime.specialist_constraint is False
+        tmp_path, monkeypatch, _settings(tmp_path, hub_specialist_constraint=True),
+    ).runtime.specialist_constraint is True

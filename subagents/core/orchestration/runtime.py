@@ -216,14 +216,15 @@ class AgentRuntime:
         ) = None,
         determined_reads: bool = False,
         fallback_model_key: str | None = None,
-        specialist_constraint: bool = True,
+        specialist_constraint: bool = False,
     ) -> None:
 
         # One second try on this model when a specialist's answer is unusable (live: a small model looped on a
         # quoted value until its budget ran out, or invented a value the user never gave). None in evaluation,
         # which measures the specialist alone. The codes that qualify: PROPOSAL_RETRY_CODES, CHECK_RETRY_CODES.
         self.fallback_model_key = fallback_model_key
-        # A specialist generation is constrained to one canonical disclosed call or a refusal (17 Dec 2026).
+        # On: a specialist generation is constrained to one canonical disclosed call or a refusal (17 Dec 2026).
+        # Off by default until it wins the fixed test set (settings.hub_specialist_constraint).
         self.specialist_constraint = specialist_constraint
 
         self.agent_registry = (

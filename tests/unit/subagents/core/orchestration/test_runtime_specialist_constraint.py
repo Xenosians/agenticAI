@@ -107,6 +107,20 @@ def test_the_setting_turns_the_specialist_rules_off():
     assert current_specialist() is None
 
 
+def test_a_runtime_built_without_the_setting_leaves_specialists_unconstrained():
+    """Off by default: on the Jira held-out set the rules scored 29/40 against 32/40 without them."""
+    registry = AgentRegistry()
+    registry.register_many(load_agent_directory(AGENTS))
+    specialist = registry.get("account-specialist").model
+    inference = Inference({specialist: ACCOUNT_VALID})
+    runtime = AgentRuntime(agent_registry=registry, inference=inference, tool_gateway=Gateway())
+    task = AgentTask(task_id="t-default-off", agent_name="account-specialist",
+                     user_request="Check account status for jdoe.")
+    result = asyncio.run(runtime.run(task))
+    assert result.status == "success"
+    assert inference.rules == [None]
+
+
 def test_the_parse_failure_hub_try_also_runs_with_the_specialist_rules():
     result, inference, gateway, specialist = run(
         "jira-specialist",

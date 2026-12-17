@@ -938,9 +938,11 @@ class Settings(
 
     # A specialist generation writes one canonical call [{"name":"<disclosed tool>","arguments":{...}}] or a
     # refusal (subagents/llm/runtime/plan_constraint.py, 17 Dec 2026): the disclosed catalog fixes the shape and
-    # typed argument values while the call is being written. Off = the free worker output.
+    # typed argument values while the call is being written. Off by default: owner rule 15 Dec 2026, a decoding
+    # change switches on only when it wins the fixed test set, and on the Jira held-out set (40 cases) it scored
+    # 29/40 against 32/40 without it (no invalid JSON left, but six calls closed before a requested argument).
     hub_specialist_constraint: bool = (
-        True
+        False
     )
 
     # External model first, local model when it cannot be reached (owner decision 8 Dec 2026). A step whose
