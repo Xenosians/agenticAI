@@ -42,9 +42,10 @@ class Leases:
 class Vm:
     """The VM's SSH side: records each command; answers by the command's first word."""
 
-    def __init__(self, *, exit_codes=None, reachable_after=0):
+    def __init__(self, *, exit_codes=None, reachable_after=0, outputs=None):
         self.commands = []
         self.exit_codes = exit_codes or {}
+        self.outputs = outputs or {}           # marker -> (stdout, stderr) for a failing step
         self.reachable_after = reachable_after
 
     def __call__(self, command, *, timeout):
@@ -54,7 +55,9 @@ class Vm:
             return 255, "", "connection refused"
         for marker, code in self.exit_codes.items():
             if marker in command:
-                return code, f"{marker} output\nFAILED tests/x.py::test_y - boom\n5 failed, 10 passed", ""
+                out, err = self.outputs.get(marker, (f"{marker} output\nFAILED tests/x.py::test_y - boom\n"
+                                                     "5 failed, 10 passed", ""))
+                return code, out, err
         return 0, "all good\n10 passed", ""
 
 
@@ -129,6 +132,75 @@ def test_an_unreachable_vm_is_an_infrastructure_error_not_a_failed_commit(runner
     assert reports == []
     vm.reachable_after = 0
     assert {result["outcome"] for result in ci.run_pending()} == {"passed"}   # retried, not marked tested
+
+
+def test_a_package_manager_failure_on_the_vm_is_retried_not_blamed_on_the_commit(runner):
+    """Live 16-17 Dec 2026: the frontend suite's browser step runs the VM's apt, which stopped once on a dpkg lock
+    held by unattended-upgrades and once on an Ubuntu mirror in mid-sync. Both commits were recorded as failed and
+    never tested again. Such a step now ends the suite as infrastructure (exit 75 with an "infrastructure:" line):
+    an error the next pass retries, never the commit's failure, and no failure report."""
+    ci, _leases, vm, _heads, ledger, reports = runner
+    vm.exit_codes = {"ci-suite frontend": 75}
+    vm.outputs = {"ci-suite frontend": ("", "E: Could not get lock /var/lib/dpkg/lock-frontend\n"
+                                            "infrastructure: the browser system packages could not be installed")}
+    results = {result["repository"]: result for result in ci.run_pending()}
+    assert results["frontend"]["outcome"] == "error"
+    assert results["ai"]["outcome"] == results["backend"]["outcome"] == "passed"
+    assert reports == []
+    [row] = [row for row in ledger.recent() if row["subject"] == f"frontend {'c' * 12}"]
+    assert row["action"] == "ci_error" and "system packages could not be installed" in row["reason"]
+    assert "Could not get lock" in (ci.directory / "runs" / f"frontend-{'c' * 12}.log").read_text(encoding="utf-8")
+    vm.exit_codes = {}
+    assert [result["repository"] for result in ci.run_pending()] == ["frontend"]   # retried, not marked tested
+
+
+def test_only_the_infrastructure_exit_with_its_line_is_infrastructure(runner):
+    """A suite that happens to exit 75, or prints an "infrastructure:" line and fails, is still the commit's."""
+    ci, _leases, vm, _heads, _ledger, _reports = runner
+    vm.exit_codes = {"ci-suite ai": 75, "ci-suite backend": 1}
+    vm.outputs = {"ci-suite backend": ("infrastructure: a test's own words\n1 failed", "")}
+    results = {result["repository"]: result["outcome"] for result in ci.run_pending()}
+    assert results == {"ai": "failed", "backend": "failed", "frontend": "passed"}
+
+
+def _infra_step(tmp_path, command):
+    import os
+    import subprocess
+
+    script = ("set -euo pipefail\n" + ci_runner.INFRASTRUCTURE_STEP
+              + f'janus_infra_step "the packages could not be installed" {command} >/dev/null\n'
+              + 'echo "after the step"\n')
+    return subprocess.run(["bash", "-c", script], cwd=tmp_path, capture_output=True, text=True, timeout=60,
+                          env={**os.environ, "JANUS_INFRA_PAUSE": "0"})
+
+
+def test_a_package_step_is_tried_three_times_then_reported_as_infrastructure(tmp_path):
+    result = _infra_step(tmp_path, "sh -c 'echo try >> tries; exit 100'")
+    assert result.returncode == ci_runner.INFRASTRUCTURE_EXIT == 75
+    assert result.stderr.splitlines()[-1] == "infrastructure: the packages could not be installed"
+    assert "after the step" not in result.stdout
+    assert (tmp_path / "tries").read_text().splitlines() == ["try"] * 3
+
+
+def test_a_package_step_that_succeeds_on_a_later_try_lets_the_suite_go_on(tmp_path):
+    result = _infra_step(tmp_path, "sh -c 'echo try >> tries; [ $(wc -l < tries) -ge 2 ]'")
+    assert result.returncode == 0 and result.stdout.strip() == "after the step"
+    assert (tmp_path / "tries").read_text().splitlines() == ["try"] * 2
+
+
+def test_the_frontend_suites_browser_packages_step_is_an_infrastructure_step():
+    """Only the step whose inputs the commit does not control: the VM's apt through Playwright. Dependency installs
+    from the commit's own pins (uv, mix, nimble) stay the commit's: a bad pin must fail, not retry forever."""
+    def logical(suite):
+        return ci_runner.suite_script(suite).replace("\\\n", "")        # bash joins a line ending in a backslash
+
+    script = logical("frontend")
+    [install] = [line for line in script.splitlines() if "playwright install" in line]
+    assert install.startswith("janus_infra_step ")
+    assert script.index(ci_runner.INFRASTRUCTURE_STEP) < script.index(install)
+    for suite in ("ai", "backend", "frontend"):
+        lines = logical(suite).splitlines()
+        assert not [line for line in lines if line.startswith("janus_infra_step ") and "playwright" not in line]
 
 
 def test_the_vm_waits_until_ssh_answers(runner):

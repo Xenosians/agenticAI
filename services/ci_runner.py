@@ -42,6 +42,23 @@ REMOTE_ROOT = "$HOME/ci"
 SSH_WAIT_SECONDS = 300
 SUITE_TIMEOUT_SECONDS = 3600
 MAX_FAILURE_LINES = 40
+# A suite step whose inputs the commit does not control (the VM's own package manager) ends the suite with this exit
+# and a last line "infrastructure: <why>" when it still fails after its tries: an infrastructure error that the next
+# pass retries, never the commit's failure (live 16-17 Dec 2026: a dpkg lock held by unattended-upgrades and an
+# Ubuntu mirror in mid-sync were recorded as two failed frontend commits, never tested again). 75 is EX_TEMPFAIL.
+INFRASTRUCTURE_EXIT = 75
+INFRASTRUCTURE_LINE = "infrastructure: "
+INFRASTRUCTURE_STEP = (
+    "janus_infra_step() {\n"
+    '  local why="$1"; shift; local try\n'
+    "  for try in 1 2 3; do\n"
+    '    "$@" && return 0\n'
+    '    [ \"$try\" -lt 3 ] && sleep \"${JANUS_INFRA_PAUSE:-60}\"\n'
+    "  done\n"
+    f'  echo "{INFRASTRUCTURE_LINE}$why" >&2\n'
+    f"  exit {INFRASTRUCTURE_EXIT}\n"
+    "}\n"
+)
 
 
 @dataclass(frozen=True)
@@ -170,7 +187,8 @@ git diff --exit-code
 export PYTHONDONTWRITEBYTECODE=1
 [ -x .venv/bin/python ] || uv venv -q --python 3.12 .venv
 uv pip install -q --python .venv/bin/python playwright
-.venv/bin/python -m playwright install --with-deps chromium >/dev/null
+""" + INFRASTRUCTURE_STEP + """janus_infra_step "the browser system packages could not be installed (the VM's apt)" \\
+  .venv/bin/python -m playwright install --with-deps chromium >/dev/null
 nimble -y setup >/dev/null
 mkdir -p .runtime
 nim js --hints:off -o:.runtime/job_submission_client_driver.js tests/job_submission_client_driver.nim
@@ -360,6 +378,10 @@ class CiRunner:
             if code == 255:
                 return self._result(repository, sha, "error", ["the ci-build VM stopped answering"], log_lines,
                                     started)
+            infrastructure = infrastructure_reason(code, err)
+            if infrastructure is not None:
+                # The VM's own tooling, not the commit: an error the next pass retries.
+                return self._result(repository, sha, "error", [infrastructure], log_lines, started)
             if code != 0:
                 failures = [line for line in (out + "\n" + err).splitlines()
                             if line.startswith(("FAILED ", "ERROR ", "** (", "  ", "not ok")) or "failed" in line]
@@ -392,6 +414,16 @@ class CiRunner:
         if outcome == "failed":
             self.report(result)
         return result
+
+
+def infrastructure_reason(code: int, stderr: str) -> str | None:
+    """Why a suite step failed for the VM's own tooling (INFRASTRUCTURE_STEP), or None when the failure is the
+    commit's. Both the exit code and the step's own last line are required: a suite that merely exits 75, or a test
+    that prints such a line and fails, is still the commit's failure."""
+    lines = [line for line in str(stderr or "").splitlines() if line.strip()]
+    if code != INFRASTRUCTURE_EXIT or not lines or not lines[-1].startswith(INFRASTRUCTURE_LINE):
+        return None
+    return lines[-1][:300]
 
 
 def ssh_refusal(stderr: str) -> str | None:

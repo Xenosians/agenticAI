@@ -1222,6 +1222,40 @@ def test_a_turn_no_ci_lease_picked_up_is_scanned_on_its_own_one_rotation_later(t
     assert service.lab_scanner.targets == [102] and service.lab_scanner.within == [None]
 
 
+def test_a_turn_the_ci_lease_could_not_scan_is_scanned_on_its_own_one_rotation_later(tmp_path, monkeypatch):
+    """Live 8-20 Dec 2026: VM 102 went 12 days unscanned. Its turn went to the CI lease, whose scan beside the VM the
+    suite had just loaded never found room for Kali (lab_full), and each rotation handed the turn to CI again. A
+    hand-over that ended without a scan is now scanned on its own at the next rotation, as an unused one was."""
+    import asyncio
+
+    service, service_module, _clock = _ci_scan_service(tmp_path, monkeypatch)
+    service.ledger.record("lab_scan_deferred", subject="102 10.250.0.101", reason="its next CI lease scans it")
+    service.ledger.record("lab_scan_waiting", subject="102 10.250.0.101", reason="lab VMs not leased: lab_full")
+    _one_interval_later(monkeypatch, service_module)
+    service._scan_turn = 1
+    asyncio.run(service.run_cycle())
+    assert service.lab_scanner.targets == [102] and service.lab_scanner.within == [None]
+    assert service._scan_in_ci_lease({"id": "ci-lease", "vmid": 102}) is None   # the CI lease does not try again
+
+
+@pytest.mark.parametrize("history", [
+    [("lab_scan_deferred", "its next CI lease scans it"), ("lab_scan_done", "scanned in the CI lease")],
+    [("lab_scan_done", "1 open services"), ("lab_scan_waiting", "lab VMs not leased: lab_full")],
+])
+def test_a_scanned_hand_over_or_a_failed_own_scan_hands_the_next_turn_to_ci(tmp_path, monkeypatch, history):
+    import asyncio
+
+    service, service_module, _clock = _ci_scan_service(tmp_path, monkeypatch)
+    for action, reason in history:
+        service.ledger.record(action, subject="102 10.250.0.101", reason=reason)
+    _one_interval_later(monkeypatch, service_module)
+    service._scan_turn = 1
+    asyncio.run(service.run_cycle())
+    assert service.lab_scanner.targets == []
+    scans = [row["action"] for row in service.ledger.recent() if row["action"].startswith("lab_scan")]
+    assert scans[0] == "lab_scan_deferred"
+
+
 def test_without_a_ci_runner_the_ci_vm_is_scanned_in_turn_as_before(tmp_path, monkeypatch):
     import asyncio
 
