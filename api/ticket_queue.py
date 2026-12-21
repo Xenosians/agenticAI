@@ -99,6 +99,13 @@ class ClaimReleaseBody(BaseModel):
     reason: str = Field(default="", max_length=300)
 
 
+class ChatClearedBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    entry_id: str = Field(min_length=12, max_length=12)
+    chat_id: str = Field(min_length=32, max_length=32)
+    outcome: str = Field(min_length=1, max_length=16)
+
+
 def _automation_paused(runtime) -> bool:
     """The machine-wide automation pause also stops the queue from claiming new work."""
     service = getattr(runtime, "continual_automation_service", None)
@@ -560,5 +567,34 @@ def release_ticket_queue(body: ClaimReleaseBody, request: Request):
         return _error(422, "claim_invalid")
     try:
         return queue_for(runtime).release(body.claim_token, reason=body.reason)
+    except TicketQueueError as refused:
+        return _queue_error(refused)
+
+
+# Owner, 21 Dec 2026: "if janus succeed then clear the chat on auto ticketing ... and also the jira ticket". The
+# queue lists the auto-work chats of tickets Janus finished entirely on its own; Phoenix archives each one and
+# reports the outcome once.
+
+
+@router.post("/internal/v1/ticket-queue/chats-to-clear")
+def chats_to_clear(request: Request):
+    """Chats Phoenix should archive now (none while the queue is unavailable)."""
+    require_internal(request)
+    runtime = require_ready_runtime(request)
+    try:
+        return {"chats": queue_for(runtime).chats_to_clear()}
+    except TicketQueueError as refused:
+        return _queue_error(refused)
+
+
+@router.post("/internal/v1/ticket-queue/chat-cleared")
+def chat_cleared(body: ChatClearedBody, request: Request):
+    """Phoenix's outcome for one listed chat: cleared, gone or refused."""
+    require_internal(request)
+    runtime = require_ready_runtime(request)
+    if not ENTRY_ID.fullmatch(body.entry_id) or not CHAT_ID.fullmatch(body.chat_id):
+        return _error(422, "chat_clear_invalid")
+    try:
+        return queue_for(runtime).chat_cleared(body.entry_id, body.chat_id, body.outcome)
     except TicketQueueError as refused:
         return _queue_error(refused)

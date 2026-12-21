@@ -48,6 +48,9 @@ INFORMATION_PREFIX = "add a comment to "
 CLOSED_STATUSES = {"done", "closed", "resolved", "cancelled", "canceled", "declined", "won't do"}
 # Who put an entry in the queue: the owner (chat, browser) or the ticket's own label (services/ticket_intake.py).
 SOURCES = frozenset({"owner", "label"})
+# Chats one entry's attempts can use, and Phoenix's decisions on clearing one (see TicketQueue.chat_cleared).
+MAX_CHATS_PER_ENTRY = 10
+CHAT_CLEAR_OUTCOMES = frozenset({"cleared", "gone", "refused"})
 
 
 def _now() -> str:
@@ -602,6 +605,11 @@ class TicketQueue:
             entry["job_id"] = _text(job_id, 64)
             if chat_id:
                 entry["chat_id"] = _text(chat_id, 64)
+                # Every chat this entry's attempts used, so work Janus finishes on its own clears them all.
+                chats = [item for item in entry.get("chat_ids") or [] if isinstance(item, str) and item]
+                if entry["chat_id"] not in chats:
+                    chats.append(entry["chat_id"])
+                entry["chat_ids"] = chats[-MAX_CHATS_PER_ENTRY:]
             entry["claim_token"] = None
             entry["claim_expires_at"] = None
             entry["updated_at"] = self._now()
@@ -738,6 +746,9 @@ class TicketQueue:
             entry["last_error"] = _text(outcome.get("error"), MAX_ERROR) or "auto_complete_failed"
             self._append_history(entry, "auto_complete_failed", details={"error": entry["last_error"]})
             self._audit("auto_complete_failed", entry=entry, details={"error": entry["last_error"]})
+        elif source == "job":
+            # Janus did all of it on its own (no owner decision on the way), so its auto-work chats are cleared.
+            self._request_chat_clearing(entry)
 
     def _keep_evidence(self, entry: dict, evidence: list | None) -> None:
         """Add a finished step's trusted result lines to the entry (bounded); earlier lines are kept first."""
@@ -826,6 +837,76 @@ class TicketQueue:
                      "status": entry["ticket_status_after"]},
         )
         return outcome
+
+    # ---------------------------------------------------------------- clearing finished chats
+
+    def _request_chat_clearing(self, entry: dict) -> None:
+        """Janus finished the ticket entirely on its own, so its auto-work chats are cleared.
+
+        Owner, 21 Dec 2026: "if janus succeed then clear the chat on auto ticketing (what i meant by auto is janus
+        auto delegate everything) and also the jira ticket". The ticket itself is closed by ``_finish_ticket``,
+        its evidence comment kept. Phoenix archives the chats (``chats_to_clear``, ``chat_cleared``). Work that
+        waited for an owner decision, asks the requester, fails, or is completed by the owner keeps its chat.
+        """
+        chats = [item for item in entry.get("chat_ids") or [] if isinstance(item, str) and item]
+        if not chats and isinstance(entry.get("chat_id"), str) and entry["chat_id"]:
+            chats = [entry["chat_id"]]
+        if not chats:
+            return
+        entry["chat_ids"] = chats[-MAX_CHATS_PER_ENTRY:]
+        entry["chat_clear"] = "pending"
+        entry["chat_clear_outcomes"] = {}
+        self._append_history(entry, "chat_clear_requested", details={"chats": len(entry["chat_ids"])})
+
+    def chats_to_clear(self, limit: int = 20) -> list[dict]:
+        """The auto-work chats of tickets Janus finished on its own that Phoenix has not decided yet."""
+        limit = max(1, min(50, int(limit)))
+        with self._lock:
+            rows: list[dict] = []
+            for entry in self._state["entries"]:
+                if entry.get("chat_clear") != "pending":
+                    continue
+                decided = entry.get("chat_clear_outcomes") or {}
+                for chat_id in entry.get("chat_ids") or []:
+                    if chat_id in decided:
+                        continue
+                    rows.append({"entry_id": entry["id"], "chat_id": chat_id, "owner": self.owner,
+                                 "ticket_key": entry["ticket_key"]})
+                    if len(rows) >= limit:
+                        return rows
+            return rows
+
+    def chat_cleared(self, entry_id: str, chat_id: str, outcome: str) -> dict:
+        """Phoenix's decision on one listed chat.
+
+        ``cleared`` means archived; ``gone`` means there is no such chat; ``refused`` means it was not this
+        ticket's auto-work chat of the owner. Each listed chat is decided once, and the entry's clearing ends
+        when all of them are decided.
+        """
+        entry_id = _checked_id(entry_id)
+        chat_id = str(chat_id or "").strip()
+        outcome = str(outcome or "").strip().lower()
+        if outcome not in CHAT_CLEAR_OUTCOMES or not re.fullmatch(r"[a-f0-9]{32}", chat_id):
+            raise TicketQueueError("chat_clear_invalid", "That chat decision is not valid.", status=422)
+        with self._lock:
+            entry = self._find(entry_id)
+            decided = dict(entry.get("chat_clear_outcomes") or {})
+            if entry.get("chat_clear") != "pending" or chat_id not in (entry.get("chat_ids") or []) \
+                    or chat_id in decided:
+                raise TicketQueueError("chat_not_listed", "That chat is not waiting to be cleared.", status=409)
+            decided[chat_id] = outcome
+            entry["chat_clear_outcomes"] = decided
+            if all(item in decided for item in entry["chat_ids"]):
+                entry["chat_clear"] = "done"
+            entry["updated_at"] = self._now()
+            self._append_history(entry, "chat_cleared", details={"outcome": outcome})
+            self._audit("chat_cleared", entry=entry, details={"outcome": outcome})
+            if outcome == "cleared":
+                self._ledger_record("ticket_chat_cleared", entry,
+                                    "Janus finished the ticket on its own, so its auto-work chat was cleared",
+                                    details={"entry_id": entry["id"], "chat_id": chat_id})
+            self._save()
+            return self._public_entry(entry)
 
     def _fail(self, entry: dict, reason: str, *, retryable: bool) -> None:
         attempts = int(entry.get("attempts") or 0)
