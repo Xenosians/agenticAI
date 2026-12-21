@@ -98,6 +98,22 @@ def test_a_bridge_without_ports_and_a_vlan_aware_bridge_read_plainly():
     assert bridge["ports"] == [] and bridge["vlan_aware"] is True
 
 
+def test_a_bridge_whose_ports_field_is_empty_reads_as_no_ports():
+    # Live hummingbird (PVE 9, 21 Dec 2026): a bridge with no ports carries bridge_ports "" rather than "none" or
+    # no field; the whole read was refused as an invalid answer.
+    rows = [{"iface": "vmbr1", "type": "bridge", "method": "manual", "method6": "manual", "families": ["inet"],
+             "autostart": 1, "bridge_ports": ""},
+            {"iface": "bond1", "type": "bond", "method": "manual", "method6": "manual", "families": ["inet"],
+             "slaves": "", "bond_mode": "active-backup"}]
+    client_service, client = service({"/api2/json/nodes/pve-a/network": (200, rows)})
+    try:
+        data = client_service.node_network("pve-a")["data"]
+    finally:
+        client.close()
+    assert {row["name"]: row["ports"] for row in data["interfaces"]} == {"vmbr1": [], "bond1": []}
+    assert data["missing_ports"] == []
+
+
 @pytest.mark.parametrize("node", ["../etc", "", "pve a", 5])
 def test_only_an_exact_node_name_is_read(node):
     calls = []

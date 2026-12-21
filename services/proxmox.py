@@ -850,7 +850,8 @@ class ProxmoxService:
         interfaces = []
         for row in rows:
             ports_field = "slaves" if row["type"] in ("bond", "OVSBond") else "bridge_ports"
-            ports_text = _text(row, ports_field, limit=1024)
+            # A bridge or bond with no ports may carry the field as "" (live PVE 9): the same as "none" or absent.
+            ports_text = _text(row, ports_field, limit=1024) if row.get(ports_field) != "" else None
             ports = [port for port in (ports_text or "").split() if port != "none"]
             if any(not NODE_ID.fullmatch(port) for port in ports):
                 raise _invalid()
