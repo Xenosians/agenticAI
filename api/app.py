@@ -1321,9 +1321,13 @@ async def execute_job(
                 f"status={getattr(result, 'status', None)}"
             )
         else:
+            from services import run_graph
+
             async with job_progress(runtime.settings, job_id, payload.attempt):
-                with owner_execution(payload.user_id, payload.message,
-                                     submission_id=payload.submission_id) as (profile, has_dataset):
+                with run_graph.run_trace(getattr(runtime.settings, "run_graph_dir", None), job_id,
+                                         payload.attempt, payload.user_id), \
+                        owner_execution(payload.user_id, payload.message,
+                                        submission_id=payload.submission_id) as (profile, has_dataset):
                     workflow_options = (
                         {"workflow_contract": payload.workflow_contract}
                         if payload.workflow_contract is not None else {}
@@ -1333,6 +1337,7 @@ async def execute_job(
                         result = await runtime.hub.run(
                             payload.message, context=conversation_context, **workflow_options,
                         )
+                    run_graph.record("answer", status=getattr(result, "status", None))
                     # Citations of the reference passages a model was actually given,
                     # and the owner's skills that guided the answer.
                     references = answer_references()
@@ -2466,3 +2471,5 @@ from api.automation import router as automation_router  # noqa: E402
 app.include_router(automation_router)
 from api.workflow_check import router as workflow_check_router  # noqa: E402
 app.include_router(workflow_check_router)
+from api.run_graph import router as run_graph_router  # noqa: E402
+app.include_router(run_graph_router)

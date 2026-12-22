@@ -393,6 +393,10 @@ class LLMRouter:
                 selection.candidate_count, selection.capability_count, selection.confidence,
                 selection.widening_count, fallback,
             )
+            from services import run_graph
+            run_graph.record("selector", candidates=selection.candidate_count,
+                             capabilities=selection.capability_count, confidence=selection.confidence,
+                             widening=selection.widening_count, fallback=fallback, reason=selection.reason)
             if candidates is not None:
                 return specialists, system, InferenceStage.SEMANTIC_ROUTING, candidates
             broad = self._broad_selected_input(user_request, compact_protocol)
@@ -504,6 +508,8 @@ class LLMRouter:
                 "[ROUTER] Repair prompt "
                 "conditional_protocol=False"
             )
+            from services import run_graph
+            run_graph.record("repair", reason="trusted_contract_rejected")
 
             plan = await self.route(
                     user_request,

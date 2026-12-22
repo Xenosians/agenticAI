@@ -21,6 +21,7 @@ from subagents.llm.runtime.background import BackgroundYielded
 from subagents.llm.runtime.stages import ANSWER_STAGES, InferenceStage, StagePolicy, resolve_stage_policy
 from services.extensions.diagnostics import ExternalProviderError, HarnessFailure
 from services.job_metrics import report_inference_metric
+from services.run_graph import record_inference
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -375,3 +376,4 @@ class InferenceCoordinator:
             )
             _observe("metric_sink", lambda: self.metric_sink(metric))
             _observe("job_metric", lambda: report_inference_metric(metric))
+            _observe("run_graph", lambda: record_inference(metric))

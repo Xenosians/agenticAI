@@ -564,6 +564,10 @@ class Settings(
     job_websocket_enabled: bool = True
     job_metrics_enabled: bool = True
 
+    # Janus run graph (services/run_graph.py): one owner-only JSONL file of allowlisted spans per owner. Unset keeps
+    # tracing off (tests, deployments that do not want it); the owner's machine sets it in start_stack.py.
+    run_graph_dir: Path | None = None
+
     phoenix_base_url: (
         str | None
     ) = None

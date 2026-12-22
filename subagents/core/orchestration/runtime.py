@@ -570,6 +570,8 @@ class AgentRuntime:
             f"tool='{tool_name}' "
             f"arguments={arguments}"
         )
+        from services import run_graph
+        run_graph.record("specialist", agent=agent.name, tool=tool_name)
 
         # ========================================================
         # AUTHORITATIVE GROUNDED ARGUMENT BINDING
@@ -796,6 +798,9 @@ class AgentRuntime:
                 f"{semantic_decision.decision_code} "
                 f"allowed={semantic_decision.allowed}"
             )
+            run_graph.record("semantic_guard", agent=agent.name, tool=tool_name,
+                             decision=semantic_decision.decision_code,
+                             status="allowed" if semantic_decision.allowed else "denied")
 
             if not (
                 semantic_decision.allowed
@@ -1522,6 +1527,10 @@ class AgentRuntime:
             f"ok="
             f"{gateway_result.get('ok')}"
         )
+        from services import run_graph
+        run_graph.record("gateway", agent=agent.name, tool=tool_name, decision=decision_code,
+                         status=gateway_result.get("status"),
+                         approval_required=gateway_result.get("status") == "approval_required")
 
         # ========================================================
         # APPROVAL REQUIRED
