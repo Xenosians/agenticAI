@@ -129,3 +129,26 @@ def test_only_one_hub_try_per_step_even_when_its_call_is_refused():
     assert inference.calls == [specialist, "hub-main"]
     assert (result.status, result.outcome_code) == ("error", "semantic_argument_unbound")
     assert gateway.calls == []
+
+
+# 22 Dec 2026: a ticket's description became quoted free text (the user's own words, checked as words) instead of a
+# grounded target. An invented description is still the model making something up, so it is refused before the
+# gateway, exactly as the gateway would refuse it, and gets the same one hub try as an invented target.
+INVENTS_DESCRIPTION_ONLY = call(project_key="SUP", summary=SUMMARY,
+                                description="Onboarding follow-up for janus demo rehearsal")
+USERS_WORDS = "the VPN does not work for me since this morning"
+
+
+def test_an_invented_description_is_refused_before_the_gateway_and_gets_the_same_hub_try():
+    result, inference, gateway, specialist = run({"<specialist>": INVENTS_DESCRIPTION_ONLY, "hub-main": VALID})
+    assert inference.calls == [specialist, "hub-main"]
+    assert gateway.calls == [("ticket_create", {"project_key": "SUP", "summary": SUMMARY})]
+    assert result.specialist_fallback == {"model_key": specialist, "outcome_code": "grounding_failed"}
+
+
+def test_a_description_in_the_users_own_words_reaches_the_gateway_without_a_hub_try():
+    words = call(project_key="SUP", summary=SUMMARY, description=USERS_WORDS)
+    result, inference, gateway, specialist = run({"<specialist>": words, "hub-main": HUB_INVENTS_TOO})
+    assert inference.calls == [specialist]
+    assert gateway.calls == [("ticket_create", {"project_key": "SUP", "summary": SUMMARY, "description": USERS_WORDS})]
+    assert result.specialist_fallback is None

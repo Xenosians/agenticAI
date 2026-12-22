@@ -228,12 +228,13 @@ def test_router_spec_exposes_trusted_grounded_argument_descriptions():
         ]
     )
 
+    # The router binds the scope and an explicit type. A ticket's description is the user's own words, which the
+    # specialist copies and the gateway checks as words (quoted, 22 Dec 2026), so the router is never asked to bind it.
     assert set(
         descriptions
     ) == {
         "project_key",
         "ticket_type",
-        "description",
     }
 
     assert (

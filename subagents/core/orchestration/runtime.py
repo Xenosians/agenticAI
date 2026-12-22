@@ -49,6 +49,7 @@ from subagents.core.orchestration.semantic_binding import (
 
 from subagents.core.tooling.gateway import (
     ToolGateway,
+    validate_quoted_arguments,
 )
 
 from subagents.core.tooling.argument_defaults import (
@@ -137,6 +138,7 @@ def worker_refusal(
 # clarification, an effect) or anything after the gateway is never retried.
 PROPOSAL_RETRY_CODES = frozenset({"tool_parse_error", "invalid_tool_call_count"})
 CHECK_RETRY_CODES = frozenset({
+    "grounding_failed",
     "semantic_argument_not_allowed",
     "semantic_argument_unbound",
     "semantic_grounded_argument_invalid",
@@ -839,6 +841,32 @@ class AgentRuntime:
                             )
                         ),
                     )
+                )
+
+        # ========================================================
+        # THE USER'S OWN WORDS (quoted free text)
+        #
+        # A quoted argument (a new ticket's description, search words) is
+        # free text the model copies from the request. The gateway refuses
+        # changed or invented words before any approval; the same check here
+        # lets the step's one hub try correct it, as for an invented target
+        # (22 Dec 2026: the description moved from grounded to quoted, and
+        # the 16 Dec invention must still get that try).
+        # ========================================================
+
+        quoted_tool = get_tool(tool_name)
+        quoted_names = quoted_tool.get("quoted_arguments", []) if isinstance(quoted_tool, dict) else []
+        if (isinstance(quoted_names, list) and quoted_names and isinstance(arguments, dict)
+                and isinstance(task.user_request, str)):
+            quoted_ok, quoted_error = validate_quoted_arguments(
+                user_input=task.user_request, arguments=arguments, quoted_arguments=quoted_names)
+            if not quoted_ok:
+                print(f"[WORKER] Quoted words not in the request agent='{agent.name}' tool='{tool_name}'")
+                return AgentResult(
+                    task_id=task.task_id, agent_name=task.agent_name, status="error",
+                    proposed_tool=tool_name, proposed_arguments=arguments,
+                    outcome_code="grounding_failed",
+                    error=quoted_error or "Quoted words do not appear in the original request.",
                 )
 
         return tool_name, arguments

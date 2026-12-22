@@ -655,6 +655,13 @@ TICKETING_TOOLS = {
         "grounded_arguments": [
             "project_key",
             "ticket_type",
+        ],
+
+        # A new ticket's description is the user's own words, copied as free text: the plan never binds it as a
+        # target, so as a grounded argument every description was refused as unbound (live 21 Dec 2026, 2 chat
+        # "create a ticket" requests whose description copied the request word for word). Quoted, the gateway
+        # checks its words against the request before any approval and refuses changed or invented text.
+        "quoted_arguments": [
             "description",
         ],
 

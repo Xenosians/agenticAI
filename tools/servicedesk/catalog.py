@@ -33,7 +33,9 @@ SERVICE_DESK_TOOLS = {
             "expected_request_type_id",
         ],
         "required_arguments": ["service_desk", "request_type", "summary"],
-        "grounded_arguments": ["service_desk", "request_type", "description"],
+        "grounded_arguments": ["service_desk", "request_type"],
+        # The user's own words, copied as free text and checked as words by the gateway (as ticket_create's).
+        "quoted_arguments": ["description"],
         "derived_arguments": ["summary"],
         "parameters": {
             "service_desk": SERVICE_DESK_PARAMETER,

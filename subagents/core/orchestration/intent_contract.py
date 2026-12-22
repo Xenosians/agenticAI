@@ -1646,6 +1646,7 @@ def parse_semantic_intent(
     grounded_argument_names: set[str] = set()
     required_argument_names: set[str] = set()
     derived_argument_names: set[str] = set()
+    quoted_argument_names: set[str] = set()
 
     # Other names users give trusted bounded values (for example a
     # repository's folder name) and arguments compared upper-cased
@@ -1730,6 +1731,15 @@ def parse_semantic_intent(
             )
         )
 
+        # Free text the specialist copies from the request (a ticket's description); the gateway checks its words.
+        quoted_argument_names.update(
+            _trusted_argument_role(
+                tool_name=tool_name,
+                tool=tool,
+                field_name="quoted_arguments",
+            )
+        )
+
     if allowed_tool_effects:
 
         if len(
@@ -1777,7 +1787,10 @@ def parse_semantic_intent(
     # A Hub may incorrectly place one into an authority-bearing
     # semantic argument map. Because the argument identity itself is
     # trusted capability metadata, narrowing that mistake to ABSENCE is
-    # safe.
+    # safe. Quoted arguments (free text the specialist copies from the
+    # request, checked as words by the gateway) are narrowed the same way:
+    # a plan that bound a ticket description as a target (it was grounded
+    # until 22 Dec 2026) loses nothing the gateway does not check.
     #
     # Unknown argument names are deliberately NOT removed here. They
     # continue into the grounded-argument validator and fail closed.
@@ -1792,7 +1805,7 @@ def parse_semantic_intent(
 
             if (
                 argument_name
-                in derived_argument_names
+                in derived_argument_names | quoted_argument_names
             ):
 
                 argument_map.pop(
