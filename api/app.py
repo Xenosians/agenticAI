@@ -94,6 +94,7 @@ from subagents.llm.runtime.scheduler import (
     GpuScheduler,
 )
 
+from services import run_graph
 from services.integration_readiness import integration_readiness
 from services.openwrt import openwrt_integration_status
 
@@ -1254,6 +1255,11 @@ async def outbox_delivery_worker(
 # ============================================================
 
 
+def run_graph_store(runtime):
+    """Where run-graph traces are kept; None (tracing off) for a runtime without the setting."""
+    return getattr(getattr(runtime, "settings", None), "run_graph_dir", None)
+
+
 async def execute_job(
     runtime: ApplicationRuntime,
     payload: JobExecuteRequest,
@@ -1321,13 +1327,11 @@ async def execute_job(
                 f"status={getattr(result, 'status', None)}"
             )
         else:
-            from services import run_graph
-
             async with job_progress(runtime.settings, job_id, payload.attempt):
-                with run_graph.run_trace(getattr(runtime.settings, "run_graph_dir", None), job_id,
-                                         payload.attempt, payload.user_id), \
+                with run_graph.run_trace(run_graph_store(runtime), job_id, payload.attempt, payload.user_id), \
                         owner_execution(payload.user_id, payload.message,
                                         submission_id=payload.submission_id) as (profile, has_dataset):
+                    run_graph.record("request")
                     workflow_options = (
                         {"workflow_contract": payload.workflow_contract}
                         if payload.workflow_contract is not None else {}
@@ -2333,6 +2337,13 @@ async def approve(
                 raise HTTPException(status_code=422, detail="confirm_name must be a string")
             confirm_name = value
 
+    owner = approval_before.owner if approval_before is not None else None
+    with run_graph.approval_trace(run_graph_store(runtime), owner, approval_id):
+        return await _approve_and_continue(runtime, approval_before, approval_id, confirm_name)
+
+
+async def _approve_and_continue(runtime, approval_before, approval_id: str, confirm_name: str | None) -> dict:
+    """Run the approved change, record its evidence and continue the workflow it belongs to."""
     approval_result = (
         await runtime.approvals.approve_approval(
             approval_id,
@@ -2376,6 +2387,7 @@ async def approve(
         )
         from api.workflows import continue_after_approval
         continued = await continue_after_approval(runtime, approval_id, protocol_payload)
+        run_graph.record("answer", status=protocol_payload["execution_status"])
         await record_queue_approval(runtime, approval_before, continued)
         if approval_before is not None:
             release_submission_credential(runtime, approval_before.owner, approval_before.submission_id)
@@ -2397,7 +2409,10 @@ async def reject(approval_id: str, request: Request) -> dict:
     require_internal(request)
     runtime = require_ready_runtime(request)
     approval_before = runtime.approvals.store.get(approval_id)
-    approval_result = await runtime.approvals.reject_approval(approval_id)
+    owner = approval_before.owner if approval_before is not None else None
+    with run_graph.approval_trace(run_graph_store(runtime), owner, approval_id):
+        approval_result = await runtime.approvals.reject_approval(approval_id)
+        run_graph.record("answer", status="rejected")
     try:
         response = build_approval_protocol_payload(approval_id, approval_result)
         await record_queue_approval(runtime, approval_before, response)

@@ -1016,7 +1016,7 @@ async def harness_generate(
                 ):
                     usage = msg.get("usage")
                     if isinstance(usage, dict):
-                        record_external_usage(admission, usage.get("totalTokens"))
+                        record_external_usage(admission, usage.get("totalTokens"), usage)
                     if (
                         msg.get(
                             "stopReason"

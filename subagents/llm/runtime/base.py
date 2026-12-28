@@ -36,6 +36,9 @@ class GenerationOutput:
         float | None
     ) = None
 
+    # Exact number of prompt tokens the model read, when the backend counts them.
+    input_tokens: int | None = None
+
 
 class LLMBackend(
     ABC

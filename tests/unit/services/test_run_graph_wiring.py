@@ -1,5 +1,5 @@
-"""The run graph is fed from the real pipeline seams: the single inference observation boundary (every generation),
-the candidate selector, the router repair, the specialist proposal, the semantic guard and the gateway."""
+"""Every model generation reaches the run graph through the single inference observation boundary. The other seams are
+exercised end to end in test_run_graph_pipeline.py."""
 from types import SimpleNamespace
 
 from services import run_graph
@@ -40,26 +40,3 @@ def test_a_broken_metric_never_raises():
 def test_the_inference_boundary_feeds_the_run_graph(tmp_path):
     import subagents.llm.runtime.inference as inference
     assert inference.record_inference is run_graph.record_inference
-
-
-def test_the_job_reads_the_store_setting_without_assuming_it_exists():
-    """A settings object without run_graph_dir (older configs, test doubles) turns tracing off; it must never
-    raise inside the job (that stopped a job before its hub ran)."""
-    from pathlib import Path
-    root = Path(__file__).resolve().parents[3]
-    app = (root / "api/app.py").read_text(encoding="utf-8")
-    assert 'getattr(runtime.settings, "run_graph_dir", None)' in app
-    assert "runtime.settings.run_graph_dir" not in app
-
-
-def test_pipeline_seams_record_their_nodes():
-    """Source check that each seam names its node (the seams are exercised end to end by the live proof)."""
-    from pathlib import Path
-    root = Path(__file__).resolve().parents[3]
-    router = (root / "subagents/core/orchestration/router.py").read_text(encoding="utf-8")
-    runtime = (root / "subagents/core/orchestration/runtime.py").read_text(encoding="utf-8")
-    app = (root / "api/app.py").read_text(encoding="utf-8")
-    assert 'run_graph.record("selector"' in router and 'run_graph.record("repair"' in router
-    for node in ("specialist", "semantic_guard", "gateway"):
-        assert f'run_graph.record("{node}"' in runtime
-    assert "run_graph.run_trace(" in app and 'run_graph.record("answer"' in app

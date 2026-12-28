@@ -232,7 +232,8 @@ class InferenceCoordinator:
         self, *, operation, model_key, messages, max_new_tokens, priority, stage, repair_of,
         local_messages=False,
     ):
-        from services.extensions.budget import ExternalInferenceBudgetError
+        from services.extensions.admission import provider_usage
+        from services.extensions.budget import ExternalInferenceBudgetError, external_provider
         from services.extensions.context import OUTBOUND_BACKENDS, active_role, selected_profile, with_retrieval
         from services.lua_adapters.host_boundaries import model_request, model_response
 
@@ -246,6 +247,7 @@ class InferenceCoordinator:
         request_budget = output_cap = estimated_input = None
         input_message_count = len(messages)
         dropped_messages = 0
+        answered_by, provider, reported = model_key, None, {}
         try:
             policy = resolve_stage_policy(stage, repair_of)
             stage_label = InferenceStage(stage).value
@@ -284,25 +286,28 @@ class InferenceCoordinator:
                     output_cap = budget.max_output_tokens
                     estimated_input = budget.estimated_input_tokens
                     dropped_messages = budget.dropped_messages
+                    answered_by, provider = profile.get("model"), external_provider(profile, backend=backend)
                     from services.extensions.retry import with_retries
                     from services.job_progress import answer_stream
-                    if backend == "http":
-                        from services.extensions import transport
-                        from services.extensions.response_format import http_response_format_for_stage
-                        response_format = http_response_format_for_stage(
-                            profile, stage=stage, repair_of=repair_of,
-                        )
-                        format_options = {"response_format": response_format} if response_format is not None else {}
-                        # Only the text the user reads is shown as it is written (FR-080).
-                        with answer_stream(_answer_preview(stage, repair_of)):
-                            result = await with_retries(profile, lambda: transport.remote_generate(
-                                profile, budget.messages, budget.max_output_tokens, **format_options,
+                    with provider_usage() as reported:
+                        if backend == "http":
+                            from services.extensions import transport
+                            from services.extensions.response_format import http_response_format_for_stage
+                            response_format = http_response_format_for_stage(
+                                profile, stage=stage, repair_of=repair_of,
+                            )
+                            format_options = ({"response_format": response_format}
+                                              if response_format is not None else {})
+                            # Only the text the user reads is shown as it is written (FR-080).
+                            with answer_stream(_answer_preview(stage, repair_of)):
+                                result = await with_retries(profile, lambda: transport.remote_generate(
+                                    profile, budget.messages, budget.max_output_tokens, **format_options,
+                                ))
+                        else:
+                            from services.extensions import harness
+                            result = await with_retries(profile, lambda: harness.harness_generate(
+                                profile, budget.messages, budget.max_output_tokens,
                             ))
-                    else:
-                        from services.extensions import harness
-                        result = await with_retries(profile, lambda: harness.harness_generate(
-                            profile, budget.messages, budget.max_output_tokens,
-                        ))
                     result = await model_response(result, binding=lua_binding)
                     outcome = "success"
                     return result
@@ -313,6 +318,7 @@ class InferenceCoordinator:
 
             if not self.model_manager.exists(model_key):
                 raise KeyError(f"Model '{model_key}' is not registered.")
+            answered_by, provider = model_key, "local"
             if local_messages:
                 messages = local_chat_messages(messages)
             if operation == "generate":
@@ -372,7 +378,9 @@ class InferenceCoordinator:
                 error_type=error_type, input_message_count=input_message_count,
                 estimated_input_tokens=estimated_input, request_token_budget=request_budget,
                 output_token_cap=output_cap, dropped_messages=dropped_messages,
-                role=active_role.get(),
+                role=active_role.get(), answered_by=answered_by, provider=provider,
+                input_tokens=generation.input_tokens if generation is not None else reported.get("input"),
+                output_tokens=reported.get("output"),
             )
             _observe("metric_sink", lambda: self.metric_sink(metric))
             _observe("job_metric", lambda: report_inference_metric(metric))

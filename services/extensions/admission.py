@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import hashlib
 import hmac
@@ -230,5 +232,36 @@ async def admit_external_request(profile: dict, estimated_request_tokens: int) -
     return await provider_admission.admit(profile, estimated_request_tokens)
 
 
-def record_external_usage(receipt: AdmissionReceipt, total_tokens: object) -> None:
+# Providers name the same two counts differently: input fields (cached input is input), then the output field.
+_USAGE_FIELDS = (
+    (("prompt_tokens",), "completion_tokens"),  # OpenAI style; prompt_tokens already includes cached input
+    (("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"), "output_tokens"),  # Messages API
+    (("input", "cacheRead", "cacheWrite"), "output"),  # Pi
+)
+_reported_usage: ContextVar[dict[str, int] | None] = ContextVar("reported_provider_usage", default=None)
+
+
+@contextmanager
+def provider_usage():
+    """Collect the ``input`` and ``output`` token counts the provider reports for the request sent inside."""
+    reported: dict[str, int] = {}
+    token = _reported_usage.set(reported)
+    try:
+        yield reported
+    finally:
+        _reported_usage.reset(token)
+
+
+def record_external_usage(receipt: AdmissionReceipt, total_tokens: object, usage: dict | None = None) -> None:
+    """Charge a provider's reported total, and pass its input and output counts to ``provider_usage``."""
     provider_admission.charge_usage(receipt, total_tokens)
+    reported = _reported_usage.get()
+    if reported is None or not isinstance(usage, dict):
+        return
+    for read_fields, written_field in _USAGE_FIELDS:
+        if read_fields[0] in usage:
+            for name, fields in (("input", read_fields), ("output", (written_field,))):
+                counts = [usage[field] for field in fields if type(usage.get(field)) is int and usage[field] >= 0]
+                if counts:
+                    reported[name] = sum(counts)
+            return

@@ -443,6 +443,8 @@ class HFCausalWorkerBackend(
                 # provide true TTFT. Keep the metric explicitly
                 # unavailable instead of inventing a value.
                 first_token_seconds=None,
+
+                input_tokens=int(input_length),
             )
         )
 

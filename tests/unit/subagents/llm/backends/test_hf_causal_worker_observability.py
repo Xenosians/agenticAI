@@ -162,6 +162,9 @@ def test_hf_causal_worker_reports_exact_generated_tokens_and_closes(
         is None
     )
 
+    # The prompt's own token count, for the run graph (the fake tokenizer returns three ids).
+    assert result.input_tokens == 3
+
     backend.close()
 
     assert (

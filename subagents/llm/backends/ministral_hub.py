@@ -933,6 +933,8 @@ class MinistralHubBackend(
                 ),
 
                 first_token_seconds=None,
+
+                input_tokens=int(input_length),
             )
         )
 

@@ -10,6 +10,7 @@ from agent.requested_workflow import (
     requested_workflow_prompt, reviewed_workflow_plan, validate_requested_plan,
 )
 
+from services import run_graph
 from services.extensions.budget import (
     ExternalInferenceBudgetError,
     estimate_messages_tokens,
@@ -334,12 +335,19 @@ class LLMRouter:
             return None
         return specialists, system, InferenceStage.SEMANTIC_ROUTING_BROAD, None
 
+    @staticmethod
+    def _record_selection(selection: CandidateSet, *, fallback: bool) -> None:
+        run_graph.record("selector", candidates=selection.candidate_count, capabilities=selection.capability_count,
+                         confidence=selection.confidence, widening=selection.widening_count, fallback=fallback,
+                         reason=selection.reason)
+
     def _local_compact_input(self, user_request, *, include_workflow_protocol, full_catalog):
         """Keep local routing bounded while retaining every trusted guard."""
         if not full_catalog:
             selection = validate_candidate_set(
                 self.candidate_selector.select(user_request, self.registry), self.registry,
             )
+            narrowed = None
             if selection.candidates and not selection.fallback_required:
                 specialists = build_candidate_agent_specs(selection, self.registry)
                 system = self._compact_system(specialists, include_workflow_protocol)
@@ -351,7 +359,10 @@ class LLMRouter:
                 except ExternalInferenceBudgetError:
                     pass  # Widen the disclosure; never truncate mandatory input.
                 else:
-                    return specialists, system, InferenceStage.CONTROL_ROUTING, selection
+                    narrowed = specialists, system, InferenceStage.CONTROL_ROUTING, selection
+            self._record_selection(selection, fallback=narrowed is None)
+            if narrowed is not None:
+                return narrowed
         specialists, system = self._broad_compact_catalog(include_workflow_protocol)
         return specialists, system, InferenceStage.CONTROL_ROUTING, None
 
@@ -393,10 +404,7 @@ class LLMRouter:
                 selection.candidate_count, selection.capability_count, selection.confidence,
                 selection.widening_count, fallback,
             )
-            from services import run_graph
-            run_graph.record("selector", candidates=selection.candidate_count,
-                             capabilities=selection.capability_count, confidence=selection.confidence,
-                             widening=selection.widening_count, fallback=fallback, reason=selection.reason)
+            self._record_selection(selection, fallback=fallback)
             if candidates is not None:
                 return specialists, system, InferenceStage.SEMANTIC_ROUTING, candidates
             broad = self._broad_selected_input(user_request, compact_protocol)
@@ -508,7 +516,6 @@ class LLMRouter:
                 "[ROUTER] Repair prompt "
                 "conditional_protocol=False"
             )
-            from services import run_graph
             run_graph.record("repair", reason="trusted_contract_rejected")
 
             plan = await self.route(
@@ -609,6 +616,7 @@ class LLMRouter:
             )
             print(f"[ROUTER] Clarification with every required value bound; one bounded repair count={len(unneeded)}")
         feedback = " ".join(parts)
+        run_graph.record("repair", reason="required_value_unbound" if unbound else "question_not_needed")
         try:
             plan = await self.route(
                 user_request, context=context, repair_mode=True, include_workflow_protocol=False,
@@ -653,6 +661,7 @@ class LLMRouter:
                 raise RoutingContractError(str(exc)) from exc
             _CONTRACT_CLARIFIED.set(())
             _UNNEEDED_QUESTIONS.set(())
+            run_graph.record("router", outcome="reviewed_workflow")
             return plan
 
         if not repair_mode:

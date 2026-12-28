@@ -469,7 +469,7 @@ async def remote_generate(
 
     usage = data.get("usage") if isinstance(data, dict) else None
     if isinstance(usage, dict):
-        record_external_usage(admission, usage.get("total_tokens"))
+        record_external_usage(admission, usage.get("total_tokens"), usage)
 
     try:
         choice = (
@@ -546,5 +546,5 @@ async def _messages_generate(profile: dict, budget, effort: str | None) -> str:
     )
     total = anthropic.total_usage_tokens(data)
     if total is not None:
-        record_external_usage(admission, total)
+        record_external_usage(admission, total, data["usage"])
     return anthropic.response_text(data)

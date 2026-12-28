@@ -96,6 +96,12 @@ class InferenceMetric:
     dropped_messages: int
     # Registered specialist name whose task ran, or None for hub stages.
     role: str | None = None
+    # The model that answered (a selected connection's own model id, not the local key it stands in for), its public
+    # provider label, and the token counts the model or provider reported. An estimate is never put here.
+    answered_by: str | None = None
+    provider: str | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
 
 
 MetricSink = Callable[

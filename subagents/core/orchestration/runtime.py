@@ -24,6 +24,8 @@ from learning.evidence.runtime_decisions import (
     capture_semantic_guard_decision,
 )
 
+from services import run_graph
+
 from subagents.llm.runtime.stages import InferenceStage
 
 from subagents.core.orchestration.conversation_context import (
@@ -286,8 +288,9 @@ class AgentRuntime:
 
         # Inference for this task resolves the connection assigned to its
         # specialist role (if any) instead of the main selection.
-        with specialist_role(task.agent_name):
+        with specialist_role(task.agent_name), run_graph.step("specialist", agent=task.agent_name) as step:
             result = await self._run_task(task)
+            step.update(tool=result.proposed_tool, status=result.status, reason=result.outcome_code)
 
         # The hub wrote this step's call after the specialist's output could not be parsed: every outcome from
         # here on (success, a guard refusal, an approval) keeps the specialist's own failure for its canary.
@@ -572,8 +575,6 @@ class AgentRuntime:
             f"tool='{tool_name}' "
             f"arguments={arguments}"
         )
-        from services import run_graph
-        run_graph.record("specialist", agent=agent.name, tool=tool_name)
 
         # ========================================================
         # AUTHORITATIVE GROUNDED ARGUMENT BINDING
@@ -1462,27 +1463,13 @@ class AgentRuntime:
 
         try:
 
-            gateway_result = (
-                await
-                self.tool_gateway
-                .execute(
-                    agent=(
-                        agent
-                    ),
-
-                    user_input=(
-                        task.user_request
-                    ),
-
-                    tool_name=(
-                        tool_name
-                    ),
-
-                    arguments=(
-                        arguments
-                    ),
+            with run_graph.step("gateway", agent=agent.name, tool=tool_name) as step:
+                gateway_result = await self.tool_gateway.execute(
+                    agent=agent, user_input=task.user_request, tool_name=tool_name, arguments=arguments,
                 )
-            )
+                step.update(status=gateway_result.get("status"), decision=gateway_result.get("decision_code"),
+                            approval_required=gateway_result.get("status") == "approval_required",
+                            approval_id=gateway_result.get("approval_id"))
 
         except Exception as exc:
 
@@ -1555,10 +1542,6 @@ class AgentRuntime:
             f"ok="
             f"{gateway_result.get('ok')}"
         )
-        from services import run_graph
-        run_graph.record("gateway", agent=agent.name, tool=tool_name, decision=decision_code,
-                         status=gateway_result.get("status"),
-                         approval_required=gateway_result.get("status") == "approval_required")
 
         # ========================================================
         # APPROVAL REQUIRED

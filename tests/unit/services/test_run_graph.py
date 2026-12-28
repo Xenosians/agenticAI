@@ -56,12 +56,12 @@ def test_free_text_and_unknown_fields_never_enter_a_trace(tmp_path):
         run_graph.record("not-a-node", status="success")
     text = (tmp_path / "owner-one.jsonl").read_text(encoding="utf-8")
     assert "alice" not in text and "Hunter2" not in text and "secret" not in text and "passwd" not in text
-    spans = json.loads(text)["spans"]
-    assert spans[0] == {"node": "router", "started_ms": spans[0]["started_ms"], "duration_ms": None,
-                        "stage": "semantic_routing"}
-    assert spans[1] == {"node": "tool", "started_ms": spans[1]["started_ms"], "duration_ms": None,
-                        "tool": "reset_password"}
-    assert len(spans) == 2
+    row = json.loads(text)
+    spans = row["spans"]
+    identity = [{"span_id": span["span_id"], "parent_id": row["root_span_id"], "started_ms": span["started_ms"],
+                 "duration_ms": None} for span in spans]
+    assert spans == [{"node": "router", "stage": "semantic_routing", **identity[0]},
+                     {"node": "tool", "tool": "reset_password", **identity[1]}]
 
 
 def test_each_owner_reads_only_their_own_traces(tmp_path):

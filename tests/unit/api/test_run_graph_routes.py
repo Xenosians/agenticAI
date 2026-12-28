@@ -63,6 +63,24 @@ def test_a_bad_job_id_or_missing_owner_is_refused(client):
     assert len(one["traces"]) == 1
 
 
+def test_one_jobs_trace_is_exported_as_opentelemetry_data(client):
+    test_client, settings = client
+    url, headers = "/internal/v1/run-graph/otlp", {"x-internal-token": TOKEN}
+    assert test_client.get(url, params={"owner": "owner-one", "job_id": JOB}).status_code == 401
+
+    def spans(owner):
+        body = test_client.get(url, params={"owner": owner, "job_id": JOB}, headers=headers).json()
+        return body["resourceSpans"][0]["scopeSpans"][0]["spans"]
+
+    assert [span["name"] for span in spans("owner-one")] == ["invoke_agent janus", "router", "answer"]
+    assert len({span["traceId"] for span in spans("owner-one")}) == 1 and spans("nobody") == []
+    for job_id in ("zz", JOB + "0", JOB.upper(), None):
+        params = {"owner": "owner-one", **({"job_id": job_id} if job_id else {})}
+        assert test_client.get(url, params=params, headers=headers).status_code == 422
+    settings.run_graph_dir = None
+    assert spans("owner-one") == []
+
+
 def test_with_tracing_off_the_list_is_empty_and_says_so(client):
     test_client, settings = client
     settings.run_graph_dir = None

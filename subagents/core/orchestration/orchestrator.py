@@ -19,6 +19,8 @@ from learning.evidence.runtime_decisions import (
     extract_task_runtime_decisions,
 )
 
+from services import run_graph
+
 from subagents.core.orchestration.conversation_context import (
     normalize_conversation_context,
 )
@@ -555,6 +557,7 @@ class Orchestrator:
             from services.calculators import exact_calculation
 
             calculation = exact_calculation(user_request)
+            run_graph.record("calculator", outcome="not_a_calculation" if calculation is None else calculation.kind)
             if calculation is not None:
                 print(f"[CALCULATOR] kind={calculation.kind} answered before routing")
                 return HubResult(status="success", user_request=user_request, routes=[], results=[],
@@ -660,14 +663,12 @@ class Orchestrator:
 
         if not delegations:
 
-            answer = (
-                await
-                _call_with_optional_context(
+            with run_graph.step("synthesis", outcome="conversation"):
+                answer = await _call_with_optional_context(
                     self.primary_assistant.respond,
                     user_request,
                     context=conversation_context,
                 )
-            )
 
             return (
                 HubResult(
@@ -703,8 +704,11 @@ class Orchestrator:
         # the step's exact target, and only that step's grounding gains the trusted line naming it;
         # several or none become the owner's question. A reviewed workflow keeps its own targets.
         resolutions: dict = {}
-        if workflow_contract is None:
-            delegations, resolutions = await self._resolve_targets(grounding, delegations)
+        with run_graph.step("target_resolution") as lookup:
+            if workflow_contract is None:
+                delegations, resolutions = await self._resolve_targets(grounding, delegations)
+            unresolved = [item.status for item in resolutions.values() if item.status != "resolved"]
+            lookup["outcome"] = (unresolved or (["resolved"] if resolutions else ["not_needed"]))[0]
         step_grounding = {
             index: f"{grounding}\n{resolution.grounding_line}"
             for index, resolution in resolutions.items()
@@ -786,17 +790,20 @@ class Orchestrator:
         finally:
             await read_ahead.cancel()
 
-        return await self._finish(
-            user_request,
-            results=results,
-            routes=routes,
-            runtime_decisions_by_task_id=runtime_decisions_by_task_id,
-            onboarding=onboarding,
-            conversation_context=conversation_context,
-            grounding=grounding,
-            notes=[resolution.note for resolution in resolutions.values()
-                   if resolution.status == "resolved" and resolution.note],
-        )
+        with run_graph.step("synthesis") as synthesis:
+            hub_result = await self._finish(
+                user_request,
+                results=results,
+                routes=routes,
+                runtime_decisions_by_task_id=runtime_decisions_by_task_id,
+                onboarding=onboarding,
+                conversation_context=conversation_context,
+                grounding=grounding,
+                notes=[resolution.note for resolution in resolutions.values()
+                       if resolution.status == "resolved" and resolution.note],
+            )
+            synthesis["status"] = hub_result.status
+        return hub_result
 
     async def _run_delegations(
         self,

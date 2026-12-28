@@ -14,6 +14,8 @@ from agent.mcp_client import (
     MCPRuntime,
 )
 
+from services import run_graph
+
 from tools.registry import (
     get_tool,
 )
@@ -380,6 +382,8 @@ class ApprovalManager:
         approval = self.store.get(approval_id)
         if approval is None:
             return {"ok": False, "error": f"Approval '{approval_id}' not found."}
+        if rejected:
+            run_graph.record("approval", tool=approval.tool, status="rejected")
         result = _durable_decision_result(approval, replayed=not rejected)
         if result is not None:
             return result
@@ -494,6 +498,8 @@ class ApprovalManager:
         refusal = await self._change_guard_refusal(approval)
         if refusal is None:
             refusal = self._machine_profile_refusal(approval)
+        run_graph.record("approval", tool=approval.tool, status="approved" if refusal is None else "refused",
+                         reason=None if refusal is None else refusal.get("error_code"))
         if refusal is not None:
             approval = self.store.mark_failed(approval_id, refusal)
             return {

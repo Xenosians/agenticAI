@@ -8,6 +8,8 @@ from mcp import (
     StdioServerParameters,
 )
 
+from services import run_graph
+
 
 PROJECT_ROOT = (
     Path(__file__)
@@ -25,6 +27,13 @@ DEFAULT_MCP_SERVER_PATH = (
 # server's tools read the connection of exactly this owner.
 OWNER_META_KEY = "janus.itsm/owner"
 SUBMISSION_META_KEY = "janus.itsm/submission-id"
+
+
+# The failure words a tool's receipt may carry; any other status text is provider data and stays out of the run graph.
+_FAILURES = frozenset({
+    "denied", "error", "conflict", "incomplete", "rate_limited", "not_found", "unsupported", "failed",
+    "outcome_unknown", "unknown",
+})
 
 
 def _unconfirmed_result(code: str) -> dict:
@@ -200,6 +209,16 @@ class MCPRuntime:
         An approved action passes the owner stored with its approval, so it runs
         with the connection of the account that proposed it.
         """
+        with run_graph.step("tool", tool=tool_name) as step:
+            result = await self._call_tool(tool_name, arguments, owner=owner, submission_id=submission_id)
+            status = result.get("status")
+            step["status"] = ("success" if result.get("ok") is True
+                              else status if isinstance(status, str) and status in _FAILURES else "error")
+            step["error_type"] = result.get("error_code")
+        return result
+
+    async def _call_tool(self, tool_name: str, arguments: dict, *, owner: str | None,
+                         submission_id: str | None) -> dict:
         if (
             self._client
             is None
