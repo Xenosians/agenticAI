@@ -108,7 +108,8 @@ The owner-scoped `model_options` command accepts `id`,
 `provider_tokens_per_minute`, `provider_requests_per_minute`,
 `admission_max_wait_seconds`, `reasoning_effort`, `thinking_mode`,
 `answer_max_tokens`, `custom_instructions`, `request_timeout_seconds`,
-`retry_attempts`, `retry_wait_seconds` and `networking_inference`.
+`retry_attempts`, `retry_wait_seconds`, `networking_inference` and
+`reference_passages`.
 
 Answer and request settings:
 
@@ -120,7 +121,7 @@ Answer and request settings:
 | `retry_attempts` | 0–3 | External connections. Only a request the provider turned away is sent again: rate limited, overloaded, server error, or the connection could not be made. A timeout is not retried, because the provider may still be working on it. |
 | `retry_wait_seconds` | 0–10 (default 1) | The wait before the first retry; each later retry waits twice as long. |
 
-The last field accepts only `dedicated_local` or `selected_model`; absence defaults
+`networking_inference` accepts only `dedicated_local` or `selected_model`; absence defaults
 to `dedicated_local`. Null clears an option, including resetting networking to
 its dedicated default. Networking mode can be changed for local/uploaded
 connections without adding external usage settings or re-entering credentials.
@@ -243,11 +244,34 @@ keep their 2,000-character windows (`window-2000.v1`), so their citations still
 reopen the same text. A request that found or was given any of its owner's
 reference passages is private and never captured for training.
 
+### Which models may read them
+
+A model Janus loads itself (`local`, `uploaded`) always may read the owner's
+passages: the text stays on this machine. Any other connection (`http`, `pi`,
+`opencode`) gets them only when its own `reference_passages` setting is `send`.
+The default is `keep_local`, also for a connection saved before the setting
+existed and for a model server at an address on this machine, which can hand a
+request on to its maker's cloud. Null clears the setting. The catalog publishes
+the choices as `reference_passage_options`.
+
+For a connection that may not receive them:
+
+- the answer step learns that passages matched and stayed here, never their text
+  or source;
+- a knowledge search's result reaches the model without its passages, and Janus
+  adds them to the answer itself; when only passages were found, no model is asked;
+- an earlier answer of the same chat that cites passages is replaced by a short
+  note, for routing too when any connection of the request may not receive them.
+  Phoenix marks such a turn with `quotes_reference_data`; the mark itself never
+  enters a prompt.
+
+A step that falls back to its local model reads them as usual.
+
 ### Cited answers
 
 A completed answer records `result.references`: one citation for each reference
-passage its model calls were actually given, in the order given, at most ten and
-without passage text. A citation has exactly `locator`, `dataset_id`, `chunk`,
+passage its model calls were given or its knowledge search returned, in that order,
+at most ten and without passage text. A citation has exactly `locator`, `dataset_id`, `chunk`,
 `sha256`, `content_sha256`, `source` and `license`. Phoenix keeps only well-formed
 citations whose locator matches their own dataset, chunk and version, and stores
 them with the chat turn so they survive a reload. Each request starts with an

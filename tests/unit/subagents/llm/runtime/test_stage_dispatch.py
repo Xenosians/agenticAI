@@ -62,6 +62,8 @@ def runtime(monkeypatch):
     monkeypatch.setattr("services.extensions.harness.harness_generate", external)
     profile_token = execution_profile.set({
         "backend": "http", "url": "https://api.groq.com/openai/v1", "model": "selected",
+        # These tests are about steps; which connection may read passages is test_reference_passage_policy.py.
+        "reference_passages": "send",
     })
     evidence_token = retrieval_evidence.set([{"content": "private reference", "trust": "untrusted_retrieval"}])
     try:

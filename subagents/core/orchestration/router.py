@@ -16,7 +16,7 @@ from services.extensions.budget import (
     estimate_messages_tokens,
     prepare_external_request,
 )
-from services.extensions.context import execution_selection, selected_profile
+from services.extensions.context import execution_selection, routing_withholds_passages, selected_profile
 from subagents.core.orchestration.candidate_selector import (
     Candidate,
     CandidateSelector,
@@ -679,6 +679,7 @@ class LLMRouter:
             quoted_conversation_messages(
                 context,
                 max_turns=24,
+                withhold_passages=routing_withholds_passages(),
             )
         )
 

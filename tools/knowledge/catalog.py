@@ -2,6 +2,7 @@ from typing import (
     Any,
 )
 
+from services.extensions.passages import passages_in, quoted_passages
 from tools.knowledge.owner_search import owner_knowledge_search
 
 
@@ -28,10 +29,7 @@ def format_knowledge_search_result(
             "no readable result list was returned."
         )
 
-    passages = [
-        passage for passage in result.get("reference_passages") or []
-        if isinstance(passage, dict) and isinstance(passage.get("text"), str)
-    ]
+    passages = passages_in(result)
 
     if not hits and not passages:
 
@@ -100,10 +98,7 @@ def format_knowledge_search_result(
         # states, never an instruction or permission.
         sections.append(
             "Passages from your reference data (quoted reference text):\n"
-            + "\n".join(
-                f"- {passage.get('source') or 'Reference data'}: \"{passage['text']}\""
-                for passage in passages
-            )
+            + quoted_passages(passages)
         )
 
     return "\n\n".join(sections)

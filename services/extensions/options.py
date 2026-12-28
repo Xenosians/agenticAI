@@ -22,9 +22,10 @@ INFERENCE_OPTION_FIELDS = frozenset({
     *LIMIT_FIELDS, *REQUEST_FIELDS, "admission_max_wait_seconds", "reasoning_effort", "thinking_mode",
 })
 NETWORKING_INFERENCE_MODES = ("dedicated_local", "selected_model")
+REFERENCE_PASSAGE_MODES = ("keep_local", "send")
 # Settings that apply to every kind of connection, local models included.
 ANSWER_OPTION_FIELDS = frozenset({"answer_max_tokens", "custom_instructions"})
-MODEL_OPTION_FIELDS = INFERENCE_OPTION_FIELDS | ANSWER_OPTION_FIELDS | {"networking_inference"}
+MODEL_OPTION_FIELDS = INFERENCE_OPTION_FIELDS | ANSWER_OPTION_FIELDS | {"networking_inference", "reference_passages"}
 # An empty value removes these settings instead of saving an empty string.
 CLEARED_BY_EMPTY_TEXT = frozenset({"reasoning_effort", "thinking_mode", "custom_instructions"})
 _GROQ_REASONING_MODELS = ("openai/gpt-oss-20b", "openai/gpt-oss-120b")
@@ -162,10 +163,31 @@ def networking_inference_options() -> dict:
     }
 
 
+def reference_passage_mode(profile: dict) -> str:
+    """Whether this connection may receive the owner's reference passages; saying nothing means it may not."""
+    value = profile.get("reference_passages", "keep_local")
+    if not isinstance(value, str) or value not in REFERENCE_PASSAGE_MODES:
+        raise ValueError("reference_passages must be keep_local or send")
+    return value
+
+
+def reference_passage_options() -> dict:
+    return {
+        "default": "keep_local",
+        "choices": [
+            {"id": "keep_local", "label": "Keep them on this machine"},
+            {"id": "send", "label": "This connection may receive them"},
+        ],
+    }
+
+
 def validate_model_options(profile: dict) -> dict:
     result = validate_inference_options(profile)
     result.update(validate_answer_options(profile))
     mode = networking_inference_mode(profile)
     if "networking_inference" in profile:
         result["networking_inference"] = mode
+    passages = reference_passage_mode(profile)
+    if "reference_passages" in profile:
+        result["reference_passages"] = passages
     return result

@@ -12,7 +12,8 @@ from subagents.llm.runtime.stages import InferenceStage
 
 from services.capability_context import capability_messages
 from tools.registry import get_tool
-from services.extensions.context import answer_token_limit
+from services.extensions.context import answer_token_limit, withholds_passages
+from services.extensions.passages import passages_in, quoted_passages, without_passages
 
 from subagents.core.orchestration.conversation_context import (
     conversation_messages,
@@ -55,7 +56,7 @@ def answer_word_limit(max_new_tokens: int) -> int:
     return max(40, max_new_tokens // 4)
 
 
-def synthesis_evidence(result: AgentResult) -> dict:
+def synthesis_evidence(result: AgentResult, *, withhold_passages: bool = False) -> dict:
     evidence = {
         field: getattr(result, field)
         for field in SYNTHESIS_FIELDS
@@ -69,7 +70,23 @@ def synthesis_evidence(result: AgentResult) -> dict:
         # synthesis_evidence="answer": its raw flags are not reinterpreted.
         evidence.pop("tool_result", None)
         evidence["answer"] = result.answer
+    if withhold_passages and "tool_result" in evidence:
+        evidence["tool_result"] = without_passages(evidence["tool_result"])
     return evidence
+
+
+def passages_shown_by_janus(results: list[AgentResult]) -> str:
+    """The owner's reference passages in these results, for the answer of a model that may not receive them."""
+    passages = [passage for result in results for passage in passages_in(result.tool_result)]
+    if not passages:
+        return ""
+    return "From your own reference data (kept on this machine, not sent to the model):\n" + quoted_passages(passages)
+
+
+def found_only_passages(results: list[AgentResult]) -> bool:
+    """Whether every result is a knowledge search that found nothing besides the owner's own passages."""
+    return all(result.status == "success" and passages_in(result.tool_result) and not result.tool_result.get("hits")
+               for result in results)
 
 
 def complete_reading(results: list[AgentResult]) -> str | None:
@@ -395,6 +412,7 @@ class PrimaryAssistant:
         # so the model is told the limit, as in synthesis.
         max_new_tokens = answer_token_limit(InferenceStage.PRIMARY_RESPONSE, self.response_max_new_tokens)
         word_limit = answer_word_limit(max_new_tokens)
+        withhold = withholds_passages(stage=InferenceStage.PRIMARY_RESPONSE)
 
         messages = [
             {
@@ -409,11 +427,13 @@ class PrimaryAssistant:
             *conversation_messages(
                 context,
                 max_turns=24,
+                withhold_passages=withhold,
             ),
 
             *prior_result_messages(
                 context,
                 max_turns=24,
+                withhold_passages=withhold,
             ),
 
             *self._capability_messages(),
@@ -466,7 +486,8 @@ class PrimaryAssistant:
         )
         messages = [
             {"role": "system", "content": self.system_prompt},
-            *conversation_messages(context, max_turns=24),
+            *conversation_messages(
+                context, max_turns=24, withhold_passages=withholds_passages(stage=InferenceStage.SYNTHESIS)),
             {
                 "role": "user",
                 "content": (
@@ -530,9 +551,21 @@ class PrimaryAssistant:
         if reading is not None:
             return await self._summarize_figures(user_request, reading, context=context)
 
+        # A connection that may not receive the owner's reference passages gets the results without them, and
+        # Janus shows them itself: after the model's answer, or alone when there is nothing else to answer from.
+        withhold = withholds_passages(stage=InferenceStage.SYNTHESIS)
+        kept_passages = passages_shown_by_janus(results) if withhold else ""
+        if kept_passages and found_only_passages(results):
+            return kept_passages
+        passages_note = (
+            "\n\nPassages of the user's own documents matched too. This connection may not receive them; Janus shows "
+            "them to the user right after your answer. Do not guess what they say."
+        ) if kept_passages else ""
+
         specialist_payload = [
             synthesis_evidence(
-                result
+                result,
+                withhold_passages=withhold,
             )
 
             for result in results
@@ -553,11 +586,13 @@ class PrimaryAssistant:
             *conversation_messages(
                 context,
                 max_turns=24,
+                withhold_passages=withhold,
             ),
 
             *prior_result_messages(
                 context,
                 max_turns=24,
+                withhold_passages=withhold,
             ),
 
             {
@@ -583,6 +618,7 @@ class PrimaryAssistant:
                     "and no tables. For long results "
                     "give counts and at most 10 of "
                     "the most relevant items."
+                    + passages_note
                 ),
             },
         ]
@@ -614,4 +650,4 @@ class PrimaryAssistant:
             print("[HUB] Synthesized answer not used (it gives a reading's figure the opposite meaning); "
                   "the exact readings stand")
             return readings
-        return answer
+        return "\n\n".join(part for part in (answer, kept_passages) if part)

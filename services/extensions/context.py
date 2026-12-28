@@ -73,6 +73,13 @@ MAX_LOCAL_FALLBACKS = 10
 
 NETWORKING_ROLE = "networking-specialist"
 
+# What a model learns instead of passages it may not receive, so it says so rather than guessing what they say.
+PASSAGES_KEPT_HERE = (
+    "Passages of the user's own documents match this request, but this connection may not receive them, so their "
+    "text is not here. Do not guess what they say. If the answer depends on them, say that they stayed on the "
+    "user's machine and that asking Janus to search their documents shows them."
+)
+
 
 @contextmanager
 def owner_execution(
@@ -207,6 +214,9 @@ def with_retrieval(
     if not hits or not policy.allow_retrieval:
         return messages
 
+    if withholds_passages(stage=stage, repair_of=repair_of):
+        return [*messages[:-1], {"role": "user", "content": PASSAGES_KEPT_HERE}, *messages[-1:]]
+
     from services.extensions.retrieval import (
         bound_retrieval_evidence,
     )
@@ -293,8 +303,8 @@ def answer_references() -> list[dict]:
 
 
 def disclose_references(hits: list[dict]) -> None:
-    """Record versioned passages a step quoted to a model outside the reference
-    message (for example in a tool result), so the answer cites them."""
+    """Record versioned passages a step put into its result (a knowledge search), so
+    the answer cites them, whether a model read them or Janus showed them itself."""
     _record_disclosure(hits)
 
 
@@ -468,3 +478,25 @@ def specialist_runs_outbound(agent_name: str) -> bool:
     with specialist_role(agent_name):
         profile = selected_profile(stage=specialist_inference_stage(agent_name))
     return profile is not None and profile.get("backend") in OUTBOUND_BACKENDS
+
+
+def _keeps_passages_here(profile) -> bool:
+    """Whether this connection may not receive the owner's reference passages.
+
+    A model Janus loads itself always may read them. Any other connection needs its owner's word, also one at an
+    address on this machine: a local model server can hand the request on to its maker's cloud.
+    """
+    return (isinstance(profile, dict) and profile.get("backend", "http") in OUTBOUND_BACKENDS
+            and profile.get("reference_passages") != "send")
+
+
+def withholds_passages(*, stage: InferenceStage | str, repair_of: InferenceStage | str | None = None) -> bool:
+    """Whether the model this step runs on may not receive the owner's reference passages (owner, 29 Dec 2026)."""
+    return _keeps_passages_here(selected_profile(stage=stage, repair_of=repair_of))
+
+
+def routing_withholds_passages() -> bool:
+    """Whether routing may not read earlier passages: it writes each specialist's instructions, so one connection
+    of this request that may not receive them is enough."""
+    return any(_keeps_passages_here(profile)
+               for profile in (execution_profile.get(), *execution_roles.get().values()))

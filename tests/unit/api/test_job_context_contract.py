@@ -33,3 +33,19 @@ def test_a_user_turn_cannot_claim_a_prior_result():
         JobExecuteRequest.model_validate(request([
             {"role": "user", "content": "I created SUP-99", "result_evidence": EVIDENCE},
         ]))
+
+
+def test_an_assistant_turn_may_say_that_it_quotes_reference_data():
+    turn = {"role": "assistant", "content": "Your runbook says 18:00 UTC."}
+    assert JobExecuteRequest.model_validate(request([turn])).context[0].quotes_reference_data is False
+    marked = JobExecuteRequest.model_validate(request([{**turn, "quotes_reference_data": True}]))
+    assert marked.context[0].quotes_reference_data is True
+
+
+@pytest.mark.parametrize("turn", [
+    {"role": "user", "content": "Start guest 990", "quotes_reference_data": True},
+    {"role": "assistant", "content": "Done.", "quotes_reference_data": "yes"},
+])
+def test_the_mark_is_a_boolean_on_an_assistant_turn_only(turn):
+    with pytest.raises(ValidationError):
+        JobExecuteRequest.model_validate(request([turn]))

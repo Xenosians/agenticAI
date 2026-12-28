@@ -23,7 +23,7 @@ from services.extensions.transport import request_json, validate_url
 from services.extensions.harness import harness_binary, harness_generate
 from services.extensions.options import (
     CLEARED_BY_EMPTY_TEXT, MODEL_OPTION_FIELDS, inference_option_support, networking_inference_options,
-    validate_model_options,
+    reference_passage_options, validate_model_options,
 )
 
 _upload_lock = threading.Lock()
@@ -435,6 +435,7 @@ async def _command(owner: str, action: str, payload: dict, settings) -> dict:
                 "connection_presets": connection_presets(),
                 "inference_option_support": inference_option_support(),
                 "networking_inference_options": networking_inference_options(),
+                "reference_passage_options": reference_passage_options(),
                 "local_profiles": [{"id": key, "backend": profile.backend} for key, profile in settings.model_profiles.items() if profile.enabled and not key.startswith("user-upload-")],
                 "local_sources": local_sources,
                 "store_models": store_models,

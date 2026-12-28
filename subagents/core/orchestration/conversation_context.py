@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from services.extensions.passages import passages_in, without_passages
 from services.result_redaction import redact_result_value
 
 
@@ -15,6 +16,12 @@ _MAX_RESULT_ITEMS_PER_JOB = 4
 _MAX_RESULT_ITEM_BYTES = 4_096
 _MAX_RESULT_EVIDENCE_BYTES = 20_000
 _MAX_PRIOR_RESULT_CONTEXT_BYTES = 24_000
+
+# Stands in for an earlier answer that quotes the owner's reference passages, for a model that may not receive them.
+WITHHELD_ANSWER = (
+    "(This earlier answer quotes the user's own reference data. It stayed on their machine, because this connection "
+    "may not receive it.)"
+)
 
 
 def normalize_conversation_context(
@@ -70,31 +77,64 @@ def normalize_conversation_context(
             evidence = _normalize_result_evidence(item.get("result_evidence"))
             if evidence is not None:
                 turn["result_evidence"] = evidence
+        if role == "assistant" and _quotes_passages(item):
+            turn["quotes_reference_data"] = True
 
         normalized.append(turn)
 
     return normalized[-max_turns:]
 
 
+def _quotes_passages(item: dict[str, Any]) -> bool:
+    """Whether an earlier answer was written with the owner's reference passages: Phoenix marks it from the
+    answer's saved citations, and a knowledge search's own result shows it."""
+    evidence = item.get("result_evidence")
+    results = evidence.get("results") if isinstance(evidence, dict) else None
+    return item.get("quotes_reference_data") is True or any(
+        passages_in(result.get("tool_result"))
+        for result in (results if isinstance(results, list) else []) if isinstance(result, dict)
+    )
+
+
+def _prompt_turn(turn: dict[str, Any], *, withhold_passages: bool) -> dict[str, Any]:
+    """A normalized turn as a model sees it: never the mark, and without the passages when they are withheld."""
+    shown = {key: value for key, value in turn.items() if key != "quotes_reference_data"}
+    if withhold_passages:
+        if turn.get("quotes_reference_data"):
+            shown["content"] = WITHHELD_ANSWER
+        if "result_evidence" in shown:
+            evidence = shown["result_evidence"]
+            shown["result_evidence"] = {**evidence, "results": [
+                {**item, "tool_result": without_passages(item["tool_result"])} if "tool_result" in item else item
+                for item in evidence["results"]
+            ]}
+    return shown
+
+
 def conversation_messages(
     value: Any,
     *,
     max_turns: int = 24,
+    withhold_passages: bool = False,
 ) -> list[dict[str, str]]:
-    return normalize_conversation_context(
+    """The earlier turns as chat messages; with ``withhold_passages``, for a model that may not receive the
+    owner's reference passages."""
+    return [_prompt_turn(turn, withhold_passages=withhold_passages) for turn in normalize_conversation_context(
         value,
         max_turns=max_turns,
         include_result_evidence=False,
-    )
+    )]
 
 
 def prior_result_messages(
     value: Any,
     *,
     max_turns: int = 24,
+    withhold_passages: bool = False,
 ) -> list[dict[str, str]]:
     """Return a bounded, separate prompt message with persisted prior results."""
-    turns = normalize_conversation_context(value, max_turns=max_turns)
+    turns = [_prompt_turn(turn, withhold_passages=withhold_passages)
+             for turn in normalize_conversation_context(value, max_turns=max_turns)]
     records = [
         turn["result_evidence"]
         for turn in turns
@@ -279,6 +319,7 @@ def quoted_conversation_messages(
     value: Any,
     *,
     max_turns: int = 24,
+    withhold_passages: bool = False,
 ) -> list[dict[str, str]]:
     """Prior turns for a structured-output stage, each quoted as user evidence.
 
@@ -290,7 +331,8 @@ def quoted_conversation_messages(
     return [
         {
             "role": "user",
-            "content": QUOTED_TURN_HEADER + "\n" + json.dumps(turn, ensure_ascii=False),
+            "content": QUOTED_TURN_HEADER + "\n" + json.dumps(
+                _prompt_turn(turn, withhold_passages=withhold_passages), ensure_ascii=False),
         }
         for turn in normalize_conversation_context(
             value,

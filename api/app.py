@@ -30,6 +30,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     StrictInt,
     model_validator,
 )
@@ -147,10 +148,16 @@ class ConversationTurn(
     # It is evidence for the primary answer only, never tool authority.
     result_evidence: dict[str, Any] | None = None
 
+    # Phoenix sets this on an earlier answer that cites the owner's reference
+    # passages, so a model that may not receive them does not get it back.
+    quotes_reference_data: StrictBool = False
+
     @model_validator(mode="after")
     def result_evidence_is_assistant_only(self):
         if self.role == "user" and "result_evidence" in self.model_fields_set:
             raise ValueError("Prior result evidence is only valid on assistant context turns.")
+        if self.role == "user" and "quotes_reference_data" in self.model_fields_set:
+            raise ValueError("Only an assistant context turn can quote reference data.")
         return self
 
 
