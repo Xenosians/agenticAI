@@ -418,15 +418,27 @@ class EntrypointTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=OUT) as directory:
             root = Path(directory)
             curl = root / "curl"
-            curl.write_text('#!/usr/bin/env python3\nimport os,sys\na=sys.argv; open(a[a.index("--output")+1],"w").write(os.environ["FIXTURE_BODY"]); print(os.environ["FIXTURE_STATUS"],end="")\n')
+            # Like Phoenix, the stand-in answers only the public host name (HostAllowlist). The probe once asked for
+            # 127.0.0.1, so no real backend container ever became healthy (found on the first run, 29 Dec 2026).
+            curl.write_text('#!/usr/bin/env python3\nimport os,sys\na=sys.argv; '
+                            'known=[v for v in a if v.lower().startswith("host:")]==["Host: itsm.example.test"]; '
+                            'open(a[a.index("--output")+1],"w").write(os.environ["FIXTURE_BODY"]); '
+                            'print(os.environ["FIXTURE_STATUS"] if known else "421",end="")\n')
             curl.chmod(0o755)
             for status, body, expected in (("200", '{"status":"ok","service":"itsm_backend"}', 0),
                                            ("301", '{"status":"ok","service":"itsm_backend"}', 1),
                                            ("200", '{"status":"ok","service":"other"}', 1), ("200", '{}', 1)):
                 result = subprocess.run(["sh", str(BACKEND / "docker/healthcheck.sh")], capture_output=True,
                                         env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"],
+                                                 PHX_PUBLIC_URL="https://itsm.example.test:8443",
                                                  FIXTURE_BODY=body, FIXTURE_STATUS=status))
                 self.assertEqual(result.returncode == 0, expected == 0)
+
+    def test_backend_release_runs_in_utf8(self):
+        """Without a UTF-8 locale the Erlang VM treats file names and console text as latin1 (seen in the first
+        container run, 29 Dec 2026). C.UTF-8 is part of the Debian base image."""
+        runtime = (BACKEND / "Dockerfile").read_text().split(" AS runtime", 1)[1]
+        self.assertRegex(runtime, r"(?m)^ENV (?:.*\\\n)*.*\bLANG=C\.UTF-8\b")
 
     def test_backend_entrypoint_does_not_accept_arbitrary_release_commands(self):
         result = subprocess.run(["sh", str(BACKEND / "docker/entrypoint.sh"), "eval", "untrusted"], capture_output=True)
