@@ -111,6 +111,8 @@ def test_typed_tool_result_preserves_reconciliation_state():
 
 @pytest.mark.parametrize("status, body, expected_status, code", [
     (404, {"error": "recipient_not_found"}, "denied", "recipient_not_found"),
+    # An installation without outgoing mail (29 Dec 2026): nothing was queued, and it says why.
+    (404, {"error": "mail_not_configured"}, "error", "not_configured"),
     (404, None, "error", "endpoint_unavailable"),
     (422, {"error": "invalid_request", "field": "message"}, "denied", "invalid_arguments"),
     (409, {"error": "dedupe_conflict"}, "denied", "dedupe_conflict"),

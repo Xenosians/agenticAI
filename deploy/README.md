@@ -227,6 +227,21 @@ starts backend and frontend, then the AI (`agentic`), and waits for each health 
 before the next step. It never builds or pulls images. `stop` keeps every data
 directory. Add `--dry-run` to print the steps without running them.
 
+### The first account
+
+Sign-up is closed in production. Once the stack is up, this prints a single-use
+link that sets the password of a new account:
+
+```sh
+docker compose --env-file /absolute/path/deployment.private.env -f deploy/compose.yaml \
+  exec backend janus-backend account you@example.com
+```
+
+An address listed in `AUTH_ADMIN_EMAILS` becomes an administrator. For an
+existing account the link sets a new password, which is also the way back in on a
+stack without outgoing mail. Whoever opens the link controls the account, so give
+it to that person alone.
+
 ### Reaching it from other machines
 
 The stack does not depend on how users reach it. Choose one; nothing in the
@@ -277,9 +292,10 @@ prints only its reason codes.
 
 The backend remains a production release with secure cookies, the exact public
 origin/CORS policy and HTTPS forwarding. `MAILER_MODE=local` remains prohibited
-by production configuration. Provide the configured real mail transport rather
-than weakening those checks. That production mode also leaves development-only
-lab mail routing disabled. Provider acceptance/inbox delivery require their own
+by production configuration. Configure a real mail provider, or set
+`MAILER_MODE=none` on an installation without one: it then sends and queues no
+mail, and a forgotten password needs the operator. Production also leaves
+development-only lab mail routing disabled. Provider acceptance/inbox delivery require their own
 correlated acceptance evidence.
 
 Single-host releases use `RELEASE_DISTRIBUTION=none`; automatic Erlang node

@@ -115,6 +115,9 @@ class UserNotificationService:
                           outbox_id=outbox_id, reconciliation_required=True, retry_safe=False)
         if code == 404 and body.get("error") == "recipient_not_found":
             return result(False, "denied", "recipient_not_found", "No registered application user has that email address.")
+        if code == 404 and body.get("error") == "mail_not_configured":
+            return result(False, "error", "not_configured",
+                          "This installation sends no email, so nothing was queued. An operator can set up outgoing mail.")
         if code == 404:
             return result(False, "error", "endpoint_unavailable",
                           "The backend does not offer the notification endpoint; nothing was queued.")

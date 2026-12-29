@@ -440,6 +440,23 @@ class EntrypointTests(unittest.TestCase):
         runtime = (BACKEND / "Dockerfile").read_text().split(" AS runtime", 1)[1]
         self.assertRegex(runtime, r"(?m)^ENV (?:.*\\\n)*.*\bLANG=C\.UTF-8\b")
 
+    def test_backend_account_command_takes_one_address_and_passes_it_as_data(self):
+        """The first account, and access on a stack without mail. An address must never be read as code."""
+        script = BACKEND / "docker/entrypoint.sh"
+        for arguments in (["account"], ["account", "one@example.test", "two@example.test"]):
+            with self.subTest(arguments=arguments):
+                result = subprocess.run(["sh", str(script), *arguments], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 64)
+                self.assertIn("account <e-mail address>", result.stderr)
+        with tempfile.TemporaryDirectory(dir=OUT) as directory:
+            release, copy = Path(directory) / "release", Path(directory) / "entrypoint.sh"
+            release.write_text('#!/bin/sh\nprintf "%s\\n" "$@" "$JANUS_ACCOUNT_EMAIL"\n')
+            release.chmod(0o755)
+            copy.write_text(script.read_text().replace("/app/bin/itsm_backend", str(release)))
+            address = "first'); System.halt(0) #@example.test"
+            result = subprocess.run(["sh", str(copy), "account", address], capture_output=True, text=True)
+            self.assertEqual(result.stdout.splitlines(), ["eval", "ItsmBackend.Release.account_link()", address])
+
     def test_backend_entrypoint_does_not_accept_arbitrary_release_commands(self):
         result = subprocess.run(["sh", str(BACKEND / "docker/entrypoint.sh"), "eval", "untrusted"], capture_output=True)
         self.assertEqual(result.returncode, 64)
