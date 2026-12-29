@@ -10,6 +10,8 @@ from config import (
     get_settings,
 )
 
+from services.extensions.diagnostics import system_reason
+
 
 MAX_TIMEOUT_SECONDS = 30
 MAX_TRUSTED_TIMEOUT_SECONDS = 120
@@ -117,7 +119,7 @@ def resolve_cwd(
 
     if not root.is_dir():
         raise ValueError(
-            f"Workspace root does not exist: {root}"
+            "The workspace root does not exist."
         )
 
     if (
@@ -155,7 +157,7 @@ def resolve_cwd(
     if not candidate.is_dir():
         raise ValueError(
             "Working directory does not exist: "
-            f"{candidate}"
+            f"{cwd}"
         )
 
     return candidate
@@ -583,7 +585,7 @@ def _execute_validated_process(
             "status": "error",
             "error": (
                 "Process launch failed: "
-                f"{exc}"
+                f"{system_reason(exc)}"
             ),
         }
 

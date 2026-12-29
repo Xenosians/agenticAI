@@ -19,6 +19,7 @@ from .base import (
 
 from .ldap import (
     LdapDirectoryService,
+    directory_failure,
 )
 
 from .mock import (
@@ -633,10 +634,7 @@ class LdapAccountLifecycleService(
 
                     enabled=None,
 
-                    error=(
-                        "Active Directory account lifecycle "
-                        f"operation failed: {exc}"
-                    ),
+                    error=directory_failure("Active Directory account lifecycle operation failed", exc),
                 )
             )
 

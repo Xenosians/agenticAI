@@ -24,6 +24,7 @@ import threading
 import time
 from typing import Any
 
+from services.extensions.diagnostics import PublicError
 from services.extensions.transform import MAX_SOURCE_BYTES, SOURCE_PATTERN, worker_environment
 from services.sensitive_fields import CREDENTIAL_VALUE_FIELD_NAMES, is_credential_value_field
 
@@ -66,7 +67,7 @@ ERROR_MESSAGES = {
 }
 
 
-class LuaAdapterError(ValueError):
+class LuaAdapterError(PublicError):
     """Content-free diagnostic; raw Lua errors and payloads stay out of logs."""
 
     def __init__(self, code: str):

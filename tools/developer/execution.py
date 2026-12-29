@@ -12,6 +12,8 @@ from typing import (
     Protocol,
 )
 
+from services.extensions.diagnostics import system_reason
+
 from services.process_runner import (
     MAX_TRUSTED_TIMEOUT_SECONDS,
     run_trusted_process,
@@ -281,14 +283,18 @@ def _resolve_project_directory(
             / requested
         ).resolve()
 
-    except (
-        ValueError,
-        OSError,
-    ) as exc:
+    except ValueError as exc:
         return (
             None,
             None,
             str(exc),
+        )
+
+    except OSError as exc:
+        return (
+            None,
+            None,
+            f"The project folder could not be opened: {system_reason(exc)}",
         )
 
     if (

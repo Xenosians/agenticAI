@@ -82,3 +82,15 @@ registered application user through the backend's durable mail outbox.
 - Redaction is best effort for common secret forms (assignments such as
   `password=...`, bearer tokens, credentials in URLs); it is not a complete
   secret scanner.
+
+## A result that could not be saved
+
+The backend checks every result the AI sends. If it refuses one (HTTP 413 or 422):
+
+- The chat says that the result could not be saved, and the job ends with an unknown outcome.
+- The AI log has a line `[OUTBOX] Completion refused for good` with the job and the backend's reason.
+- The result is not sent again. It stays in `completion_outbox.sqlite3` for 30 days, so the fault can be found, and is
+  removed when the AI starts after that.
+
+This is a fault in Janus, not in the request. A change may already have been made, so check the system it was about before
+asking again.

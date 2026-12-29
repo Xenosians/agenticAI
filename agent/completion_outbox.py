@@ -30,7 +30,12 @@ class CompletionOutbox:
 
     Once a completion payload is persisted for a job attempt,
     that payload is immutable.
+
+    A completion Phoenix can never accept is kept as refused: it is not
+    sent again, and it is removed after REFUSED_KEPT_DAYS.
     """
+
+    REFUSED_KEPT_DAYS = 30
 
     def __init__(
         self,
@@ -66,6 +71,12 @@ class CompletionOutbox:
                 )
                 """
             )
+            columns = {row["name"] for row in connection.execute("PRAGMA table_info(completion_outbox)")}
+            if "refused_at" not in columns:
+                connection.execute("ALTER TABLE completion_outbox ADD COLUMN refused_at TEXT")
+            # A refused completion still holds the answer of its chat, so it is not kept for ever.
+            connection.execute("DELETE FROM completion_outbox WHERE refused_at < datetime('now', ?)",
+                               (f"-{self.REFUSED_KEPT_DAYS} days",))
 
     # ============================================================
     # Persist completion
@@ -162,6 +173,7 @@ class CompletionOutbox:
                     last_error,
                     created_at
                 FROM completion_outbox
+                WHERE refused_at IS NULL
                 ORDER BY created_at ASC
                 LIMIT ?
                 """,
@@ -201,6 +213,19 @@ class CompletionOutbox:
                 ),
             )
 
+    def mark_refused(self, job_id: str, attempt: int, error: str) -> None:
+        """Phoenix will never accept this completion: keep it for diagnosis and stop sending it."""
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE completion_outbox SET delivery_attempts = delivery_attempts + 1, last_error = ?, "
+                "refused_at = CURRENT_TIMESTAMP WHERE job_id = ? AND attempt = ?", (error, job_id, attempt))
+
+    def list_refused(self) -> list[OutboxEntry]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM completion_outbox WHERE refused_at IS NOT NULL ORDER BY refused_at").fetchall()
+        return [self._row_to_entry(row) for row in rows]
+
     def delete(
         self,
         job_id: str,
@@ -224,11 +249,13 @@ class CompletionOutbox:
     # ============================================================
 
     def count(self) -> int:
+        """Completions still waiting for Phoenix."""
         with self._connect() as connection:
             row = connection.execute(
                 """
                 SELECT COUNT(*) AS count
                 FROM completion_outbox
+                WHERE refused_at IS NULL
                 """
             ).fetchone()
 
@@ -285,9 +312,8 @@ class CompletionOutbox:
     def _decode_payload(
         payload: str,
     ) -> dict[str, Any]:
-        decoded = json.loads(
-            payload
-        )
+        # JSON has no NaN or infinity, and the HTTP client refuses them on every try: such a reading is "no value".
+        decoded = json.loads(payload, parse_constant=lambda name: None)
 
         if not isinstance(
             decoded,

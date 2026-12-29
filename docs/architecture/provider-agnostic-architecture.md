@@ -47,6 +47,7 @@ To add a provider, extend these. Do not add a second registry, queue or model ma
 | Passages of datasets stay here by default | `tests/unit/services/test_reference_passage_policy.py` |
 | Slang, Indonesian and "it" become registered tools and checked values | `tests/unit/subagents/core/orchestration/test_everyday_words.py` |
 | A step moves to a local model only when the operator allows it | `tests/unit/subagents/llm/runtime/test_local_fallback.py` |
+| A failure has the same name on every kind of connection, and an unfinished answer is refused | `tests/unit/services/test_provider_failures.py` |
 
 Without a local model, a Proxmox setting or a graphics card, the whole stack was also run in containers on
 29 December 2026: start, sign-in, and a message answered with the request to connect a model. A real answer from a hosted
@@ -58,8 +59,7 @@ Most important first:
 
 1. No check of free memory before a local model loads.
 2. A specialist set to its local model still hands its result to the main connection for the answer.
-3. Server errors of OpenAI-compatible providers are not recognised, so they are not retried.
-4. A connection cannot be switched off without deleting or deselecting it, and its health is not stored.
-5. Everyday words are measured on one Claude connection only. Local models do not get the new reading step.
-6. With local models, four specialists still name fixed model profiles, which then all have to exist.
-7. The AI service runs on Linux only.
+3. A connection cannot be switched off without deleting or deselecting it, and its health is not stored.
+4. Everyday words are measured on one Claude connection only. Local models do not get the new reading step.
+5. With local models, four specialists still name fixed model profiles, which then all have to exist.
+6. The AI service runs on Linux only.

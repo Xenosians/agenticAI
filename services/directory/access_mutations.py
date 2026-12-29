@@ -29,6 +29,7 @@ from .base import (
 
 from .ldap import (
     LdapDirectoryService,
+    directory_failure,
 )
 
 from .mock import (
@@ -960,10 +961,7 @@ class LdapAccessMutationService(
                         else None
                     ),
                     has_access=None,
-                    error=(
-                        "Active Directory access grant failed: "
-                        f"{exc}"
-                    ),
+                    error=directory_failure("Active Directory access grant failed", exc),
                 )
             )
 
@@ -1181,10 +1179,7 @@ class LdapAccessMutationService(
                         else None
                     ),
                     has_access=None,
-                    error=(
-                        "Active Directory access revoke failed: "
-                        f"{exc}"
-                    ),
+                    error=directory_failure("Active Directory access revoke failed", exc),
                 )
             )
 

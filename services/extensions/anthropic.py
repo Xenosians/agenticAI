@@ -28,6 +28,7 @@ import httpx
 
 from services.extensions.diagnostics import (
     ExternalProviderError,
+    PublicError,
     classify_external_failure,
     sanitize_diagnostic,
 )
@@ -92,7 +93,7 @@ def uses_messages_api(profile: dict) -> bool:
     declared = profile.get("api_format")
     if declared is not None:
         if declared not in {API_FORMAT, "openai"}:
-            raise ValueError("api_format must be anthropic or openai")
+            raise PublicError("api_format must be anthropic or openai")
         return declared == API_FORMAT
     return is_anthropic_url(str(profile.get("url", "")))
 
@@ -115,9 +116,9 @@ def request_timeout() -> float:
     try:
         resolved = float(value)
     except ValueError:
-        raise ValueError("ANTHROPIC_TIMEOUT_SECONDS must be a number") from None
+        raise PublicError("ANTHROPIC_TIMEOUT_SECONDS must be a number") from None
     if not 5.0 <= resolved <= 600.0:
-        raise ValueError("ANTHROPIC_TIMEOUT_SECONDS must be between 5 and 600")
+        raise PublicError("ANTHROPIC_TIMEOUT_SECONDS must be between 5 and 600")
     return resolved
 
 
@@ -127,7 +128,7 @@ def thinking_mode(profile: dict) -> str | None:
     if value is None or value == "":
         return None
     if value not in THINKING_MODES:
-        raise ValueError("thinking_mode must be adaptive or disabled")
+        raise PublicError("thinking_mode must be adaptive or disabled")
     return value
 
 
@@ -138,9 +139,9 @@ def thinking_allowance() -> int:
     try:
         resolved = int(value)
     except ValueError:
-        raise ValueError("ANTHROPIC_THINKING_TOKEN_ALLOWANCE must be an integer") from None
+        raise PublicError("ANTHROPIC_THINKING_TOKEN_ALLOWANCE must be an integer") from None
     if not 0 <= resolved <= 64_000:
-        raise ValueError("ANTHROPIC_THINKING_TOKEN_ALLOWANCE must be between 0 and 64000")
+        raise PublicError("ANTHROPIC_THINKING_TOKEN_ALLOWANCE must be between 0 and 64000")
     return resolved
 
 
@@ -244,7 +245,7 @@ async def request_plan(profile: dict, effort: str | None) -> RequestPlan:
         _supported(capabilities, "effort") is False
         or _supported(capabilities, "effort", effort) is False
     ):
-        raise ValueError("The selected Anthropic model does not support this effort level")
+        raise PublicError("The selected Anthropic model does not support this effort level")
     if _supported(capabilities, "thinking") is False:
         return RequestPlan(None, 0, limit)
     if _supported(capabilities, "thinking", "types", "disabled"):
@@ -280,13 +281,13 @@ def split_system(messages: list[dict]) -> tuple[str, list[dict]]:
         role = message.get("role")
         content = message.get("content")
         if not isinstance(content, str):
-            raise ValueError("Messages API content must be text")
+            raise PublicError("Messages API content must be text")
         if role == "system":
             if content.strip():
                 system_parts.append(content)
             continue
         if role not in {"user", "assistant"}:
-            raise ValueError("Unsupported message role for the Messages API")
+            raise PublicError("Unsupported message role for the Messages API")
         if not content.strip():
             continue
         if turns and turns[-1]["role"] == role:
@@ -296,7 +297,7 @@ def split_system(messages: list[dict]) -> tuple[str, list[dict]]:
     if not turns or turns[0]["role"] != "user":
         turns.insert(0, {"role": "user", "content": "Continue with the task described in the system instructions."})
     if turns[-1]["role"] != "user":
-        raise ValueError("The newest Messages API turn must come from the user")
+        raise PublicError("The newest Messages API turn must come from the user")
     return "\n\n".join(system_parts), turns
 
 
@@ -340,7 +341,7 @@ async def post_messages(url: str, payload: dict, api_key: str, *, timeout: float
                     diagnostic = sanitize_diagnostic(
                         content.decode("utf-8", errors="replace"), secrets=[api_key],
                     )
-                    category = classify_messages_failure(diagnostic, response.status_code)
+                    category = classify_external_failure(diagnostic, status_code=response.status_code)
                     print(
                         "[PROVIDER] Request rejected provider=anthropic "
                         f"status={response.status_code} category={category} "
@@ -392,7 +393,7 @@ async def _assemble_stream(response, on_text) -> dict:
         kind = event.get("type")
         if kind == "error":
             error = event.get("error") if isinstance(event.get("error"), dict) else {}
-            raise ExternalProviderError(classify_messages_failure(json.dumps(error), 0))
+            raise ExternalProviderError(classify_external_failure(json.dumps(error)))
         if kind == "message_start" and isinstance(event.get("message"), dict):
             usage = event["message"].get("usage")
             if isinstance(usage, dict):
@@ -423,32 +424,6 @@ async def _assemble_stream(response, on_text) -> dict:
             break
     message["content"] = [blocks[index] for index in sorted(blocks, key=lambda value: (value is None, value))]
     return message
-
-
-def classify_messages_failure(diagnostic: str, status_code: int) -> str:
-    """Map documented Messages API errors to stable public categories."""
-    lowered = diagnostic.lower()
-    if status_code == 401 or "authentication_error" in lowered:
-        return "provider_authentication_failed"
-    if status_code == 402 or "billing_error" in lowered or "credit balance" in lowered:
-        return "provider_billing_required"
-    if status_code == 403 or "permission_error" in lowered:
-        return "provider_permission_denied"
-    if status_code == 404 or "not_found_error" in lowered:
-        return "provider_model_unavailable"
-    if status_code == 413 or "request_too_large" in lowered:
-        return "provider_request_too_large"
-    if status_code == 429 or "rate_limit_error" in lowered:
-        return "provider_rate_limited"
-    if status_code == 529 or "overloaded_error" in lowered:
-        return "provider_overloaded"
-    if status_code == 504 or "timeout_error" in lowered:
-        return "provider_timeout"
-    if 500 <= status_code <= 599 or "api_error" in lowered:
-        return "provider_unavailable"
-    if "spend limit" in lowered or "usage limit" in lowered:
-        return "provider_billing_required"
-    return classify_external_failure(diagnostic, status_code=status_code)
 
 
 def response_text(data: dict) -> str:
@@ -520,7 +495,7 @@ async def _get_json(url: str, path: str, api_key: str, params: dict | None = Non
                         content.decode("utf-8", errors="replace"), secrets=[api_key],
                     )
                     raise ExternalProviderError(
-                        classify_messages_failure(diagnostic, response.status_code),
+                        classify_external_failure(diagnostic, status_code=response.status_code),
                         status_code=response.status_code,
                     )
     except ExternalProviderError:
@@ -541,7 +516,7 @@ async def _get_json(url: str, path: str, api_key: str, params: dict | None = Non
 async def get_model(url: str, model: str, api_key: str) -> dict:
     """GET /v1/models/{id}: proves the credential can see this model."""
     if not model or len(model) > 300:
-        raise ValueError("A model identifier is required")
+        raise PublicError("A model identifier is required")
     return await _get_json(url, "models/" + quote(model, safe=""), api_key)
 
 

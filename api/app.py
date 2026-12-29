@@ -490,10 +490,10 @@ def completion_payload(
 
 
 def failure_text(exc: Exception) -> str:
-    """Text written for the user, as written; any other exception keeps its technical form."""
-    from services.extensions.diagnostics import ExternalProviderError, HarnessFailure, LocalModelMissing
+    """The words written for the user, or one fixed sentence; execute_job logs the exception itself."""
+    from services.extensions.diagnostics import public_text
 
-    return str(exc) if isinstance(exc, (ExternalProviderError, HarnessFailure, LocalModelMissing)) else repr(exc)
+    return public_text(exc)
 
 
 def failure_payload(
@@ -1025,6 +1025,42 @@ def valid_completion_ack(
 # Phoenix completion delivery
 # ============================================================
 
+RESULT_NOT_SAVED = (
+    "The result of this request could not be saved, so Janus cannot say whether anything was changed. "
+    "Check the current state before you ask again."
+)
+
+
+def refused_for_good(status_code: int, body: Any) -> bool:
+    """Whether Phoenix can never accept this completion. It is always sent unchanged, so the answer would not change.
+
+    A 404 counts only when Phoenix itself says the job does not exist: a missing route is a deployment in progress.
+    """
+    if status_code == 404:
+        return isinstance(body, dict) and body.get("error") == "job_not_found"
+    return status_code in {413, 422}
+
+
+async def close_refused_completion(runtime, entry: OutboxEntry, status_code: int, body: Any, *, url, headers) -> None:
+    """Stop sending a refused completion and tell the chat at once, instead of when the job's lease runs out."""
+    reason = body.get("error") if isinstance(body, dict) else None
+    runtime.completion_outbox.mark_refused(entry.job_id, entry.attempt, f"HTTP {status_code}: {body!r}")
+    print(
+        "[OUTBOX] Completion refused for good "
+        f"job_id={entry.job_id} attempt={entry.attempt} status={status_code} reason={reason!r}"
+    )
+    if status_code == 404:
+        return
+    # Sent once and never kept: if this fails too, Phoenix closes the job itself when the lease runs out.
+    closing = {"contract_version": 2, "attempt": entry.attempt, "status": "outcome_unknown",
+               "selected_agent": None, "proposed_tool": None, "error": RESULT_NOT_SAVED}
+    try:
+        response = await runtime.phoenix_client.post(url, headers=headers, json=closing)
+        print(f"[OUTBOX] Closed job_id={entry.job_id} without its result status={response.status_code}")
+    except Exception as exc:
+        print(f"[OUTBOX] Could not close job_id={entry.job_id} error={type(exc).__name__}")
+
+
 async def deliver_outbox_entry(
     runtime: ApplicationRuntime,
     entry: OutboxEntry,
@@ -1174,6 +1210,10 @@ async def deliver_outbox_entry(
 
         return True
 
+    if refused_for_good(response.status_code, body):
+        await close_refused_completion(runtime, entry, response.status_code, body, url=url, headers=headers)
+        return False
+
     error = (
         f"HTTP {response.status_code}: "
         f"{body!r}"
@@ -1211,33 +1251,19 @@ async def outbox_delivery_worker(
 
     try:
         while True:
-            entries = (
-                runtime
-                .completion_outbox
-                .list_pending(
-                    limit=(
-                        runtime
-                        .settings
-                        .outbox_batch_size
+            try:
+                for entry in runtime.completion_outbox.list_pending(limit=runtime.settings.outbox_batch_size):
+                    await send_job_heartbeat(
+                        runtime,
+                        entry.job_id,
+                        entry.attempt,
+                        source="outbox_completion",
+                        heartbeat_id=f"outbox-{entry.attempt}",
                     )
-                )
-            )
-
-            for entry in entries:
-                await send_job_heartbeat(
-                    runtime,
-                    entry.job_id,
-                    entry.attempt,
-                    source="outbox_completion",
-                    heartbeat_id=(
-                        f"outbox-{entry.attempt}"
-                    ),
-                )
-
-                await deliver_outbox_entry(
-                    runtime,
-                    entry,
-                )
+                    await deliver_outbox_entry(runtime, entry)
+            except Exception as exc:
+                # A locked or full disk ends this pass, never the worker: every later job needs it.
+                print(f"[OUTBOX] Delivery pass failed error={exc!r}")
 
             try:
                 await asyncio.wait_for(

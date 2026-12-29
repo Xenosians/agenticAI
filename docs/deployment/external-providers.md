@@ -54,7 +54,12 @@ What a connection receives is listed in [privacy and secrets](../operations/priv
 
 ## When a provider fails
 
-- A request is sent again only if the provider turned it away, and only as often as the connection allows.
+- A request is sent again only if the provider turned it away, and only as often as the connection allows. Rate limits,
+  an overloaded provider and server errors (500 to 599, except 504) count as turned away. A timeout does not, because
+  the provider may still be working on the request.
+- An answer the model did not finish is refused, whatever stopped it: the length limit, a content filter or an error.
+  If the provider gives no reason for stopping, the answer counts as finished. OpenCode does not pass on reasons it
+  does not know, so those count as finished too.
 - Janus never switches to another provider. `LOCAL_MODEL_FALLBACK`, off by default, lets a step run on a local model when
   its connection cannot be reached. The opposite never happens: a failing local model sends nothing out.
 - A job keeps its state. The user sees the reason and can send the message again.
@@ -64,8 +69,6 @@ What a connection receives is listed in [privacy and secrets](../operations/priv
 | | Anthropic format | OpenAI-compatible |
 |---|---|---|
 | Answer appears while it is written | Yes | No |
-| Server errors (500 to 599) | Count as unavailable, so they can be retried | Not recognised as such, so they are not retried |
-| An answer cut off by a content filter | Refused | Accepted as complete |
 | Guaranteed JSON for the planning step | No | Two Groq models only |
 
 No provider's own tool calls are used. All of them write the same text format, which Janus checks before anything runs.

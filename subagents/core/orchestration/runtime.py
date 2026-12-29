@@ -25,6 +25,7 @@ from learning.evidence.runtime_decisions import (
 )
 
 from services import run_graph
+from services.extensions.diagnostics import public_failure
 
 from subagents.llm.runtime.stages import InferenceStage
 
@@ -373,10 +374,7 @@ class AgentRuntime:
                         "model_generation_error"
                     ),
 
-                    error=(
-                        "Worker model failed: "
-                        f"{exc}"
-                    ),
+                    error=public_failure("Worker model failed", exc),
                 )
             )
 
@@ -1504,10 +1502,7 @@ class AgentRuntime:
                         "tool_gateway_exception"
                     ),
 
-                    error=(
-                        "Tool gateway failed: "
-                        f"{exc}"
-                    ),
+                    error=public_failure("Tool gateway failed", exc),
                 )
             )
 

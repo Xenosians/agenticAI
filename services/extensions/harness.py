@@ -32,7 +32,9 @@ from services.extensions.budget import (
 
 from services.extensions.diagnostics import (
     HarnessFailure,
+    PublicError,
     classify_external_failure,
+    finish_failure,
     sanitize_diagnostic,
 )
 
@@ -77,7 +79,7 @@ def split_harness_model(
         model,
         str,
     ):
-        raise ValueError(
+        raise PublicError(
             "Harness model must be text"
         )
 
@@ -103,7 +105,7 @@ def split_harness_model(
         )
         or len(identifier) > 200
     ):
-        raise ValueError(
+        raise PublicError(
             "Use an explicit "
             "provider/model identifier "
             "for this harness"
@@ -125,7 +127,7 @@ def pi_credential_env(
     )
 
     if provider not in PI_CREDENTIAL_ENV:
-        raise ValueError(
+        raise PublicError(
             "For a Pi API key, use a "
             "supported explicit "
             "provider/model identifier"
@@ -180,7 +182,7 @@ def harness_binary(
     )
 
     if not binary.is_file():
-        raise ValueError(
+        raise PublicError(
             f"{kind} stable harness "
             "is not installed on the AI host"
         )
@@ -216,7 +218,7 @@ def _resolve_node_runtime() -> Path:
                 os.X_OK,
             )
         ):
-            raise ValueError(
+            raise PublicError(
                 "PI_NODE_BINARY must point to "
                 "an executable Node binary"
             )
@@ -245,13 +247,13 @@ def _resolve_node_runtime() -> Path:
         OSError,
         subprocess.TimeoutExpired,
     ):
-        raise ValueError(
+        raise PublicError(
             "Pi requires a working Node runtime "
             "on the AI host"
         ) from None
 
     if completed.returncode != 0:
-        raise ValueError(
+        raise PublicError(
             "Pi requires a working Node runtime "
             "on the AI host"
         )
@@ -262,7 +264,7 @@ def _resolve_node_runtime() -> Path:
     )
 
     if not value:
-        raise ValueError(
+        raise PublicError(
             "Unable to resolve Pi Node runtime"
         )
 
@@ -278,7 +280,7 @@ def _resolve_node_runtime() -> Path:
             os.X_OK,
         )
     ):
-        raise ValueError(
+        raise PublicError(
             "Resolved Pi Node runtime is invalid"
         )
 
@@ -309,7 +311,7 @@ async def _read_bounded(
         )
 
         if len(content) > limit:
-            raise ValueError(
+            raise PublicError(
                 f"Harness {label} "
                 "exceeds size limit"
             )
@@ -430,7 +432,7 @@ async def harness_generate(
         "opencode",
         "pi",
     }:
-        raise ValueError(
+        raise PublicError(
             "Unsupported harness"
         )
 
@@ -554,7 +556,7 @@ async def harness_generate(
             )
             > MAX_PROMPT_BYTES
         ):
-            raise ValueError(
+            raise PublicError(
                 "Harness context "
                 "exceeds byte limit"
             )
@@ -756,7 +758,7 @@ async def harness_generate(
 
         async def exchange():
             if process.stdin is None:
-                raise ValueError(
+                raise PublicError(
                     "Harness stdin "
                     "is unavailable"
                 )
@@ -1095,10 +1097,19 @@ async def harness_generate(
                 "tool_use",
                 "tool_execution_start",
             }:
-                raise ValueError(
-                    "Harness attempted "
-                    "native tool execution"
-                )
+                raise HarnessFailure(kind, provider, "harness_native_tools_rejected", exit_code=process.returncode)
+
+            if kind == "opencode" and event.get("type") == "step_finish":
+                part = event.get("part")
+                reason = part.get("reason") if isinstance(part, dict) else None
+                # OpenCode reports every reason it does not know as "other", so only the ones it names are judged.
+                category = finish_failure(reason, strict=False)
+                if category is not None:
+                    _log_harness_failure(
+                        kind=kind, provider=provider, category=category, exit_code=process.returncode,
+                        diagnostic=f"OpenCode finish reason={reason}",
+                    )
+                    raise HarnessFailure(kind, provider, category, exit_code=process.returncode)
 
             if event.get(
                 "type"
@@ -1147,9 +1158,6 @@ async def harness_generate(
         )
 
         if not result:
-            raise ValueError(
-                "Harness returned "
-                "no assistant text"
-            )
+            raise HarnessFailure(kind, provider, "provider_empty_response", exit_code=process.returncode)
 
         return result

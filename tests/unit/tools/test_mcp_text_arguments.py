@@ -9,7 +9,16 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
+from tools import runtime_schema
 from tools.runtime_schema import ContractAwareMCPServer
+
+
+@pytest.fixture(autouse=True)
+def own_schemas(monkeypatch):
+    # The server below registers its `echo` for the whole process: a later test then found a tool nobody declared.
+    monkeypatch.setattr(runtime_schema, "_SCHEMAS", {})
 
 
 def _server():

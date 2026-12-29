@@ -42,6 +42,8 @@ Tools contact the systems they are for, such as Jira, the directory or Proxmox, 
 
 Chats, jobs, tool results, datasets and their passages, and settings. Protect the disk and the backups accordingly.
 
+The AI also keeps each result the backend refused, for 30 days ([why](../operations.md#a-result-that-could-not-be-saved)).
+
 ## Logs, metrics and traces
 
 - Metrics and the run graph keep names, times and counts. They never keep messages, arguments, answers or model output. In
@@ -50,6 +52,8 @@ Chats, jobs, tool results, datasets and their passages, and settings. Protect th
   passwords, tokens and keys are filtered then.
 - The nginx container logs no query string, because password links carry a token there.
 - The AI logs names of tools and steps, and errors. An error can quote a word from a request, so treat that log as private.
+- A chat never shows the text of an unexpected error, because it can hold a path or an address. It shows a fixed sentence
+  and points to that log.
 - Capturing requests for training is off by default. A request that used an outside connection or a dataset is never
   captured.
 

@@ -1,4 +1,5 @@
 from typing import Any
+import re
 import ssl
 
 from ldap3 import (
@@ -10,6 +11,8 @@ from ldap3 import (
     Server,
     Tls,
 )
+from ldap3.core.exceptions import LDAPBindError, LDAPCommunicationError
+
 from ldap3.protocol.formatters.formatters import (
     format_sid,
 )
@@ -21,6 +24,7 @@ from config import (
     Settings,
     get_settings,
 )
+from services.extensions.diagnostics import PublicError, public_failure
 from services.transport_tls import configured_bundle
 
 from .base import (
@@ -94,6 +98,20 @@ MEMBERSHIP_ORDER = {
 
 class DirectoryReadError(Exception):
     """An LDAP read could not establish the requested directory facts."""
+
+
+def directory_failure(what: str, error: Exception) -> str:
+    """``what`` failed, with the reason when it helps the user; the server's address and the rest go to the log."""
+    print(f"[DIRECTORY] {what} error={error!r}")
+    if isinstance(error, DirectoryReadError):
+        return f"{what}: {error}"
+    if isinstance(error, LDAPBindError):
+        refused = re.search(r"- ([A-Za-z]+)$", str(error))
+        if refused:
+            return f"{what}: the directory refused Janus's service account ({refused.group(1)})."
+    if isinstance(error, (LDAPCommunicationError, OSError)):
+        return f"{what}: the directory server could not be reached."
+    return public_failure(what, error)
 
 
 class LdapDirectoryService(
@@ -604,13 +622,13 @@ class LdapDirectoryService(
         """
 
         if not self.write_bind_user:
-            raise RuntimeError(
+            raise PublicError(
                 "AD_WRITE_BIND_USER or "
                 "AD_WRITE_BIND_DN is not configured."
             )
 
         if not self.write_bind_password:
-            raise RuntimeError(
+            raise PublicError(
                 "AD_WRITE_BIND_PASSWORD "
                 "is not configured."
             )
@@ -746,10 +764,7 @@ class LdapDirectoryService(
                     None,
                 "locked":
                     None,
-                "error": (
-                    "Active Directory query failed: "
-                    f"{exc}"
-                ),
+                "error": directory_failure("Active Directory query failed", exc),
             }
 
         finally:
@@ -881,10 +896,7 @@ class LdapDirectoryService(
                     normalized_resource,
                 "has_access":
                     None,
-                "error": (
-                    "Active Directory query failed: "
-                    f"{exc}"
-                ),
+                "error": directory_failure("Active Directory query failed", exc),
             }
 
         finally:
@@ -1130,10 +1142,7 @@ class LdapDirectoryService(
                     normalized_user,
                 "message":
                     None,
-                "error": (
-                    "Active Directory unlock failed: "
-                    f"{exc}"
-                ),
+                "error": directory_failure("Active Directory unlock failed", exc),
             }
 
         finally:
@@ -1315,10 +1324,7 @@ class LdapDirectoryService(
         return {
             **result,
             "ok": False,
-            "error": (
-                "Active Directory query failed: "
-                f"{exc}"
-            ),
+            "error": directory_failure("Active Directory query failed", exc),
             "error_code": "provider_error",
         }
 

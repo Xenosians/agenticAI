@@ -32,7 +32,9 @@ from services.extensions.budget import (
 
 from services.extensions.diagnostics import (
     ExternalProviderError,
+    PublicError,
     classify_external_failure,
+    finish_failure,
     sanitize_diagnostic,
 )
 
@@ -105,7 +107,7 @@ def insecure_http_origins() -> set[str]:
             or parts.username
             or parts.password
         ):
-            raise ValueError(
+            raise PublicError(
                 "EXTENSION_INSECURE_HTTP_ORIGINS entries "
                 "must be exact http://host[:port] origins"
             )
@@ -132,7 +134,7 @@ def validate_url(
         url,
         str,
     ):
-        raise ValueError(
+        raise PublicError(
             "Provider endpoint must be text"
         )
 
@@ -151,7 +153,7 @@ def validate_url(
         or parts.fragment
         or not parts.hostname
     ):
-        raise ValueError(
+        raise PublicError(
             "Use an endpoint URL without "
             "credentials, query parameters "
             "or fragments"
@@ -166,7 +168,7 @@ def validate_url(
     origins = _configured_origins() if declared else DEFAULT_ORIGINS | _configured_origins()
 
     if origin not in origins:
-        raise ValueError(
+        raise PublicError(
             "Endpoint origin is not in "
             "the server's "
             "EXTENSION_ALLOWED_ORIGINS"
@@ -180,7 +182,7 @@ def validate_url(
         and origin
         not in insecure_http_origins()
     ):
-        raise ValueError(
+        raise PublicError(
             "Remote endpoints "
             "require HTTPS"
         )
@@ -209,7 +211,7 @@ async def read_bounded(
             len(content)
             > max_bytes
         ):
-            raise ValueError(
+            raise PublicError(
                 "Provider response "
                 "exceeds size limit"
             )
@@ -377,7 +379,7 @@ async def remote_generate(
         not isinstance(response_format, HttpResponseFormat)
         or response_format not in supported_http_response_formats(profile)
     ):
-        raise ValueError("Unsupported HTTP response format for the selected provider/model.")
+        raise PublicError("Unsupported HTTP response format for the selected provider/model.")
     effort = reasoning_effort(profile)
     provider = external_provider(
         profile,
@@ -472,35 +474,13 @@ async def remote_generate(
         record_external_usage(admission, usage.get("total_tokens"), usage)
 
     try:
-        choice = (
-            data[
-                "choices"
-            ][0]
-        )
+        choice = completion_choice(data, api_key=profile.get("api_key", ""))
+        failure = finish_failure(choice.get("finish_reason"))
+        if failure is not None:
+            raise ExternalProviderError(failure)
 
-        content = (
-            choice[
-                "message"
-            ][
-                "content"
-            ]
-        )
-
-        if (
-            choice.get(
-                "finish_reason"
-            )
-            == "length"
-        ):
-            raise ExternalProviderError("provider_output_truncated")
-
-        if (
-            not isinstance(
-                content,
-                str,
-            )
-            or not content.strip()
-        ):
+        content = choice["message"]["content"]
+        if not isinstance(content, str) or not content.strip():
             raise ExternalProviderError("provider_empty_response")
 
         from services.lua_adapters.plugins import openai_response_async
@@ -514,6 +494,25 @@ async def remote_generate(
         raise ExternalProviderError(
             "provider_malformed_response"
         ) from None
+
+
+def completion_choice(data: object, *, api_key: str = "") -> dict:
+    """The answer in a chat completion; {} when there is none.
+
+    A provider that fails after the model started may still answer HTTP 200 and put its error in the body
+    (OpenRouter documents this): that failure is raised here under its own name.
+    """
+    choices = data.get("choices") if isinstance(data, dict) else None
+    choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+    error = (data.get("error") if isinstance(data, dict) else None) or choice.get("error")
+    if error:
+        code = error.get("code") if isinstance(error, dict) else None
+        status = code if type(code) is int and 400 <= code <= 599 else None
+        diagnostic = sanitize_diagnostic(json.dumps(error), secrets=[api_key])
+        category = classify_external_failure(diagnostic, status_code=status)
+        print(f"[PROVIDER] Request failed inside its response status={status} category={category} detail={diagnostic!r}")
+        raise ExternalProviderError(category, status_code=status)
+    return choice
 
 
 async def _messages_generate(profile: dict, budget, effort: str | None) -> str:

@@ -15,6 +15,7 @@ from agent.mcp_client import (
 )
 
 from services import run_graph
+from services.extensions.diagnostics import IN_THE_LOG
 
 from tools.registry import (
     get_tool,
@@ -149,6 +150,12 @@ def _durable_decision_result(
     elif approval.status == "failed":
         result["error"] = f"Approval '{approval.approval_id}' previously failed."
     return result
+
+
+def _in_the_log(approval_id: str, error: Exception) -> str:
+    """Log why an approved change has no recorded outcome; the chat only reads where to look."""
+    print(f"[APPROVAL] Outcome not recorded approval_id={approval_id} error={error!r}")
+    return IN_THE_LOG
 
 
 class ApprovalManager:
@@ -557,7 +564,7 @@ class ApprovalManager:
                     "The approval remains in "
                     "executing state and requires "
                     "reconciliation. "
-                    f"Error: {exc}"
+                    + _in_the_log(approval_id, exc)
                 ),
             }
 
@@ -693,7 +700,7 @@ class ApprovalManager:
                         "The approval remains unresolved, "
                         "but the provider result could not "
                         "be durably recorded. "
-                        f"Error: {exc}"
+                        + _in_the_log(approval_id, exc)
                     ),
                 }
 
@@ -785,7 +792,7 @@ class ApprovalManager:
                     "but its terminal state could "
                     "not be persisted. "
                     "Automatic retry is disabled. "
-                    f"Error: {exc}"
+                    + _in_the_log(approval_id, exc)
                 ),
             }
 

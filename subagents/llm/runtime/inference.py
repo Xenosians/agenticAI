@@ -19,7 +19,7 @@ from subagents.llm.runtime.observability import (
 from subagents.llm.runtime.scheduler import GpuScheduler, InferencePriority
 from subagents.llm.runtime.background import BackgroundYielded
 from subagents.llm.runtime.stages import ANSWER_STAGES, InferenceStage, StagePolicy, resolve_stage_policy
-from services.extensions.diagnostics import ExternalProviderError, HarnessFailure, LocalModelMissing
+from services.extensions.diagnostics import ExternalProviderError, HarnessFailure, LocalModelMissing, PublicError
 from services.job_metrics import report_inference_metric
 from services.run_graph import record_inference
 
@@ -307,7 +307,7 @@ class InferenceCoordinator:
             if profile:
                 backend = profile["backend"]
                 if backend not in {"http", "opencode", "pi", "local", "uploaded"}:
-                    raise ValueError("Unsupported selected model backend")
+                    raise PublicError("Unsupported selected model backend")
                 adapter = backend
                 if backend in OUTBOUND_BACKENDS:
                     if operation == "warm":

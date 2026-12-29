@@ -22,6 +22,8 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+from services.extensions.diagnostics import PublicError
+
 
 LIMIT_FIELDS = {
     "provider_tokens_per_minute": (1, 1_000_000_000),
@@ -31,7 +33,7 @@ DEFAULT_MAX_WAIT_SECONDS = 65.0
 MAX_WAIT_SECONDS = 120.0
 
 
-class ProviderAdmissionError(ValueError):
+class ProviderAdmissionError(PublicError):
     """A content-free admission failure suitable for the public boundary."""
 
     def __init__(self, code: str):

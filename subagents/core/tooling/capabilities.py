@@ -340,6 +340,27 @@ def trusted_argument_aliases(
     }
 
 
+# What a value of each declared type is, as it stands. The tool library would turn "45" into 45 and "yes" into true,
+# but only after the owner approved what the card showed.
+ARGUMENT_TYPES = {
+    "str": ("text", lambda value: isinstance(value, str)),
+    "int": ("a whole number", lambda value: type(value) is int),
+    "bool": ("true or false", lambda value: type(value) is bool),
+    "list[str]": ("a list of texts",
+                  lambda value: isinstance(value, list) and all(isinstance(item, str) for item in value)),
+}
+
+
+def mistyped_argument(tool: dict, arguments: dict[str, Any]) -> str | None:
+    """The first value that is not of its declared type, in words; None when all are. A null was not given."""
+    for name, value in arguments.items():
+        spec = tool["parameters"].get(name)
+        needed, matches = ARGUMENT_TYPES.get(spec.get("type") if isinstance(spec, dict) else None, ("", None))
+        if value is not None and matches is not None and not matches(value):
+            return f"{name} must be {needed}"
+    return None
+
+
 def normalize_argument_values(
     tool: dict,
     arguments: dict[

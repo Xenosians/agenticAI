@@ -20,6 +20,8 @@ import math
 import os
 import re
 
+from services.extensions.diagnostics import PublicError
+
 
 DEFAULT_HTTP_REQUEST_TOKEN_BUDGET = 7000
 DEFAULT_HARNESS_REQUEST_TOKEN_BUDGET = 5000
@@ -34,7 +36,7 @@ MAX_OUTPUT_TOKEN_CAP = 16_384
 
 
 class ExternalInferenceBudgetError(
-    ValueError
+    PublicError
 ):
     """Fail-closed budget error with content-free accounting metadata."""
 

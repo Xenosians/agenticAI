@@ -5,6 +5,8 @@ from typing import (
     Callable,
 )
 
+from services.extensions.diagnostics import public_failure
+
 from tools.registry import (
     get_tool,
 )
@@ -14,6 +16,7 @@ from subagents.core.definitions.types import (
 )
 
 from subagents.core.tooling.capabilities import (
+    mistyped_argument,
     normalize_argument_values,
     trusted_argument_aliases,
 )
@@ -1058,16 +1061,15 @@ class ToolGateway:
 
             except Exception as exc:
 
+                print(f"[GATEWAY] Policy evaluation failed tool='{tool_name}' error={exc!r}")
+
                 return gateway_result(
                     ok=False,
                     status="error",
                     decision_code=(
                         "policy_evaluation_error"
                     ),
-                    error=(
-                        "Tool policy evaluation "
-                        f"failed: {exc}"
-                    ),
+                    error=public_failure("Tool policy evaluation failed", exc),
                 )
 
             if not isinstance(
@@ -1211,6 +1213,10 @@ class ToolGateway:
         # ========================================================
 
         if requires_approval:
+            mistyped = mistyped_argument(tool, arguments)
+            if mistyped is not None:
+                return gateway_result(ok=False, status="denied", decision_code="invalid_argument_type",
+                                      error=f"No approval was created: {mistyped}.")
 
             refusal = await self._change_guard_refusal(
                 tool_name,

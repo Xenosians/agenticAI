@@ -212,7 +212,8 @@ class ModelManager:
             try:
                 folder = resolve_folder_model(profile.get("model_path"))["model_path"]
             except LocalSourceError:
-                raise ValueError("That model folder is no longer allowed on this server.") from None
+                from services.extensions.diagnostics import PublicError
+                raise PublicError("That model folder is no longer allowed on this server.") from None
             key = f"user-folder-{profile['id']}"
             settings = ModelProfileSettings(backend="hf-causal", model_path=folder,
                                             quantization="bnb4", worker_prompt_profile="compact")

@@ -3,6 +3,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from services.extensions.diagnostics import system_reason
+
 from services.process_runner import (
     workspace_root,
 )
@@ -148,7 +150,7 @@ def _resolve_workspace_path(
     except OSError as exc:
         raise WorkspacePathError(
             "Could not resolve workspace path: "
-            f"{exc}"
+            f"{system_reason(exc)}"
         ) from exc
 
     if (
@@ -277,7 +279,7 @@ def workspace_list(
             "status": "error",
             "error": (
                 "Workspace listing failed: "
-                f"{exc}"
+                f"{system_reason(exc)}"
             ),
         }
 
@@ -737,7 +739,7 @@ def workspace_file_info(
             "status": "error",
             "error": (
                 "Workspace metadata lookup failed: "
-                f"{exc}"
+                f"{system_reason(exc)}"
             ),
         }
 

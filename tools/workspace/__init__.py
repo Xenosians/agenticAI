@@ -1,6 +1,8 @@
 from pathlib import Path
 from typing import Any
 
+from services.extensions.diagnostics import public_failure, system_reason
+
 from services.process_runner import (
     run_process,
     workspace_root,
@@ -76,12 +78,11 @@ def _workspace_root_for_repository(
             )
 
         except Exception as exc:
+            print(f"[WORKSPACE] Workspace root failed error={exc!r}")
             return (
                 None,
                 None,
-                str(
-                    exc
-                ),
+                public_failure("The workspace folder could not be opened", exc),
             )
 
     try:
@@ -246,7 +247,7 @@ def workspace_read_text(
                 repository_name,
             "error": (
                 "Could not resolve the requested "
-                f"workspace file: {exc}"
+                f"workspace file: {system_reason(exc)}"
             ),
         }
 
@@ -334,7 +335,7 @@ def workspace_read_text(
                 repository_name,
             "error": (
                 "Workspace file read failed: "
-                f"{exc}"
+                f"{system_reason(exc)}"
             ),
         }
 

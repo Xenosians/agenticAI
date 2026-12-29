@@ -12,7 +12,8 @@ from __future__ import annotations
 import re
 from types import SimpleNamespace
 
-from services.extensions.transport import request_json
+from services.extensions.diagnostics import ExternalProviderError, finish_failure
+from services.extensions.transport import completion_choice, request_json
 from services.extensions.admission import admit_external_request, record_external_usage
 from services.extensions.budget import estimate_messages_tokens
 from services.extensions.options import reasoning_effort
@@ -91,6 +92,9 @@ def _provider_error(
     Never forwards a raw provider response body, credential, authorization
     header, or arbitrary exception representation.
     """
+
+    if isinstance(exc, ExternalProviderError):
+        return _category_error(exc)
 
     message = str(
         exc
@@ -349,6 +353,11 @@ async def remote_probe(
             ),
         )
 
+    try:
+        completion_choice(data, api_key=profile.get("api_key", ""))
+    except ExternalProviderError as exc:
+        raise _category_error(exc) from None
+
     choices = data.get(
         "choices"
     )
@@ -485,6 +494,14 @@ async def remote_probe(
             "strict and will reject truncated output."
         )
 
+    elif (category := finish_failure(choice.get("finish_reason"))) is not None:
+        result["probe_complete"] = False
+        result["message"] = (
+            "Provider authenticated and processed the probe, but returned "
+            f"no complete visible answer ({category}). Runtime inference "
+            "remains strict and rejects incomplete output."
+        )
+
     elif not content and reasoning:
         result[
             "probe_complete"
@@ -528,7 +545,6 @@ async def remote_probe(
 async def _messages_probe(profile: dict, token_budget: int, *, messages: list[dict] | None = None) -> dict:
     """Probe an Anthropic connection: model visibility, then one short reply."""
     from services.extensions import anthropic
-    from services.extensions.diagnostics import ExternalProviderError
 
     model = profile["model"].strip()
     api_key = profile.get("api_key", "")
@@ -586,7 +602,7 @@ _CATEGORY_MESSAGES = {
     "provider_permission_denied": "The credential cannot use this model or endpoint.",
     "provider_billing_required": "The provider account needs billing or credit before it can serve requests.",
     "provider_rate_limited": "The provider rejected the probe because of rate or spend limits.",
-    "provider_model_unavailable": "The selected model was not found for this credential.",
+    "provider_model_unavailable": "The selected model or this endpoint was not found for the credential.",
     "provider_overloaded": "The provider is temporarily overloaded. Try again shortly.",
     "provider_timeout": "The provider did not respond before the timeout.",
     "provider_unavailable": "The provider returned a server error while processing the probe.",

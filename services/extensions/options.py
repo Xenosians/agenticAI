@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 
 from services.extensions.admission import LIMIT_FIELDS, provider_model_identity, validate_admission_settings
+from services.extensions.diagnostics import PublicError
 
 
 # How long a request to the provider may take, and how often a request the
@@ -66,7 +67,7 @@ def reasoning_effort(profile: dict) -> str | None:
     if value is None or value == "":
         return None
     if not isinstance(value, str) or value not in _REASONING_EFFORTS:
-        raise ValueError("reasoning_effort must be low, medium or high")
+        raise PublicError("reasoning_effort must be low, medium or high")
     if _is_anthropic_http(profile):
         # Sent as output_config.effort.
         return value
@@ -76,7 +77,7 @@ def reasoning_effort(profile: dict) -> str | None:
     # https://console.groq.com/docs/api-reference
     if (provider != "groq" or model not in _GROQ_REASONING_MODELS
             or profile.get("backend", "http") not in _GROQ_REASONING_BACKENDS):
-        raise ValueError("Reasoning effort is supported for Anthropic, or Groq GPT-OSS via HTTP or Pi")
+        raise PublicError("Reasoning effort is supported for Anthropic, or Groq GPT-OSS via HTTP or Pi")
     return value
 
 
@@ -85,9 +86,9 @@ def thinking_mode(profile: dict) -> str | None:
     if value is None or value == "":
         return None
     if not isinstance(value, str) or value not in _THINKING_MODES:
-        raise ValueError("thinking_mode must be adaptive or disabled")
+        raise PublicError("thinking_mode must be adaptive or disabled")
     if not _is_anthropic_http(profile):
-        raise ValueError("Thinking mode is supported for Anthropic connections")
+        raise PublicError("Thinking mode is supported for Anthropic connections")
     return value
 
 
@@ -96,7 +97,7 @@ def _number(name: str, value, minimum, maximum, *, whole: bool):
     if type(value) not in kinds or (type(value) is float and not math.isfinite(value)) \
             or not minimum <= value <= maximum:
         kind = "a whole number" if whole else "a number"
-        raise ValueError(f"{name} must be {kind} from {minimum:g} to {maximum:g}")
+        raise PublicError(f"{name} must be {kind} from {minimum:g} to {maximum:g}")
     return value
 
 
@@ -116,14 +117,14 @@ def validate_answer_options(profile: dict) -> dict:
     if "custom_instructions" in profile:
         text = profile["custom_instructions"]
         if not isinstance(text, str):
-            raise ValueError("custom_instructions must be text")
+            raise PublicError("custom_instructions must be text")
         text = text.strip()
         if len(text) > MAX_INSTRUCTION_CHARACTERS:
-            raise ValueError(f"custom_instructions must be at most {MAX_INSTRUCTION_CHARACTERS} characters")
+            raise PublicError(f"custom_instructions must be at most {MAX_INSTRUCTION_CHARACTERS} characters")
         if any(ord(character) < 32 and character not in "\n\t" for character in text):
-            raise ValueError("custom_instructions cannot contain control characters")
+            raise PublicError("custom_instructions cannot contain control characters")
         if sensitive_content(text):
-            raise ValueError("custom_instructions cannot contain credentials or personal identifiers")
+            raise PublicError("custom_instructions cannot contain credentials or personal identifiers")
         if text:
             result["custom_instructions"] = text
     return result
@@ -141,7 +142,7 @@ def validate_inference_options(profile: dict) -> dict:
     if thinking is not None:
         result["thinking_mode"] = thinking
     if result and profile.get("backend", "http") not in {"http", "pi", "opencode"}:
-        raise ValueError("External inference options require an external model connection")
+        raise PublicError("External inference options require an external model connection")
     return result
 
 
@@ -149,7 +150,7 @@ def networking_inference_mode(profile: dict) -> str:
     """A connection preference cannot alter tool policy or enable retrieval."""
     value = profile.get("networking_inference", "dedicated_local")
     if not isinstance(value, str) or value not in NETWORKING_INFERENCE_MODES:
-        raise ValueError("networking_inference must be dedicated_local or selected_model")
+        raise PublicError("networking_inference must be dedicated_local or selected_model")
     return value
 
 
@@ -167,7 +168,7 @@ def reference_passage_mode(profile: dict) -> str:
     """Whether this connection may receive the owner's reference passages; saying nothing means it may not."""
     value = profile.get("reference_passages", "keep_local")
     if not isinstance(value, str) or value not in REFERENCE_PASSAGE_MODES:
-        raise ValueError("reference_passages must be keep_local or send")
+        raise PublicError("reference_passages must be keep_local or send")
     return value
 
 
