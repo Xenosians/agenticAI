@@ -19,14 +19,17 @@ agenticaiPersonal/itsm-agent/
     compose.gpu.yaml            optional existing-GPU-runtime reservation
     compose.profile.yaml        read-only machine profile and host secret references
     compose.trust.yaml          optional deployment-scoped private CA trust bundle
+    compose.tailnet.yaml        optional tailnet device of its own, instead of a published port
+    tailnet-serve.json          what that device passes on to nginx
     *.env.example              deployment and separate private runtime inputs
     validate.py                configuration-only check; never calls compose up
     janus.py                   one command: build, up (in order, waiting for health), status, stop
+    coolify.py                 prints the stack as one Compose file for Coolify
     tests/test_deployment.py    rejection, context and rendering checks
     kubernetes/README.md        conditional adoption criteria
 agenticBackend/itsm_backend/
   Dockerfile                    production Phoenix release
-  docker/entrypoint.sh          start or explicit schema command
+  docker/entrypoint.sh          start, explicit schema command, or one account link
   docker/healthcheck.sh         Phoenix liveness, not AI/provider acceptance
 agenticFrontend/
   Dockerfile                    compiles Nim/Karax, then serves static assets
@@ -203,7 +206,7 @@ building, starting or reading the private runtime env files into its output:
 python deploy/validate.py --env-file /absolute/path/deployment.private.env
 ```
 
-Use `--gpu`, `--machine-profile` and/or `--private-ca` to validate the selected
+Use `--gpu`, `--machine-profile`, `--private-ca` and/or `--tailnet` to validate the selected
 overlays too. A successful result says
 `configuration_validated`, `images_built: false`, `runtime_started: false` and
 `e2e_verified: false`. It does not establish certificate validity, provider
@@ -216,7 +219,7 @@ the first step that fails:
 
 ```sh
 python deploy/janus.py build  --env-file /absolute/path/deployment.private.env
-python deploy/janus.py up     --env-file /absolute/path/deployment.private.env [--gpu] [--machine-profile] [--private-ca]
+python deploy/janus.py up     --env-file /absolute/path/deployment.private.env [--gpu] [--machine-profile] [--private-ca] [--tailnet]
 python deploy/janus.py status --env-file /absolute/path/deployment.private.env
 python deploy/janus.py stop   --env-file /absolute/path/deployment.private.env
 ```
@@ -251,6 +254,7 @@ application changes:
 | --- | --- | --- |
 | Only this machine | `PUBLIC_BIND_IP=127.0.0.1` (the default) | Nothing is reachable from the network. |
 | Private mesh VPN (Tailscale, Headscale, WireGuard) | `PUBLIC_BIND_IP` = the host's VPN address, `PUBLIC_HOST` = its VPN DNS name | Install the VPN client on the host, not in a container. Tailscale's free Personal plan needs only an account; there is no API key to configure. `tailscale cert <name>` issues a publicly trusted certificate for the name (renew it within 90 days). Only VPN members can connect. |
+| A tailnet device of its own | `--tailnet --private-ca` and the `TAILNET_*` settings | The stack joins your Tailscale network itself and publishes no port of the host. See below. |
 | Company port forward | `PUBLIC_BIND_IP` = the LAN address the router forwards to; `EDGE_TRUSTED_PROXIES` = the router's address if it rewrites the source | Use a DNS name and certificate you control. |
 | Cloud server or load balancer (AWS and similar) | `PUBLIC_BIND_IP=0.0.0.0` or the private address; `EDGE_TRUSTED_PROXIES` = the load balancer's subnet | Restrict the security group to the load balancer, and keep the certificate on nginx (TLS end to end). |
 
@@ -259,6 +263,18 @@ name the real client in `X-Forwarded-For`. Leave it empty when users connect
 directly: then the connecting address is the client, and no request can choose
 its own address for the per-client sign-in limits. A range that trusts every
 address (`/0`) is refused.
+
+**A tailnet device of its own.** `compose.tailnet.yaml` adds Tailscale's official
+image as one more container. The page is then
+`https://<TAILNET_HOSTNAME>.<tailnet>.ts.net`, with a certificate that Tailscale
+issues and renews, and only members of the tailnet can open it: no port of the
+host, no public address, no Funnel. The container runs without root, without
+capabilities and without `/dev/net/tun`. It passes visitors on to nginx over
+HTTPS and checks nginx's certificate, which a private CA of the stack may have
+issued (`--private-ca`); nginx accepts the visitor's address from this device
+only. Turn on HTTPS certificates in the Tailscale admin console first. The auth
+key is used once; afterwards the identity of the device is in
+`TAILNET_STATE_ROOT`, so keep that directory private and do not run two copies.
 
 **When the network itself cannot be trusted** (for example ISPs that redirect
 DNS or rewrite addresses): every browser and service connection is HTTPS and
@@ -269,6 +285,32 @@ verification. A mesh VPN additionally hides which names you look up, because
 its own DNS answers come over the encrypted tunnel. What this cannot fix is an
 ISP blocking a destination outright; that needs a different route (a VPN exit
 or a server outside that network).
+
+### On Coolify
+
+[Coolify](https://coolify.io) can run the stack instead of `janus.py`. Print one
+Compose file and paste it into a new "Docker Compose Empty" service:
+
+```sh
+python deploy/coolify.py --env-file /absolute/path/deployment.private.env --private-ca --tailnet
+```
+
+It renders and validates the same files first. The paths in the deployment file
+are those of the server Coolify deploys to:
+
+1. Load the three application images there (`docker save ... | ssh ... docker load`).
+   They are never pulled or built on it.
+2. Create the private files and directories there, readable by root and the
+   container users only. The printed file names them and holds none of their
+   values; Coolify leaves mounted files alone when they must already exist.
+3. Create the service and deploy it. The database structure is prepared before
+   the backend starts, in every deployment.
+
+Set a value that must stay private in those files, not in Coolify's own
+environment variables: Coolify hands those to every container of the stack. Its
+nightly clean-up removes unused images, so load a new version just before
+deploying it. For an update, load the new images, replace the Compose text and
+deploy again.
 
 When the operator's reviewed inputs are ready, the deliberate deployment sequence
 is below. These commands are documentation, not actions already performed:

@@ -23,11 +23,31 @@ def require(condition: bool, code: str) -> None:
         raise DeploymentError(code)
 
 
+TRUST_TARGET = "/run/janus/trust/ca-bundle.pem"
+
+
+def validate_tailnet_device(device: dict, frontend: dict, host: str, subnet: str, trust: dict | None) -> None:
+    """The stack's own Tailscale device: no rights on the host, its own name, a verified connection to nginx."""
+    env = device.get("environment", {})
+    require(device.get("user") == "10001:10001" and env.get("TS_USERSPACE") == "true", "tailnet_device_rights_mismatch")
+    require(host.split(".", 1)[0] == env.get("TS_HOSTNAME"), "tailnet_name_mismatch")
+    # nginx takes the client's address from this device and from nobody else.
+    address = (device.get("networks", {}).get("service") or {}).get("ipv4_address", "")
+    require(frontend.get("environment", {}).get("EDGE_TRUSTED_PROXIES") == address, "edge_proxy_binding_mismatch")
+    try:
+        require(ipaddress.ip_address(address) in ipaddress.ip_network(subnet), "edge_proxy_binding_mismatch")
+    except ValueError:
+        raise DeploymentError("edge_proxy_binding_mismatch") from None
+    mount = {volume.get("target"): volume for volume in device.get("volumes", [])}.get(TRUST_TARGET, {})
+    require(trust is not None and mount.get("read_only") is True and mount.get("source") == trust.get("source") and
+            env.get("SSL_CERT_FILE") == TRUST_TARGET, "tls_trust_binding_invalid")
+
+
 def validate_model(model: dict) -> dict:
     require(type(model) is dict, "invalid_compose_model")
     services = model.get("services", {})
     require(type(services) is dict and all(type(service) is dict for service in services.values()), "invalid_compose_model")
-    require(set(services) == {"database", "backend", "frontend", "agentic", "schema"}, "service_layout_mismatch")
+    require(set(services) - {"tailnet"} == {"database", "backend", "frontend", "agentic", "schema"}, "service_layout_mismatch")
     for name, service in services.items():
         require(not service.get("privileged") and service.get("network_mode") != "host", "privileged_container_forbidden")
         require(not service.get("cap_add"), "extra_container_capabilities_forbidden")
@@ -44,8 +64,12 @@ def validate_model(model: dict) -> dict:
                 require(volume.get("bind", {}).get("create_host_path") is False, "implicit_host_path_creation_forbidden")
 
     frontend = services["frontend"]
-    ports = frontend.get("ports", [])
-    require(len(ports) == 1 and ports[0].get("target") == 8443, "frontend_port_layout_mismatch")
+    device = services.get("tailnet")
+    ports = frontend.get("ports") or []
+    if device is None:
+        require(len(ports) == 1 and ports[0].get("target") == 8443, "frontend_port_layout_mismatch")
+    else:
+        require(not ports, "frontend_port_layout_mismatch")
     origin = frontend.get("environment", {}).get("PUBLIC_ORIGIN", "")
     host = frontend.get("environment", {}).get("PUBLIC_HOST", "")
     try:
@@ -63,7 +87,7 @@ def validate_model(model: dict) -> dict:
         pass
     else:
         raise DeploymentError("callback_requires_certificate_dns_hostname")
-    require(str(port) == str(ports[0].get("published")), "public_origin_port_mismatch")
+    require(str(port) == str(ports[0].get("published") if device is None else 443), "public_origin_port_mismatch")
     aliases = frontend.get("networks", {}).get("service", {}).get("aliases", [])
     require(host in aliases, "callback_hostname_alias_required")
     tls = {volume.get("target"): volume for volume in frontend.get("volumes", [])}
@@ -94,7 +118,7 @@ def validate_model(model: dict) -> dict:
     volumes = {volume.get("target"): volume for volume in ai.get("volumes", [])}
     base_mounts = {"/models", "/state", "/workspace"}
     profile_mounts = {"/run/janus/profiles", "/run/secrets/itsm-links.json"}
-    trust_target = "/run/janus/trust/ca-bundle.pem"
+    trust_target = TRUST_TARGET
     trust_mounts = {trust_target} if trust_target in volumes else set()
     machine_profile = bool(set(volumes) & profile_mounts)
     require(set(volumes) == base_mounts | (profile_mounts if machine_profile else set()) | trust_mounts, "ai_mount_layout_mismatch")
@@ -107,6 +131,8 @@ def validate_model(model: dict) -> dict:
     else:
         require(trust_target not in tls and "ITSM_HTTP_CA_BUNDLE" not in ai_env and
                 "CURL_CA_BUNDLE" not in frontend.get("environment", {}), "tls_trust_mounts_missing")
+    if device is not None:
+        validate_tailnet_device(device, frontend, host, subnets[0], volumes.get(trust_target))
     if machine_profile:
         require(all(volumes[target].get("read_only") is True for target in profile_mounts), "lua_profile_mounts_must_be_read_only")
         require(ai_env.get("ITSM_LUA_ADAPTER_FILE") == "/run/janus/profiles/machine.lua" and
@@ -132,7 +158,8 @@ def validate_model(model: dict) -> dict:
             "images_built": False, "runtime_started": False, "e2e_verified": False}
 
 
-def render_compose(env_file: Path, *, gpu: bool = False, machine_profile: bool = False, private_ca: bool = False) -> dict:
+def render_compose(env_file: Path, *, gpu: bool = False, machine_profile: bool = False, private_ca: bool = False,
+                   tailnet: bool = False) -> dict:
     root = Path(__file__).resolve().parent
     command = ["docker", "compose", "--env-file", str(env_file.resolve()), "-f", str(root / "compose.yaml")]
     if gpu:
@@ -141,6 +168,8 @@ def render_compose(env_file: Path, *, gpu: bool = False, machine_profile: bool =
         command += ["-f", str(root / "compose.profile.yaml")]
     if private_ca:
         command += ["-f", str(root / "compose.trust.yaml")]
+    if tailnet:
+        command += ["-f", str(root / "compose.tailnet.yaml")]
     command += ["--profile", "bootstrap", "config", "--no-env-resolution", "--format", "json"]
     try:
         completed = subprocess.run(command, capture_output=True, text=True, timeout=30, check=False)
@@ -155,16 +184,19 @@ def render_compose(env_file: Path, *, gpu: bool = False, machine_profile: bool =
     return model
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+def read_arguments(description: str) -> dict:
+    """The deployment file and the chosen overlays, named as `render_compose` takes them."""
+    parser = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--env-file", required=True, type=Path)
-    parser.add_argument("--gpu", action="store_true")
-    parser.add_argument("--machine-profile", action="store_true")
-    parser.add_argument("--private-ca", action="store_true")
-    args = parser.parse_args()
+    for overlay in ("--gpu", "--machine-profile", "--private-ca", "--tailnet"):
+        parser.add_argument(overlay, action="store_true")
+    return vars(parser.parse_args())
+
+
+def main() -> int:
+    options = read_arguments(__doc__)
     try:
-        print(json.dumps(validate_model(render_compose(args.env_file, gpu=args.gpu,
-                                                     machine_profile=args.machine_profile, private_ca=args.private_ca))))
+        print(json.dumps(validate_model(render_compose(**options))))
         return 0
     except DeploymentError as error:
         print(json.dumps({"status": "configuration_rejected", "code": str(error)}))

@@ -39,6 +39,55 @@ def module(path, name):
 validation = module(DEPLOY / "validate.py", "deployment_validation")
 
 
+def deployment_fixture(root):
+    """An operator's deployment file and everything it names. Nothing in it is real."""
+    values = {
+        "COMPOSE_PROJECT_NAME": "janus-foundation-fixture",
+        "AGENTIC_CONTEXT": str(AI), "BACKEND_CONTEXT": str(BACKEND), "FRONTEND_CONTEXT": str(FRONTEND),
+        "PYTHON_RUNTIME_IMAGE": "python:fixture@sha256:" + "1" * 64,
+        "ELIXIR_BUILD_IMAGE": "elixir:fixture@sha256:" + "2" * 64,
+        "DEBIAN_RUNTIME_IMAGE": "debian:fixture@sha256:" + "3" * 64,
+        "NIM_BUILD_IMAGE": "nim:fixture@sha256:" + "4" * 64,
+        "NGINX_RUNTIME_IMAGE": "nginx:fixture@sha256:" + "5" * 64,
+        "SURREALDB_IMAGE": "surrealdb:fixture@sha256:" + "6" * 64,
+        "AGENTIC_IMAGE": "agentic:fixture", "BACKEND_IMAGE": "backend:fixture", "FRONTEND_IMAGE": "frontend:fixture",
+        "PUBLIC_HOST": "itsm.example.test", "PUBLIC_ORIGIN": "https://itsm.example.test:8443",
+        "PUBLIC_TLS_PORT": "8443", "PUBLIC_BIND_IP": "127.0.0.1",
+    }
+    for key in ("AGENTIC_ENV_FILE", "BACKEND_ENV_FILE", "DATABASE_ENV_FILE", "TLS_CERT_FILE", "TLS_KEY_FILE"):
+        path = root / key.lower()
+        path.write_text("FOUNDATION_PRIVATE_MARKER=not-a-real-credential\n")
+        values[key] = str(path)
+    for key in ("MODELS_ROOT", "AGENTIC_STATE_ROOT", "DATABASE_DATA_ROOT", "WORKSPACE_ROOT"):
+        path = root / key.lower()
+        path.mkdir()
+        values[key] = str(path)
+    profile_root = root / "profile"
+    profile_root.mkdir()
+    (profile_root / "machine.lua").write_text("return {links = {}}\n")
+    values["LUA_PROFILE_ROOT"] = str(profile_root)
+    values["LUA_PROFILE_SHA256"] = hashlib.sha256((profile_root / "machine.lua").read_bytes()).hexdigest()
+    values["LUA_LINK_SECRETS_FILE"] = str(root / "fixture-link-secrets.json")
+    Path(values["LUA_LINK_SECRETS_FILE"]).write_text("{}\n")
+    values["TLS_CA_BUNDLE_FILE"] = str(root / "fixture-ca-bundle.pem")
+    Path(values["TLS_CA_BUNDLE_FILE"]).write_text("fixture-marker-not-a-certificate\n")
+    env = root / "deployment.env"
+    env.write_text("\n".join(f"{key}={value}" for key, value in values.items()) + "\n")
+    return env
+
+
+def tailnet_fixture(root):
+    """The same file for a stack that is a device of its own in the operator's Tailscale network."""
+    env = deployment_fixture(root)
+    (root / "tailnet-authkey").write_text("FOUNDATION_PRIVATE_MARKER")
+    (root / "tailnet-state").mkdir()
+    text = env.read_text().replace("https://itsm.example.test:8443", "https://janus.fixture.ts.net")
+    env.write_text(text.replace("itsm.example.test", "janus.fixture.ts.net") + "\n".join([
+        "TAILNET_IMAGE=tailscale:fixture@sha256:" + "7" * 64, "TAILNET_HOSTNAME=janus",
+        f"TAILNET_AUTH_KEY_FILE={root / 'tailnet-authkey'}", f"TAILNET_STATE_ROOT={root / 'tailnet-state'}"]) + "\n")
+    return env
+
+
 class ComposeContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -46,38 +95,7 @@ class ComposeContractTests(unittest.TestCase):
             raise unittest.SkipTest("Docker Compose is unavailable; configuration checks did not run")
         cls.temp = tempfile.TemporaryDirectory(dir=OUT)
         cls.root = Path(cls.temp.name)
-        values = {
-            "COMPOSE_PROJECT_NAME": "janus-foundation-fixture",
-            "AGENTIC_CONTEXT": str(AI), "BACKEND_CONTEXT": str(BACKEND), "FRONTEND_CONTEXT": str(FRONTEND),
-            "PYTHON_RUNTIME_IMAGE": "python:fixture@sha256:" + "1" * 64,
-            "ELIXIR_BUILD_IMAGE": "elixir:fixture@sha256:" + "2" * 64,
-            "DEBIAN_RUNTIME_IMAGE": "debian:fixture@sha256:" + "3" * 64,
-            "NIM_BUILD_IMAGE": "nim:fixture@sha256:" + "4" * 64,
-            "NGINX_RUNTIME_IMAGE": "nginx:fixture@sha256:" + "5" * 64,
-            "SURREALDB_IMAGE": "surrealdb:fixture@sha256:" + "6" * 64,
-            "AGENTIC_IMAGE": "agentic:fixture", "BACKEND_IMAGE": "backend:fixture", "FRONTEND_IMAGE": "frontend:fixture",
-            "PUBLIC_HOST": "itsm.example.test", "PUBLIC_ORIGIN": "https://itsm.example.test:8443",
-            "PUBLIC_TLS_PORT": "8443", "PUBLIC_BIND_IP": "127.0.0.1",
-        }
-        for key in ("AGENTIC_ENV_FILE", "BACKEND_ENV_FILE", "DATABASE_ENV_FILE", "TLS_CERT_FILE", "TLS_KEY_FILE"):
-            path = cls.root / key.lower()
-            path.write_text("FOUNDATION_PRIVATE_MARKER=not-a-real-credential\n")
-            values[key] = str(path)
-        for key in ("MODELS_ROOT", "AGENTIC_STATE_ROOT", "DATABASE_DATA_ROOT", "WORKSPACE_ROOT"):
-            path = cls.root / key.lower()
-            path.mkdir()
-            values[key] = str(path)
-        profile_root = cls.root / "profile"
-        profile_root.mkdir()
-        (profile_root / "machine.lua").write_text("return {links = {}}\n")
-        values["LUA_PROFILE_ROOT"] = str(profile_root)
-        values["LUA_PROFILE_SHA256"] = hashlib.sha256((profile_root / "machine.lua").read_bytes()).hexdigest()
-        values["LUA_LINK_SECRETS_FILE"] = str(cls.root / "fixture-link-secrets.json")
-        Path(values["LUA_LINK_SECRETS_FILE"]).write_text("{}\n")
-        values["TLS_CA_BUNDLE_FILE"] = str(cls.root / "fixture-ca-bundle.pem")
-        Path(values["TLS_CA_BUNDLE_FILE"]).write_text("fixture-marker-not-a-certificate\n")
-        cls.env = cls.root / "deployment.env"
-        cls.env.write_text("\n".join(f"{key}={value}" for key, value in values.items()) + "\n")
+        cls.env = deployment_fixture(cls.root)
         cls.model = validation.render_compose(cls.env)
 
     @classmethod
@@ -268,6 +286,127 @@ assert {'events', 'cycles', 'kv'} <= tables
     def test_schema_bootstrap_is_not_an_automatic_service_dependency(self):
         self.reject(lambda s: s["schema"].update(profiles=[]), "schema_bootstrap_must_be_explicit")
         self.reject(lambda s: s["backend"]["depends_on"].update(schema={"condition": "service_completed_successfully"}), "automatic_schema_bootstrap_forbidden")
+
+
+@unittest.skipUnless(shutil.which("docker"), "Docker Compose is unavailable; configuration checks did not run")
+class TailnetAddressTests(unittest.TestCase):
+    """The stack as a device of its own in a Tailscale network: its own name there, and no port of the host."""
+
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory(dir=OUT)
+        cls.addClassCleanup(temp.cleanup)
+        cls.env = tailnet_fixture(Path(temp.name))
+        cls.model = validation.render_compose(cls.env, private_ca=True, tailnet=True)
+
+    def reject(self, change, code):
+        model = copy.deepcopy(self.model)
+        change(model["services"])
+        with self.assertRaisesRegex(validation.DeploymentError, code):
+            validation.validate_model(model)
+
+    def test_the_tailnet_device_is_the_only_way_in(self):
+        self.assertEqual(validation.validate_model(self.model)["status"], "configuration_validated")
+        self.assertEqual([name for name, service in self.model["services"].items() if service.get("ports")], [])
+        port = [{"target": 8443, "published": "443"}]
+        self.reject(lambda s: s["frontend"].update(ports=port), "frontend_port_layout_mismatch")
+        self.reject(lambda s: s["tailnet"].update(ports=port), "internal_port_published")
+        # Funnel would put the page on the public internet.
+        self.assertNotIn("AllowFunnel", json.loads((DEPLOY / "tailnet-serve.json").read_text()))
+
+    def test_nginx_believes_exactly_that_device_about_the_client(self):
+        services = self.model["services"]
+        address = services["tailnet"]["networks"]["service"]["ipv4_address"]
+        self.assertEqual(services["frontend"]["environment"]["EDGE_TRUSTED_PROXIES"], address)
+        for value in ("172.29.0.0/24", ""):
+            self.reject(lambda s, value=value: s["frontend"]["environment"].update(EDGE_TRUSTED_PROXIES=value),
+                        "edge_proxy_binding_mismatch")
+
+        def outside(services):
+            services["tailnet"]["networks"]["service"]["ipv4_address"] = "10.0.0.9"
+            services["frontend"]["environment"]["EDGE_TRUSTED_PROXIES"] = "10.0.0.9"
+        self.reject(outside, "edge_proxy_binding_mismatch")
+
+    def test_the_device_gets_no_rights_on_the_host(self):
+        self.reject(lambda s: s["tailnet"].pop("user"), "tailnet_device_rights_mismatch")
+        self.reject(lambda s: s["tailnet"]["environment"].update(TS_USERSPACE="false"), "tailnet_device_rights_mismatch")
+        self.reject(lambda s: s["tailnet"].update(cap_add=["NET_ADMIN"]), "extra_container_capabilities_forbidden")
+
+    def test_the_connection_behind_the_device_is_verified_too(self):
+        serve = (DEPLOY / "tailnet-serve.json").read_text()
+        self.assertIn('"https://${TS_CERT_DOMAIN}:8443"', serve)
+        self.assertNotIn("insecure", serve)
+        self.reject(lambda s: s["tailnet"]["environment"].pop("SSL_CERT_FILE"), "tls_trust_binding_invalid")
+        with self.assertRaisesRegex(validation.DeploymentError, "tls_trust_binding_invalid"):
+            validation.validate_model(validation.render_compose(self.env, tailnet=True))
+
+    def test_the_page_carries_the_devices_own_name(self):
+        self.reject(lambda s: s["tailnet"]["environment"].update(TS_HOSTNAME="other"), "tailnet_name_mismatch")
+
+
+@unittest.skipUnless(shutil.which("docker"), "Docker Compose is unavailable; configuration checks did not run")
+class CoolifyTests(unittest.TestCase):
+    """The same stack as one file that Coolify runs, instead of deploy/janus.py."""
+
+    @staticmethod
+    def print_file(env):
+        return subprocess.run([sys.executable, str(DEPLOY / "coolify.py"), "--env-file", str(env), "--private-ca",
+                               "--tailnet"], capture_output=True, text=True, timeout=60)
+
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory(dir=OUT)
+        cls.addClassCleanup(temp.cleanup)
+        cls.env = tailnet_fixture(Path(temp.name))
+        printed = cls.print_file(cls.env)
+        assert printed.returncode == 0, printed.stderr
+        cls.text = printed.stdout
+        accepted = subprocess.run(["docker", "compose", "-p", "fixture", "-f", "-", "config", "--no-env-resolution",
+                                   "--format", "json"], input=cls.text, capture_output=True, text=True, timeout=60)
+        assert accepted.returncode == 0, accepted.stderr
+        cls.services = json.loads(accepted.stdout)["services"]
+
+    def test_private_names_exist_on_the_stacks_own_network_only(self):
+        """Coolify connects every container to a second network as well. Phoenix recognises nginx and the AI by the
+        network they call from: a private name found on both would lose answers and real client addresses."""
+        own = {"database", "schema", "backend", "frontend", "agentic", "tailnet"}
+        self.assertEqual(set(self.services), {"janus-" + name for name in own})
+        for name, service in self.services.items():
+            self.assertEqual(list(service["networks"]), ["service"], name)
+            self.assertIn(name.removeprefix("janus-"), service["networks"]["service"]["aliases"])
+        self.assertIn("janus.fixture.ts.net", self.services["janus-frontend"]["networks"]["service"]["aliases"])
+        self.assertIn("ipv4_address", self.services["janus-tailnet"]["networks"]["service"])
+
+    def test_every_deployment_prepares_the_database_before_the_backend(self):
+        schema = self.services["janus-schema"]
+        self.assertEqual((schema["command"], schema["restart"], schema.get("profiles")), (["schema"], "no", None))
+        self.assertEqual(self.services["janus-backend"]["depends_on"]["janus-schema"]["condition"],
+                         "service_completed_successfully")
+        for service in self.services.values():
+            self.assertLessEqual(set(service.get("depends_on", {})), set(self.services))
+
+    def test_application_images_are_never_pulled_or_built_there(self):
+        for name, service in self.services.items():
+            application = name in {"janus-schema", "janus-backend", "janus-frontend", "janus-agentic"}
+            self.assertEqual(service.get("pull_policy"), "never" if application else None, name)
+            self.assertNotIn("build", service)
+
+    def test_coolify_leaves_the_mounted_files_alone(self):
+        """Coolify copies a mounted file into its own database and writes it back, unless the path must exist already."""
+        mounts = [volume for service in self.services.values() for volume in service.get("volumes", [])]
+        self.assertGreater(len(mounts), 8)
+        self.assertTrue(all(volume["bind"]["create_host_path"] is False for volume in mounts))
+
+    def test_the_file_holds_no_private_value_and_nothing_to_fill_in(self):
+        self.assertNotIn("FOUNDATION_PRIVATE_MARKER", self.text)
+        self.assertNotIn("$", self.text)
+
+    def test_an_unsafe_stack_prints_a_reason_and_no_file(self):
+        broken = self.env.with_name("broken.env")
+        broken.write_text(self.env.read_text().replace("TAILNET_HOSTNAME=janus", "TAILNET_HOSTNAME=other"))
+        printed = self.print_file(broken)
+        self.assertEqual((printed.returncode, printed.stdout), (1, ""))
+        self.assertIn("tailnet_name_mismatch", printed.stderr)
 
 
 class DeploymentExampleTests(unittest.TestCase):
@@ -543,12 +682,15 @@ class StackCommandTests(unittest.TestCase):
             self.assertIn(" up -d --no-build ", step)
 
     def test_overlays_are_added_to_every_step(self):
-        for step in self.plan("up", gpu=True, machine_profile=True, private_ca=True):
+        steps = self.plan("up", gpu=True, machine_profile=True, private_ca=True, tailnet=True)
+        for step in steps:
             if step.startswith("docker compose"):
-                for overlay in ("compose.gpu.yaml", "compose.profile.yaml", "compose.trust.yaml"):
+                for overlay in ("compose.gpu.yaml", "compose.profile.yaml", "compose.trust.yaml", "compose.tailnet.yaml"):
                     self.assertIn(overlay, step)
             else:
-                self.assertTrue(step.endswith("--gpu --machine-profile --private-ca"))
+                self.assertTrue(step.endswith("--gpu --machine-profile --private-ca --tailnet"))
+        # The address appears once there is something behind it.
+        self.assertTrue(steps[-1].endswith("--wait --wait-timeout 180 tailnet"))
 
     def test_stop_keeps_data_and_status_only_reads(self):
         stop, = self.plan("stop")

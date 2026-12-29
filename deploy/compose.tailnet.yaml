@@ -1,0 +1,63 @@
+# Optional: the stack as a device of its own in a Tailscale network, reached at
+# https://<TAILNET_HOSTNAME>.<tailnet>.ts.net. It publishes no port of the host and
+# nothing on the internet. The device speaks HTTPS to nginx and checks its
+# certificate, so this overlay needs compose.trust.yaml as well.
+services:
+  frontend:
+    ports: !reset []
+    environment:
+      # Every visitor reaches nginx through the device, so only it may name the client.
+      EDGE_TRUSTED_PROXIES: ${TAILNET_ADDRESS:-172.29.0.200}
+  tailnet:
+    image: ${TAILNET_IMAGE:?Set the reviewed Tailscale image}
+    user: "10001:10001"
+    environment:
+      TS_HOSTNAME: ${TAILNET_HOSTNAME:?Set the device name, the first part of PUBLIC_HOST}
+      # The key joins the device once; afterwards its identity is in /state.
+      TS_AUTHKEY: file:/run/janus/tailnet/authkey
+      TS_AUTH_ONCE: "true"
+      TS_STATE_DIR: /state
+      # Userspace networking needs no rights on the host and no /dev/net/tun.
+      TS_USERSPACE: "true"
+      # Docker's own name service finds nginx under the public host name.
+      TS_ACCEPT_DNS: "false"
+      TS_SERVE_CONFIG: /run/janus/tailnet/serve.json
+      TS_ENABLE_HEALTH_CHECK: "true"
+      TS_LOCAL_ADDR_PORT: 127.0.0.1:9002
+      SSL_CERT_FILE: /run/janus/trust/ca-bundle.pem
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, "http://127.0.0.1:9002/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+    depends_on:
+      frontend: {condition: service_started}
+    volumes:
+      - type: bind
+        source: ${TAILNET_AUTH_KEY_FILE:?Set the file with the one-time key of the device}
+        target: /run/janus/tailnet/authkey
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${TAILNET_SERVE_FILE:-./tailnet-serve.json}
+        target: /run/janus/tailnet/serve.json
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${TLS_CA_BUNDLE_FILE:?Set the reviewed CA trust bundle file}
+        target: /run/janus/trust/ca-bundle.pem
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${TAILNET_STATE_ROOT:?Set a dedicated directory for the identity of the device}
+        target: /state
+        bind: {create_host_path: false}
+    networks:
+      service:
+        ipv4_address: ${TAILNET_ADDRESS:-172.29.0.200}
+    read_only: true
+    tmpfs: [/tmp]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
