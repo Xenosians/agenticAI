@@ -8,8 +8,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 janus && useradd --uid 10001 --gid janus --create-home janus
 WORKDIR /app
-COPY requirements.txt requirements-container.txt requirements-container.constraints ./
-RUN python -m pip install --no-cache-dir -r requirements-container.txt
+# The default runs local models. requirements-hosted.txt leaves PyTorch out, for an installation that uses model
+# connections only (MODEL_PROFILES empty).
+ARG PYTHON_REQUIREMENTS=requirements-container.txt
+COPY requirements.txt requirements-container.txt requirements-hosted.txt requirements-container.constraints ./
+RUN python -m pip install --no-cache-dir -r "${PYTHON_REQUIREMENTS}"
 COPY --chown=10001:10001 . ./
 RUN mkdir -p /state /workspace && chown 10001:10001 /state /workspace
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \

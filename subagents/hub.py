@@ -108,7 +108,11 @@ def build_hub(
     # HUB MODEL
     # ============================================================
 
-    if not model_manager.exists(
+    # An installation may have no model of its own (empty MODEL_PROFILES): every model step then runs on the user's
+    # connection. With any profile configured, a wrong or missing key is a mistake and is refused as before.
+    local_models = bool(settings.model_profiles)
+
+    if local_models and not model_manager.exists(
         settings.hub_model_key
     ):
 
@@ -146,6 +150,10 @@ def build_hub(
     for agent in (
         registered_agents(configured_agents)
     ):
+
+        if not local_models:
+            enabled_agents.append(agent)
+            continue
 
         profile = (
             settings.model_profile(
@@ -239,7 +247,7 @@ def build_hub(
             ),
 
             model_profile_resolver=(
-                model_manager.model_profile
+                model_manager.model_profile if local_models else None
             ),
 
             semantic_guard=(
@@ -253,7 +261,7 @@ def build_hub(
             # A read the validated contract fixes runs without a specialist
             # model step; every change still asks the model and an approval.
             determined_reads=True,
-            fallback_model_key=(settings.hub_model_key if hub_fallback else None),
+            fallback_model_key=(settings.hub_model_key if hub_fallback and local_models else None),
             specialist_constraint=settings.hub_specialist_constraint,
         )
     )
@@ -272,6 +280,8 @@ def build_hub(
             router_prompt_profile=(
                 model_manager.model_profile(settings.hub_model_key)
                 .router_prompt_profile
+                # Without a local model: the prompt every connection already gets.
+                if local_models else "compact"
             ),
 
             registry=(
@@ -297,7 +307,7 @@ def build_hub(
             plan_constraint=settings.hub_plan_constraint,
 
             model_profile_resolver=(
-                model_manager.model_profile
+                model_manager.model_profile if local_models else None
             ),
         )
     )

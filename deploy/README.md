@@ -13,6 +13,7 @@ agenticaiPersonal/itsm-agent/
   docker/entrypoint.py           preserves normal application startup
   docker/healthcheck.py          validates the actual /ready response
   requirements-container.txt    API additions to existing dependencies
+  requirements-hosted.txt       the service without PyTorch, for model connections only
   deploy/
     compose.yaml                database, backend, frontend, agentic (AI) and explicit schema task
     compose.gpu.yaml            optional existing-GPU-runtime reservation
@@ -44,7 +45,10 @@ The project network's subnet is pinned (`SERVICE_SUBNET`, default
 The backend trusts `X-Forwarded-For` only from that subnet, where nginx is, and
 nginx replaces whatever a client sent with the address the connection came
 from, so per-client sign-in limits see the real client address and a client
-cannot pick its own. If another proxy or load balancer sits in front of the
+cannot pick its own. The same subnet is the backend's `INTERNAL_ALLOWED_CIDRS`:
+the AI hands its results over from there, through nginx's private listener,
+which adds no forwarding header because Phoenix never treats a relayed request
+as internal. If another proxy or load balancer sits in front of the
 frontend, every client would share its address for that limit; configure
 nginx's `set_real_ip_from`/`real_ip_header` for that proxy first. Sign-in
 allows 5 failures per account and 20 per client address within 15 minutes,
@@ -106,11 +110,14 @@ retained. Never add a secret to an example file.
 
 ## Local and outbound inference
 
-Both use the same AI service and execution boundary. Its current startup warms
-the configured Hub. Choosing an outbound connection for an account does not
-remove that prerequisite or prove the AI can boot without its configured local
-profiles. Supply acquired weights and valid profile definitions with container
-paths such as `/models/...` when those profiles are local. The Dockerfiles and
+Both use the same AI service and execution boundary. With `MODEL_PROFILES={}`
+this installation has no model of its own: startup warms nothing, and every
+model step runs on the account's connection. A step that connection may not
+receive says what to change. Set `PYTHON_REQUIREMENTS=requirements-hosted.txt`
+to build that image without PyTorch. Once a profile is configured, startup warms
+the Hub and every enabled specialist needs its profile, whatever connection an
+account selects. Supply acquired weights and valid profile definitions with
+container paths such as `/models/...` for local profiles. The Dockerfiles and
 Compose file never change `MODEL_PROFILES`, select an account connection, replace
 the networking specialist or silently substitute a mock provider.
 

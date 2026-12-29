@@ -1,0 +1,19 @@
+# The AI service for an installation that uses model connections only: no PyTorch and no local model.
+# These are the packages of requirements.txt without the local-model and training ones; versions come from the
+# inspected runtime. tests/unit/config/test_hosted_requirements.py keeps the two lists in step.
+-c requirements-container.constraints
+
+mcp
+pydantic
+jsonschema
+ldap3
+fastapi
+uvicorn
+pydantic-settings
+python-dotenv
+httpx
+websockets
+cryptography
+lupa
+pypdf
+python-docx

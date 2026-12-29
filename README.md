@@ -111,7 +111,7 @@ python -m venv .venv
 python -m pip install -r requirements-dev.txt fastapi uvicorn
 ```
 
-FastAPI and Uvicorn currently need explicit installation; they are not listed in `requirements.txt`. Dependencies are not fully locked, so a fresh environment may need version alignment.
+An installation that uses model connections only can install `requirements-hosted.txt` instead: the same service without PyTorch and its companions. Dependencies are not fully locked, so a fresh environment may need version alignment.
 
 Create a private `.env` in this repository, using [config/settings.py](config/settings.py) as the configuration reference. There is currently no tracked environment template here. Configure at least:
 
@@ -120,18 +120,18 @@ Create a private `.env` in this repository, using [config/settings.py](config/se
 | `PHOENIX_BASE_URL` | Backend origin, commonly `http://127.0.0.1:4000` |
 | `ITSM_INTERNAL_JOB_TOKEN` | Same private token as Phoenix |
 | `JOB_METRICS_ENABLED` | Optional content-free Operations observations; default `true` |
-| `MODEL_PROFILES` | JSON profiles with actual model paths and runtime settings |
+| `MODEL_PROFILES` | JSON profiles with actual model paths and runtime settings; `{}`, the default, means this installation has no model of its own |
 | `HUB_MODEL_KEY` | Hub profile; default `hub-main` |
 | `DIRECTORY_BACKEND` | Explicitly choose `ldap` for directory operations |
 | `TICKETING_BACKEND` | Explicitly choose `jira` for tickets |
 | `ASSET_BACKEND` | Explicitly choose `sqlite` with a persistent `ASSET_SQLITE_PATH` |
 | `KNOWLEDGE_BACKEND` | Explicitly choose `local` with a reviewed snapshot path and SHA256 |
 
-Provider defaults are `unconfigured`; constructing the MCP tool server fails with a configuration error until these four provider families are explicitly selected. This prevents a missing setting from silently activating seeded demo results. `mock` remains an explicit demo/test choice; it does not verify real ITSM actions. A configured real provider never falls back to a mock on failure.
+Provider defaults are `unconfigured`: the service starts, and the tools of a provider nobody chose answer that it is not set up, naming the missing setting. A missing setting never activates seeded demo results. `mock` remains an explicit demo/test choice; it does not verify real ITSM actions. A configured real provider never falls back to a mock on failure.
 
 Module imports and callable-signature registration do not start the MCP server or read the deployment dotenv file. Deployment policy loads explicitly during FastAPI/MCP startup (or a requested cached-settings initialization). Signature registration uses isolated in-memory dependencies and does not execute tools or establish provider readiness. Proposal validation separately uses the deployment's configured logical repository aliases; unit tests declare those aliases explicitly.
 
-Profiles must cover the enabled [agent definitions](subagents/agents). Configure repository/workspace mappings before using developer tools. Remote model selection does not remove the need to configure the local runtime, including the networking model.
+Without any profile, every model step runs on the user's own connection, and a step that connection may not receive (networking data, unless its settings allow it) says what to change. Once a profile is configured, the profiles must cover the enabled [agent definitions](subagents/agents), including the networking model, whatever connection a user selects. Configure repository/workspace mappings before using developer tools.
 
 ```bash
 python -m uvicorn api.app:app --host 127.0.0.1 --port 8000

@@ -232,3 +232,7 @@ class HarnessFailure(
             f"category={category}"
             f"{exit_suffix})"
         )
+
+
+class LocalModelMissing(ValueError):
+    """A step needs a model of this installation's own, and there is none. The text is written for the user."""

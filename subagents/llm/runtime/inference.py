@@ -19,7 +19,7 @@ from subagents.llm.runtime.observability import (
 from subagents.llm.runtime.scheduler import GpuScheduler, InferencePriority
 from subagents.llm.runtime.background import BackgroundYielded
 from subagents.llm.runtime.stages import ANSWER_STAGES, InferenceStage, StagePolicy, resolve_stage_policy
-from services.extensions.diagnostics import ExternalProviderError, HarnessFailure
+from services.extensions.diagnostics import ExternalProviderError, HarnessFailure, LocalModelMissing
 from services.job_metrics import report_inference_metric
 from services.run_graph import record_inference
 
@@ -45,6 +45,31 @@ def local_chat_messages(messages: list[dict]) -> list[dict]:
     """
     return [message if index == 0 or message.get("role") != "system" else {**message, "role": "user"}
             for index, message in enumerate(messages)]
+
+
+def missing_model_text(stage: InferenceStage | str, repair_of: InferenceStage | str | None) -> str:
+    """Why this step has no model on an installation without local ones, and what the user can change.
+
+    The step is never moved to a connection that may not receive it: the user decides that.
+    """
+    from services.extensions.context import _assigned, _role_for, execution_profile
+    from services.extensions.options import networking_inference_options
+    from services.extensions.store import LOCAL_ROLE_MODEL
+    origin = InferenceStage(repair_of if repair_of is not None else stage)
+    if _assigned(_role_for(origin)) == LOCAL_ROLE_MODEL:
+        return ("The specialist for this step is set to its local model, and this installation has none. "
+                "Choose a connection for that specialist, then send the request again.")
+    if execution_profile.get() is None:
+        return ("No AI model is connected yet. Open Store, connect a model provider or your own model server, "
+                "then send the request again.")
+    if origin in (InferenceStage.NETWORKING, InferenceStage.NETWORKING_SELECTED):
+        label = next(item["label"] for item in networking_inference_options()["choices"]
+                     if item["id"] == "selected_model")
+        return ("This installation has no networking model of its own, and your connection may not receive network "
+                f"data yet. Choose \"{label}\" in the connection's settings, then send the request again.")
+    return ("This request needs the full list of tools, which is larger than your connection's request limit, and "
+            "this installation has no model of its own to read it. Name the system, ticket or person you mean, or "
+            "choose a connection with a larger limit.")
 
 
 def _observe(label: str, callback: Callable[[], _Observation]) -> _Observation | None:
@@ -173,6 +198,7 @@ class InferenceCoordinator:
         metric_sink: MetricSink | None = None,
         *,
         local_fallback: bool = False,
+        local_models: bool = True,
     ) -> None:
         self.model_manager = model_manager
         self.scheduler = scheduler
@@ -180,6 +206,8 @@ class InferenceCoordinator:
         self.metric_sink = metric_sink if metric_sink is not None else emit_inference_metric
         # LOCAL_MODEL_FALLBACK: a step whose selected connection cannot be reached runs on its local model.
         self.local_fallback = local_fallback
+        # False on an installation without any model profile: a step without a connection says what to do.
+        self.local_models = local_models
 
     async def generate(
         self,
@@ -317,6 +345,8 @@ class InferenceCoordinator:
                     model_key = self.model_manager.register_user_model(profile)
 
             if not self.model_manager.exists(model_key):
+                if not self.local_models:
+                    raise LocalModelMissing(missing_model_text(stage, repair_of))
                 raise KeyError(f"Model '{model_key}' is not registered.")
             answered_by, provider = model_key, "local"
             if local_messages:

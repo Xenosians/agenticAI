@@ -148,13 +148,18 @@ class ContractAwareMCPServer(MCPServer):
     not from the language model and not from per-tool orchestration branches.
     """
 
+    # Tools of a provider nobody has chosen yet, by name (tools/unconfigured_providers.py); set before registration.
+    unconfigured_tools: dict = {}
+
     def tool(self, *args, **kwargs):
         parent_decorator = super().tool(*args, **kwargs)
 
         def decorator(fn):
             register_tool_callable(fn)
             from services.lua_adapters.host_boundaries import adapt_tool_callable
-            registered = parent_decorator(adapt_tool_callable(fn))
+            provider = self.unconfigured_tools.get(fn.__name__)
+            run = fn if provider is None else provider.refusing(fn)
+            registered = parent_decorator(adapt_tool_callable(run))
             _keep_text_arguments(self, fn)
             return registered
 

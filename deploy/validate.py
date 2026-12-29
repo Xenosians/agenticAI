@@ -85,6 +85,8 @@ def validate_model(model: dict) -> dict:
         require(ipaddress.ip_network(subnets[0]).is_private, "trusted_proxy_binding_mismatch")
     except ValueError:
         raise DeploymentError("trusted_proxy_binding_mismatch") from None
+    # The AI's results reach Phoenix only from a network it names as internal: exactly this one.
+    require(env.get("INTERNAL_ALLOWED_CIDRS") == subnets[0], "internal_network_binding_mismatch")
 
     ai = services["agentic"]
     ai_env = ai.get("environment", {})

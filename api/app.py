@@ -489,6 +489,13 @@ def completion_payload(
     return callback
 
 
+def failure_text(exc: Exception) -> str:
+    """Text written for the user, as written; any other exception keeps its technical form."""
+    from services.extensions.diagnostics import ExternalProviderError, HarnessFailure, LocalModelMissing
+
+    return str(exc) if isinstance(exc, (ExternalProviderError, HarnessFailure, LocalModelMissing)) else repr(exc)
+
+
 def failure_payload(
     payload: JobExecuteRequest,
     exc: Exception,
@@ -504,7 +511,7 @@ def failure_payload(
             "failed",
 
         "error":
-            repr(
+            failure_text(
                 exc
             ),
 
@@ -1722,6 +1729,7 @@ async def lifespan(
                 gpu_scheduler
             ),
             local_fallback=settings.local_model_fallback,
+            local_models=bool(settings.model_profiles),
         )
     )
 
@@ -1750,10 +1758,13 @@ async def lifespan(
             "[API] Loading AI runtime..."
         )
 
-        await inference.warm(
-            settings.hub_model_key,
-            stage=InferenceStage.CONTROL_ROUTING,
-        )
+        if settings.model_profiles:
+            await inference.warm(
+                settings.hub_model_key,
+                stage=InferenceStage.CONTROL_ROUTING,
+            )
+        else:
+            print("[API] No local model is configured: every model step runs on the user's connection.")
 
         hub = (
             build_hub(

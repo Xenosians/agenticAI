@@ -208,6 +208,21 @@ class ComposeContractTests(unittest.TestCase):
         self.reject(lambda s: s["backend"]["environment"].update(TRUSTED_PROXIES="0.0.0.0/0"), "trusted_proxy_binding_mismatch")
         self.reject(lambda s: s["backend"]["environment"].pop("TRUSTED_PROXIES"), "trusted_proxy_binding_mismatch")
 
+    def test_only_the_service_network_may_make_internal_calls(self):
+        """The AI hands its results to Phoenix from the private service network. Without that range
+        Phoenix answers those calls with 404 and every result is lost (found 29 Dec 2026)."""
+        subnet = self.model["networks"]["service"]["ipam"]["config"][0]["subnet"]
+        self.assertEqual(self.model["services"]["backend"]["environment"]["INTERNAL_ALLOWED_CIDRS"], subnet)
+        self.reject(lambda s: s["backend"]["environment"].update(INTERNAL_ALLOWED_CIDRS="0.0.0.0/0"), "internal_network_binding_mismatch")
+        self.reject(lambda s: s["backend"]["environment"].pop("INTERNAL_ALLOWED_CIDRS"), "internal_network_binding_mismatch")
+
+    def test_the_image_without_local_models_is_a_build_choice(self):
+        """An installation that uses model connections only builds the AI image without PyTorch."""
+        args = self.model["services"]["agentic"]["build"]["args"]
+        self.assertEqual(args["PYTHON_REQUIREMENTS"], "requirements-container.txt")
+        self.assertIn("ARG PYTHON_REQUIREMENTS=requirements-container.txt", (AI / "Dockerfile").read_text())
+        self.assertTrue((AI / "requirements-hosted.txt").is_file())
+
     def test_state_singleton_and_offline_weights_are_required(self):
         self.reject(lambda s: s["agentic"]["environment"].update(APPROVAL_STORE_PATH="/tmp/approvals.sqlite3"), "durable_ai_state_not_persisted")
         self.reject(lambda s: s["agentic"]["environment"].update(APPROVAL_STORE_PATH="/state/../tmp/approvals.sqlite3"), "durable_ai_state_not_persisted")
@@ -356,6 +371,13 @@ class EntrypointTests(unittest.TestCase):
             self.assertIsNotNone(health, "Operations needs its real backend health endpoint on the callback origin")
             self.assertIn("proxy_pass http://phoenix;", health.group(1))
             self.assertIn("proxy_set_header X-Forwarded-Proto https;", health.group(1))
+            # Phoenix never treats a relayed request as internal, so the AI's own calls must arrive
+            # without any forwarding header.
+            for route in ("/api/internal/", "/ai_socket"):
+                internal = re.search(r"location " + re.escape(route) + r"\s*\{([^}]+)\}", private)
+                assert internal is not None, f"the AI needs {route} on the callback origin"
+                self.assertIn("proxy_pass http://phoenix;", internal.group(1))
+                self.assertNotRegex(internal.group(1), r"(?i)forwarded|x-real-ip")
             self.assertNotRegex(private, r"location\s+(?:\^~\s+)?/api/\s*\{")
             self.assertIn("location / { return 404; }", private)
             # Scripts and styles are requested with a content digest (?v=...), so a

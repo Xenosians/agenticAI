@@ -21,6 +21,8 @@ x-backend-env: &backend-env
   # Only nginx, on the private service network, may name the client for
   # per-client sign-in limits; it must equal the network's subnet below.
   TRUSTED_PROXIES: ${SERVICE_SUBNET:-172.29.0.0/24}
+  # The AI hands its results to Phoenix from this network, through nginx's private listener.
+  INTERNAL_ALLOWED_CIDRS: ${SERVICE_SUBNET:-172.29.0.0/24}
   AI_SERVICE_URL: http://agentic:8000
   SURREALDB_URL: http://database:8000
 
@@ -45,7 +47,7 @@ services:
       start_period: 15s
       retries: 4
     restart: unless-stopped
-    security_opt: [no-new-privileges:true]
+    security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
 
   backend:
@@ -62,7 +64,7 @@ services:
     tmpfs: [/tmp]
     stop_grace_period: 45s
     restart: unless-stopped
-    security_opt: [no-new-privileges:true]
+    security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
 
   frontend:
@@ -102,7 +104,7 @@ services:
     tmpfs: [/tmp]
     stop_grace_period: 20s
     restart: unless-stopped
-    security_opt: [no-new-privileges:true]
+    security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
 
   agentic:
@@ -111,6 +113,7 @@ services:
       context: ${AGENTIC_CONTEXT:-..}
       args:
         PYTHON_RUNTIME_IMAGE: ${PYTHON_RUNTIME_IMAGE:?Set the reviewed Python runtime image}
+        PYTHON_REQUIREMENTS: ${PYTHON_REQUIREMENTS:-requirements-container.txt}
     env_file:
       - path: ${AGENTIC_ENV_FILE:?Set a private agentic runtime env file}
         required: true
@@ -158,7 +161,7 @@ services:
     tmpfs: [/tmp]
     stop_grace_period: 60s
     restart: unless-stopped
-    security_opt: [no-new-privileges:true]
+    security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
 
   schema:
@@ -177,7 +180,7 @@ services:
     read_only: true
     tmpfs: [/tmp]
     restart: "no"
-    security_opt: [no-new-privileges:true]
+    security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
 
 networks:

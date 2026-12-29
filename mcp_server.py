@@ -61,6 +61,7 @@ from services.process_runner import (
 )
 
 from services.integration_readiness import integration_readiness
+from tools.unconfigured_providers import UnconfiguredProvider, unconfigured_providers
 from services.openwrt import build_openwrt_service
 from services.provider_links import owner_proxmox_service, owner_tailnet_service, service_for_request
 from services.dns_integrity import build_dns_integrity_service
@@ -336,20 +337,30 @@ def create_mcp_server(
         else Settings()
     )
 
-    directory_service = (
-        directory
-        if directory is not None
-        else build_directory_service(
-            runtime_settings
-        )
-    )
+    # A provider nobody has chosen yet never becomes a simulated one: its tools stay registered and answer that it
+    # is not set up.
+    unchosen = unconfigured_providers(runtime_settings, given={
+        "directory": directory, "ticketing": ticketing, "assets": assets, "knowledge": knowledge,
+    })
+
+    def provider(family, given, build):
+        if given is not None:
+            return given
+        return unchosen[family] if family in unchosen else build(runtime_settings)
+
+    def built_on(source, build, *more):
+        """A service that works on a provider; one that is not set up stands in for the service too."""
+        return source if isinstance(source, UnconfiguredProvider) else build(source, *more)
+
+    directory_service = provider("directory", directory, build_directory_service)
 
     account_lifecycle_service = (
         account_lifecycle
         if account_lifecycle
         is not None
-        else build_account_lifecycle_service(
-            directory_service
+        else built_on(
+            directory_service,
+            build_account_lifecycle_service,
         )
     )
 
@@ -362,8 +373,9 @@ def create_mcp_server(
     account_creation_service = (
         account_creation
         if account_creation is not None
-        else build_account_creation_service(
+        else built_on(
             directory_service,
+            build_account_creation_service,
             credential_store,
             runtime_settings,
         )
@@ -373,35 +385,25 @@ def create_mcp_server(
         access_mutations
         if access_mutations
         is not None
-        else build_access_mutation_service(
-            directory_service
+        else built_on(
+            directory_service,
+            build_access_mutation_service,
         )
     )
 
-    asset_service = (
-        assets
-        if assets is not None
-        else build_asset_service(
-            runtime_settings
-        )
-    )
+    asset_service = provider("assets", assets, build_asset_service)
 
     asset_mutation_service = (
         asset_mutations
         if asset_mutations
         is not None
-        else build_asset_mutation_service(
-            asset_service
+        else built_on(
+            asset_service,
+            build_asset_mutation_service,
         )
     )
 
-    knowledge_service = (
-        knowledge
-        if knowledge is not None
-        else build_knowledge_service(
-            runtime_settings
-        )
-    )
+    knowledge_service = provider("knowledge", knowledge, build_knowledge_service)
 
     jira_project_service = (
         build_jira_project_read_service(
@@ -415,20 +417,15 @@ def create_mcp_server(
         )
     )
 
-    ticket_service = (
-        ticketing
-        if ticketing is not None
-        else build_request_scoped_ticket_service(
-            runtime_settings
-        )
-    )
+    ticket_service = provider("ticketing", ticketing, build_request_scoped_ticket_service)
 
     ticket_mutation_service = (
         ticket_mutations
         if ticket_mutations
         is not None
-        else build_ticket_mutation_service(
-            ticket_service
+        else built_on(
+            ticket_service,
+            build_ticket_mutation_service,
         )
     )
 
@@ -437,6 +434,9 @@ def create_mcp_server(
             "ITSM Tools"
         )
     )
+    server.unconfigured_tools = {
+        capability: missing for missing in unchosen.values() for capability in missing.capabilities
+    }
 
     # ============================================================
     # DIRECTORY / IDENTITY
@@ -460,8 +460,9 @@ def create_mcp_server(
         server,
         account_lifecycle_service,
         account_creation_service,
-        build_password_reset_service(
+        built_on(
             directory_service,
+            build_password_reset_service,
             credential_store,
             runtime_settings,
         ),
@@ -809,8 +810,8 @@ def register_capability_signatures() -> None:
 
     Explicit in-memory providers supply registration dependencies only. The
     server is discarded: no transport, tool call, provider result or acceptance
-    evidence is produced. Ordinary MCP startup still requires real configuration
-    or a deliberately selected demo/test backend.
+    evidence is produced. In an ordinary start, a provider nobody has chosen answers
+    "not configured"; a simulated one is only ever a deliberate choice.
     """
     create_mcp_server(settings=_SignatureSettings(
         _env_file=None, directory_backend="mock", ticketing_backend="mock",
