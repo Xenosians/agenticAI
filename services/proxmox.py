@@ -2198,6 +2198,26 @@ class ProxmoxService:
                                         self._post_refusal(response) + " Nothing was changed.")
         receipt.update(changed=True, retry_safe=False)
         try:
+            started = response.json().get("data")
+        except (ValueError, UnicodeError, AttributeError):
+            started = None
+        if started is not None:
+            # Proxmox grows the disk in a task of its own, and the configuration shows the new size only once that
+            # task has ended. Versions that answer with nothing have already applied it.
+            upid, failure = self._task_response(response, node, receipt)
+            if failure is not None:
+                return failure
+            task = self._follow_task(node, upid, deadline_seconds=CONFIG_TASK_DEADLINE_SECONDS, sleep=sleep, clock=clock)
+            if task is None:
+                return self._change_outcome(receipt, False, "outcome_unknown",
+                                            f"Proxmox task {upid} had not finished in time; check the disk "
+                                            "before trying again.")
+            exit_status = task.get("exitstatus") if isinstance(task.get("exitstatus"), str) else None
+            receipt["task_exit_status"] = exit_status[:300] if exit_status else exit_status
+            if exit_status != "OK":
+                return self._change_outcome(receipt, False, "failed",
+                                            f"Proxmox task {upid} ended with: {receipt['task_exit_status']}")
+        try:
             current = self._get(f"/nodes/{node}/{guest['type']}/{vmid}/config")
             observed = _disk_size_bytes(current.get(disk)) if isinstance(current, dict) else None
         except (httpx.HTTPError, RuntimeError, ProviderResourceNotFound):

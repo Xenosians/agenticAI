@@ -22,7 +22,7 @@ def ok(request, data):
 class FakeCluster:
     """A small Proxmox: inventory, configs, snapshots, tasks, storage and new guests."""
 
-    def __init__(self, *, digests=None, task_polls=1, exitstatus="OK", inventory_lag=False):
+    def __init__(self, *, digests=None, task_polls=1, exitstatus="OK", inventory_lag=False, resize_task=False):
         self.guests = {
             990: {"type": "lxc", "node": "pve-a", "name": "test-lab-guest", "status": "stopped",
                   "config": {"cores": 1, "memory": 128, "onboot": 0, "tags": "lab",
@@ -43,6 +43,10 @@ class FakeCluster:
         # status/current already carry it.
         self.inventory_lag = inventory_lag
         self.fresh = set()
+        # Live Proxmox 9.2 (29 Dec 2026): a resize answers with its task, and the configuration shows the
+        # new size only once that task has ended. Older versions answered with nothing.
+        self.resize_task = resize_task
+        self.growing = []
 
     def rows(self):
         rows = []
@@ -72,6 +76,10 @@ class FakeCluster:
         if "/tasks/" in path and path.endswith("/status"):
             if len([call for call in self.calls if call[1] == path]) < self.task_polls:
                 return ok(request, {"status": "running"})
+            if self.exitstatus == "OK":
+                for config, name, value in self.growing:
+                    config[name] = value
+            self.growing = []
             return ok(request, {"status": "stopped", "exitstatus": self.exitstatus})
         if path.startswith("/api2/json/nodes/pve-a/storage/") and path.endswith("/content"):
             return ok(request, self.volumes)
@@ -127,8 +135,12 @@ class FakeCluster:
                     value = guest["config"][name]
                     previous = int(value.split("size=")[1].split("G")[0])
                     grown = previous + int(body["size"].lstrip("+").rstrip("G"))
-                    guest["config"][name] = value.split(",size=")[0] + f",size={grown}G"
+                    grown_value = value.split(",size=")[0] + f",size={grown}G"
                     self.digests[vmid] = f"d{vmid}-{len(self.calls)}"
+                    if self.resize_task:
+                        self.growing.append((guest["config"], name, grown_value))
+                        return ok(request, UPID)
+                    guest["config"][name] = grown_value
                     return ok(request, None)
                 if tail == ["clone"] and method == "POST":
                     newid = int(body["newid"])
@@ -274,6 +286,30 @@ def test_grow_only_disk_resize_reads_the_new_size_back():
     assert (receipt["ok"], receipt["verification_ok"]) == (True, True)
     assert receipt["previous_bytes"] == 8 * 1024 ** 3 and receipt["new_bytes"] == 12 * 1024 ** 3
     assert fake.writes() == [("PUT", "/api2/json/nodes/pve-a/qemu/101/resize")]
+
+
+def _grow_db(fake):
+    return run(fake, lambda service, clock: service.guest_resize_disk(
+        "pve-a", 101, disk="scsi0", grow_gib=4, expected_type="qemu", expected_name="db",
+        expected_digest="d101", sleep=clock.sleep, clock=clock.monotonic))
+
+
+def test_a_disk_resize_waits_for_its_task_before_reading_the_size_back():
+    """Live 29 Dec 2026: growing VM 994's disk answered "failed" although it worked, because the size was read
+    back while Proxmox's own task was still running."""
+    fake = FakeCluster(resize_task=True, task_polls=3)
+    receipt = _grow_db(fake)
+    assert (receipt["ok"], receipt["status"], receipt["verification_ok"]) == (True, "executed", True)
+    assert receipt["new_bytes"] == 12 * 1024 ** 3 and receipt["upid"] == UPID
+    assert fake.writes() == [("PUT", "/api2/json/nodes/pve-a/qemu/101/resize")]
+
+
+def test_a_disk_resize_reports_a_failed_or_unfinished_task_as_what_it_is():
+    failed = _grow_db(FakeCluster(resize_task=True, exitstatus="lvextend failed: no space left"))
+    assert (failed["ok"], failed["status"]) == (False, "failed")
+    assert "no space left" in failed["error"]
+    unfinished = _grow_db(FakeCluster(resize_task=True, task_polls=10 ** 6))
+    assert (unfinished["ok"], unfinished["status"], unfinished["retry_safe"]) == (False, "outcome_unknown", False)
 
 
 def test_a_disk_that_is_not_part_of_the_guest_is_refused_before_any_write():
