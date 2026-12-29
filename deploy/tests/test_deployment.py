@@ -445,6 +445,15 @@ class EntrypointTests(unittest.TestCase):
                     self.assertEqual(result.stdout.strip(), f"{name}: eol: lf")
                     self.assertNotIn(b"\r", (repository / name).read_bytes())
 
+    def test_the_access_log_keeps_no_query_string(self):
+        """A password link carries its single-use token in the page's address, and nginx logged it (29 Dec 2026)."""
+        template = (FRONTEND / "docker/nginx.conf.template").read_text()
+        logs = re.findall(r"access_log ([^;]+);", template)
+        self.assertEqual(logs, ["/dev/stdout without_query"])
+        written, = re.findall(r"log_format without_query ([^;]+);", template)
+        for variable in (r"\$request\b(?!_)", r"\$request_uri", r"\$args", r"\$query_string", r"\$http_referer"):
+            self.assertNotRegex(written, variable)
+
     def test_ai_readiness_requires_the_real_service_receipt(self):
         health = module(AI / "docker/healthcheck.py", "ai_container_health")
         class Response:
