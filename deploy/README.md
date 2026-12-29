@@ -301,7 +301,8 @@ are those of the server Coolify deploys to:
 1. Load the three application images there (`docker save ... | ssh ... docker load`).
    They are never pulled or built on it.
 2. Create the private files and directories there, readable by root and the
-   container users only. The printed file names them and holds none of their
+   container users only. Copy `tailnet-serve.json` as well and name it in
+   `TAILNET_SERVE_FILE`. The printed file names them and holds none of their
    values; Coolify leaves mounted files alone when they must already exist.
 3. Create the service and deploy it. The database structure is prepared before
    the backend starts, in every deployment.
