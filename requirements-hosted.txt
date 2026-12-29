@@ -11,6 +11,7 @@ fastapi
 uvicorn
 pydantic-settings
 python-dotenv
+pyyaml
 httpx
 websockets
 cryptography
