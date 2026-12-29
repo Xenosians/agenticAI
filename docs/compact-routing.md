@@ -60,7 +60,8 @@ tool routing table. It preserves registered owners of shared tools and widens th
 candidate set when the initial boundary is ambiguous.
 
 Weak evidence, uncovered request clauses, unresolved ties or an oversized packet
-cause broad local routing. Unknown specialists, unknown capabilities and invalid
+cause routing with the full catalog: on the selected connection when its request
+limit admits it, otherwise on the local Hub. Unknown specialists, unknown capabilities and invalid
 ownership in a selector result are rejected. Compact descriptions are rebuilt from
 the registry, rather than accepted from a selector or a user dataset.
 
@@ -94,9 +95,10 @@ Trusted callers supply a stage; a model name does not determine policy.
 | `CONTROL_ROUTING` | Configured local Hub | No | Not applicable |
 | `CANDIDATE_NARROWING` | Local; current selector is deterministic | No | Not applicable |
 | `SEMANTIC_ROUTING` | Selected connection, or local default | No | 5,000 / 768 |
+| `SEMANTIC_ROUTING_BROAD` | Selected connection whose limit admits the full catalog | No | 24,000 / 768 |
 | `SPECIALIST_REASONING` | Selected connection, or local default | No | 6,000 / 1,024 |
-| `PRIMARY_RESPONSE` | Selected connection, or local default | Yes, if selected | 6,000 / 1,024 |
-| `SYNTHESIS` | Selected connection, or local default | Yes, if selected | 6,000 / 1,024 |
+| `PRIMARY_RESPONSE` | Selected connection, or local default | Yes, if that model may read it | 6,000 / 1,024 |
+| `SYNTHESIS` | Selected connection, or local default | Yes, if that model may read it | 6,000 / 1,024 |
 | `NETWORKING` | Dedicated local profile | No | Not applicable |
 | `NETWORKING_SELECTED` | Selected connection, with explicit owner opt-in | No | 6,000 / 1,024 |
 | `REPAIR` | Inherits the explicitly named original stage | Inherits original stage | Inherits original stage |

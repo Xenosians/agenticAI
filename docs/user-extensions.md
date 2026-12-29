@@ -47,10 +47,13 @@ environment and provider options. Account credentials from the host are not inhe
 
 Selecting a connection applies to compact semantic routing, specialist reasoning,
 direct answers and synthesis. A deterministic local search first narrows the
-trusted tool catalog. A weak, ambiguous or oversized candidate packet falls back
-to broad routing on the configured local Hub model. Candidate selection does not
-authorize actions: the full registry, semantic contract and ToolGateway still
-validate the proposal. Keep the local Hub profile configured even when using an API.
+trusted tool catalog. A weak, ambiguous or oversized candidate packet needs the
+full catalog instead: on the selected connection when its request limit admits
+that, otherwise on the local Hub model. An installation without a local model
+cannot answer such a message on a connection with a small limit
+([external providers](deployment/external-providers.md#the-request-limit-matters-most)).
+Candidate selection does not authorize actions: the full registry, semantic
+contract and ToolGateway still validate the proposal.
 
 External semantic routing has a total request ceiling of 5,000 estimated tokens
 and an output ceiling of 768. External specialist reasoning, direct answers and
@@ -60,8 +63,7 @@ tokenization and CLI overhead may differ. Mandatory instructions and the current
 request are never silently truncated to fit. An oversized mandatory request is
 rejected before dispatch, and routing permits at most one contract repair.
 
-Broad control routing stays local, independent of model names. Networking stays
-on its dedicated local profile unless the signed-in owner explicitly chooses
+Networking stays on its dedicated local profile unless the signed-in owner explicitly chooses
 **Use this connection for networking** in that model's settings. This option works
 with HTTP, Pi, OpenCode, installed local profiles, and admitted uploaded models.
 An outbound connection receives the networking request and disclosed capability

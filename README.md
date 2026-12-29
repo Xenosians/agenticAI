@@ -108,7 +108,7 @@ Use a Python environment with a PyTorch build compatible with your hardware. Loc
 ```bash
 python -m venv .venv
 # Activate .venv using your shell's activation command.
-python -m pip install -r requirements-dev.txt fastapi uvicorn
+python -m pip install -r requirements-dev.txt
 ```
 
 An installation that uses model connections only can install `requirements-hosted.txt` instead: the same service without PyTorch and its companions. Dependencies are not fully locked, so a fresh environment may need version alignment.
@@ -147,11 +147,11 @@ python -m pip install -r requirements-training.txt
 
 ## Models, harnesses, and datasets
 
-The frontend lets signed-in users save, probe, and select their own model connections. Local models remain the default. API credentials are encrypted in the owner-scoped extension store; hosted services still require suitable account access, credentials, and quota.
+The frontend lets signed-in users save, probe, and select their own model connections. Without a selected connection, configured local models are used. API credentials are encrypted in the owner-scoped extension store; hosted services still require suitable account access, credentials, and quota.
 
 Pi and OpenCode provide inference only: their native tool execution is disabled. Application policy, approvals, and ToolGateway continue to govern tools. The networking specialist keeps its existing model and receives no additional private dataset context.
 
-The MVP focuses on completing supported ITSM actions through this guarded tool path. Explicit inference stages keep broad catalog routing local and apply separate routing/reasoning budgets to external adapters. See [compact routing and verification](docs/compact-routing.md) for current evidence and remaining acceptance work.
+The MVP focuses on completing supported ITSM actions through this guarded tool path. Explicit inference stages apply separate routing/reasoning budgets to external adapters; the full tool catalog goes to a selected connection only when its request limit admits it. See [compact routing and verification](docs/compact-routing.md) for current evidence and remaining acceptance work.
 
 Reference uploads accept text/Markdown; training uploads accept reviewed JSONL. Importing training data does not start training or promote a model. Private model/dataset jobs are excluded from automatic shared training capture. See [user extensions](docs/user-extensions.md) for formats, upload limits, allowed origins, storage, and API commands.
 
@@ -175,10 +175,13 @@ The [tool acceptance matrix](docs/tool-acceptance-matrix.md) inventories every r
 - The Plugin Store (a section of the Store page) lists the runtime Lua plugin inventory. Phoenix keeps owner-scoped extension records with registration, review, activation, revocation, an on/off switch and an audit trail, but stores no plugin source yet and Lua dispatch does not read those records, so a record does not change which plugins run. The MCP Tool Store lets each owner turn individual tools off (the gateway then refuses them with `tool_disabled_by_owner`); it reports registered capabilities, not provider health.
 - Uploaded models reject custom executable code and pickle weights. Format admission does not guarantee inference quality or sufficient GPU memory.
 - Ambiguous mutation outcomes require reconciliation; they are not automatically retried.
-- Multi-worker sharing of extension/upload storage and a unified three-repository deployment are not implemented.
+- Several AI processes sharing one extension/upload storage are not supported.
 
 ## More detail
 
+- [Any model, any machine: how Janus stays independent](docs/architecture/provider-agnostic-architecture.md)
+- Deployment: [one machine](docs/deployment/standalone-local.md), [services on Proxmox](docs/deployment/hybrid-proxmox.md), [external providers](docs/deployment/external-providers.md), [containers and Coolify](deploy/README.md)
+- Operation: [memory of local models](docs/operations/model-resource-management.md), [privacy and secrets](docs/operations/privacy-and-secret-management.md)
 - [User models, harnesses, datasets, and workflow validation](docs/user-extensions.md)
 - [Extension stores, MCP catalog and Lua plugin lifecycle](docs/extension-stores.md)
 - [Account → Jira ticket → mailer](docs/account-ticket-workflow.md)
