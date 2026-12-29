@@ -7,6 +7,8 @@ x-backend-build: &backend-build
   args:
     ELIXIR_BUILD_IMAGE: ${ELIXIR_BUILD_IMAGE:?Set the reviewed Elixir build image}
     DEBIAN_RUNTIME_IMAGE: ${DEBIAN_RUNTIME_IMAGE:?Set the matching Debian runtime image}
+  # Coolify deletes unused images every night, and these cannot be pulled again. It skips this label.
+  labels: &image-labels {coolify.managed: "true"}
 
 x-backend-env: &backend-env
   PHX_SERVER: "true"
@@ -74,6 +76,7 @@ services:
       args:
         NIM_BUILD_IMAGE: ${NIM_BUILD_IMAGE:?Set the reviewed Nim build image}
         NGINX_RUNTIME_IMAGE: ${NGINX_RUNTIME_IMAGE:?Set the reviewed Alpine nginx image}
+      labels: *image-labels
     environment:
       PUBLIC_HOST: ${PUBLIC_HOST:?Set the certificate hostname}
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?Set the external HTTPS origin}
@@ -114,6 +117,7 @@ services:
       args:
         PYTHON_RUNTIME_IMAGE: ${PYTHON_RUNTIME_IMAGE:?Set the reviewed Python runtime image}
         PYTHON_REQUIREMENTS: ${PYTHON_REQUIREMENTS:-requirements-container.txt}
+      labels: *image-labels
     env_file:
       - path: ${AGENTIC_ENV_FILE:?Set a private agentic runtime env file}
         required: true

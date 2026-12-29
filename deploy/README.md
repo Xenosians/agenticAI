@@ -308,10 +308,13 @@ are those of the server Coolify deploys to:
    the backend starts, in every deployment.
 
 Set a value that must stay private in those files, not in Coolify's own
-environment variables: Coolify hands those to every container of the stack. Its
-nightly clean-up removes unused images, so load a new version just before
-deploying it. For an update, load the new images, replace the Compose text and
-deploy again.
+environment variables: Coolify hands those to every container of the stack. For an
+update, load the new images, replace the Compose text and deploy again.
+
+Every night Coolify deletes images that no container uses. The application images
+cannot be pulled again, so `janus.py build` gives them the label
+`coolify.managed=true`, which Coolify skips. If you build them another way, set
+that label yourself; otherwise a stack that is stopped overnight cannot start.
 
 When the operator's reviewed inputs are ready, the deliberate deployment sequence
 is below. These commands are documentation, not actions already performed:

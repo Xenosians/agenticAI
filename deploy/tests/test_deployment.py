@@ -391,6 +391,13 @@ class CoolifyTests(unittest.TestCase):
             self.assertEqual(service.get("pull_policy"), "never" if application else None, name)
             self.assertNotIn("build", service)
 
+    def test_its_nightly_clean_up_keeps_the_application_images(self):
+        """Coolify deletes every image that no container uses, unless it has this label. Ours cannot be pulled again,
+        so a stack that is stopped overnight could not start afterwards."""
+        model = validation.render_compose(self.env, private_ca=True, tailnet=True)
+        for name in ("schema", "backend", "frontend", "agentic"):
+            self.assertEqual(model["services"][name]["build"].get("labels"), {"coolify.managed": "true"}, name)
+
     def test_coolify_leaves_the_mounted_files_alone(self):
         """Coolify copies a mounted file into its own database and writes it back, unless the path must exist already."""
         mounts = [volume for service in self.services.values() for volume in service.get("volumes", [])]
