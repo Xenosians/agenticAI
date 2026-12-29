@@ -47,6 +47,11 @@ def test_invalid_observations_are_not_exported(change):
         metric_payload(observation(**change), attempt=1, event_id="a" * 32)
 
 
+def test_an_uploaded_model_counts_as_local():
+    # Contract audit, 29 Dec 2026 (D10): its label was on no list, so its metrics were dropped without a word.
+    assert metric_payload(observation(adapter="uploaded"), attempt=1, event_id="c" * 32)["adapter"] == "local"
+
+
 def test_scopes_bind_events_to_each_job_and_attempt_and_restore_parent(monkeypatch):
     async def scenario():
         received = []

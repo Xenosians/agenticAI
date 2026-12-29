@@ -50,16 +50,18 @@ def metric_payload(metric, *, attempt: int, event_id: str) -> dict:
             or not isinstance(event_id, str) or not re.fullmatch(r"[0-9a-f]{32}", event_id)):
         raise ValueError("Invalid metric identity")
     stage, repair = metric.stage, metric.repair_of
+    # An uploaded model runs on this machine. Phoenix and the page know no label of its own for it.
+    adapter = "local" if metric.adapter == "uploaded" else metric.adapter
     if stage not in _STAGES or (repair is not None and repair not in _STAGES):
         raise ValueError("Invalid observed stage")
-    if metric.operation not in {"generate", "warm"} or metric.adapter not in _ADAPTERS or metric.outcome not in _OUTCOMES:
+    if metric.operation not in {"generate", "warm"} or adapter not in _ADAPTERS or metric.outcome not in _OUTCOMES:
         raise ValueError("Invalid observation category")
     role = metric.role
     if role is not None and (not isinstance(role, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", role)):
         raise ValueError("Invalid observed role")
     return {
         "attempt": attempt, "event_id": event_id, "stage": stage,
-        "operation": metric.operation, "adapter": metric.adapter, "outcome": metric.outcome,
+        "operation": metric.operation, "adapter": adapter, "outcome": metric.outcome,
         "role": role, "repair_of": repair,
         "duration_ms": _milliseconds(metric.total_seconds, required=True),
         "queue_ms": _milliseconds(metric.queue_wait_seconds),

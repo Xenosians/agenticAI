@@ -32,6 +32,7 @@ from pydantic import (
     Field,
     StrictBool,
     StrictInt,
+    StrictInt,
     model_validator,
 )
 
@@ -135,6 +136,8 @@ class AgentRunRequest(
 class ConversationTurn(
     BaseModel
 ):
+    model_config = ConfigDict(extra="forbid")
+
     role: str = Field(
         pattern="^(user|assistant)$"
     )
@@ -164,11 +167,15 @@ class ConversationTurn(
 class JobExecuteRequest(
     BaseModel
 ):
+    # As strict as Phoenix's schema (contracts/v1/internal/ai-job-execute-request.schema.json): a field this AI does
+    # not know is refused, never ignored. A new field goes into the AI first.
+    model_config = ConfigDict(extra="forbid")
+
     job_id: str = Field(
         min_length=1
     )
 
-    attempt: int = Field(
+    attempt: StrictInt = Field(
         ge=1
     )
 
@@ -194,6 +201,8 @@ class JobExecuteRequest(
     @model_validator(mode="after")
     def validate_workflow_binding(self):
         verify_workflow_binding(self.workflow_contract, self.workflow_contract_hash)
+        if self.submission_id is None and "submission_id" in self.model_fields_set:
+            raise ValueError("submission_id is left out when there is none, never null")
         return self
 
 
