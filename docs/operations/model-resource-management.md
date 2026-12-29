@@ -51,9 +51,10 @@ Look at the free memory (`nvidia-smi`) during the longest request you expect, no
 
 ## Without a graphics card
 
-Use a connection. That can be a small model on an ordinary server: llama.cpp with a 0.5B model answered at about 31 tokens
-per second on a laptop processor without a graphics card, but a whole request took 67 seconds, and the one request we tried
-that needed a tool failed. Loading models inside Janus without a graphics card is not tested, and uploads are refused there.
+Use a connection to a capable model. A very small one on an ordinary server is not enough. llama.cpp with a 0.5B model wrote
+about 31 tokens per second on a laptop processor without a graphics card, but as the only connection it answered none of
+seven test questions: three needed the full list of tools, which is larger than its request limit, and for the other four it
+wrote no valid plan. Loading models inside Janus without a graphics card is not tested, and uploads are refused there.
 
 ## Model files
 
