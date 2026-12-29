@@ -173,6 +173,9 @@ The machine owner's queue (`services/ticket_queue.py`; switched from chat,
   then, with auto-complete on, moves the ticket to the owner's done status. A
   comment that fails or cannot be confirmed leaves the ticket open for the
   owner (`needs_owner`); a planned change that never happened is never closed.
+- **Looking is not fixing.** A report that something is broken stays open after a
+  job that only looked: the comment holds what was found (`no_change_made`).
+  Reading the queued ticket itself is no evidence at all (`no_action`).
 
 ## Mock provider
 

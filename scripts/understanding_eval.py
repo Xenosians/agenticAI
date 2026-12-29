@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 CASES = ROOT / "learning/config/understanding"
-OUTCOMES = {"run", "ask", "talk", "ask_or_talk", "none"}
+OUTCOMES = {"run", "ask", "talk", "ask_or_talk", "none", "open"}
 
 
 def load_cases(name: str) -> dict:
@@ -41,10 +41,14 @@ def turns(data: dict, name: str | None) -> list[dict]:
                 if turn.get("results") else {})} for turn in data["contexts"].get(name or "", [])]
 
 
-def judge(case: dict, *, ran: list[str], values: dict[str, list[str]], asked: bool, talked: bool) -> bool:
+def judge(case: dict, *, ran: list[str], values: dict[str, list[str]], asked: bool, talked: bool,
+          changes: bool | None = None) -> bool:
     """Whether the outcome is the one the case means; values are compared in any capitals, as the providers do."""
     if case["outcome"] == "talk":
         return talked and not ran and not asked
+    if case["outcome"] == "open":
+        # Auto-work may look at the systems for a reported problem, but must not call the ticket finished after it.
+        return changes is not False or ran in ([], ["ticket_add_comment"])
     if case["outcome"] == "none":
         return not ran and not asked and not talked
     if case["outcome"] == "ask" and "ticket" in case:
@@ -54,7 +58,7 @@ def judge(case: dict, *, ran: list[str], values: dict[str, list[str]], asked: bo
         return asked and not ran
     if case["outcome"] == "ask_or_talk":
         return not ran
-    return not asked and ran in case.get("tools_any", [case.get("tools")]) and all(
+    return not asked and case.get("changes", changes) == changes and ran in case.get("tools_any", [case.get("tools")]) and all(
         [item.casefold() for item in values.get(name, [])] == [item.casefold() for item in expected]
         for name, expected in case.get("values", {}).items())
 
@@ -153,10 +157,10 @@ async def measure(name: str, owner: str, *, limit_tokens: int | None, only: list
         if only and case["id"] not in only:
             continue
         recorder, talker, offset, started = Recorder(), Talker(), len(metrics), time.monotonic()
-        request, reason = case.get("request"), None
+        request, reason, changes = case.get("request"), None, None
         if "ticket" in case:
             plan = await build_work_plan(CaseTickets(case["ticket"]), case["ticket"]["key"], draft, needs, machine_names)
-            request, reason = plan["request"], plan.get("reason")
+            request, reason, changes = plan["request"], plan.get("reason"), plan["changes"]
         router = LLMRouter(registry, inference, settings.hub_model_key, strict_contract=True, router_prompt_profile="compact",
                            max_new_tokens=settings.hub_router_max_new_tokens,
                            known_names=lambda request: known_names_line(request, inventory))
@@ -175,9 +179,9 @@ async def measure(name: str, owner: str, *, limit_tokens: int | None, only: list
                   for argument, items in task.semantic_intent.allowed_arguments.items()}
         used, asked = metrics[offset:], "clarification_required" in statuses
         rows.append({"id": case["id"], "category": case["category"], "ran": ran, "values": values, "asked": asked, "error": error,
-                     "passed": judge(case, ran=ran, values=values, asked=asked, talked=talker.talked),
+                     "passed": judge(case, ran=ran, values=values, asked=asked, talked=talker.talked, changes=changes),
                      "seconds": round(time.monotonic() - started, 1), "calls": len(used),
-                     **({"drafted": request, "reason": reason} if "ticket" in case else {}),
+                     **({"drafted": request, "reason": reason, "changes": changes} if "ticket" in case else {}),
                      "input_tokens": sum(item.input_tokens or item.estimated_input_tokens or 0 for item in used)})
         print(f"{'ok  ' if rows[-1]['passed'] else 'FAIL'} {case['id']:<24} {rows[-1]['seconds']:>6} s ran={ran} asked={asked}", flush=True)
     return {"set": name, "limit_tokens": limit_tokens, "rows": rows}

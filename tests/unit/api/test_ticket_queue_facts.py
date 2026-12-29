@@ -2,7 +2,12 @@
 change was verified, and whether its plan held a change at all. Read only from trusted fields of the job result:
 each step's status, the trusted tool result, and the Hub's validated semantic effect.
 """
+import asyncio
+from types import SimpleNamespace
+
+from api.app import record_queue_outcome
 from api.ticket_queue import queue_job_facts
+from services.ticket_queue import TicketQueue
 
 
 def step(tool, answer, *, effect="read", status="success", result=None):
@@ -54,6 +59,39 @@ def test_a_failed_job_keeps_its_error_and_retries():
     status, error, retryable, evidence, _changed, _planned = queue_job_facts(
         {"status": "error", "error": "model_timeout", "results": []})
     assert (status, error, retryable, evidence) == ("failed", "model_timeout", True, [])
+
+
+OWN_TICKET = [
+    step("ticket_comments", "SUP-33 has 1 comment.", result={"ok": True, "status": "success", "ticket_key": "SUP-33"}),
+    step("ticket_get", "SUP-33 is Open.", result={"ok": True, "status": "success", "ticket": {"key": "SUP-33"}}),
+]
+
+
+def test_reading_the_queued_ticket_itself_is_not_evidence():
+    """Live 29 Dec 2026, SUP-33 ("the VPN does not work for me"): the draft was "Read all comments on SUP-33". Such a job
+    only looked at the question."""
+    job = {"status": "success", "results": OWN_TICKET}
+    assert queue_job_facts(job, "SUP-33")[3] == []
+    # Another ticket's reading can be what was asked for, and a comment on the ticket is an action.
+    assert len(queue_job_facts(job, "SUP-41")[3]) == 2
+    asked = step("ticket_add_comment", "Commented on SUP-33.", effect="mutation",
+                 result={"ok": True, "status": "success", "ticket_key": "SUP-33"})
+    assert queue_job_facts({"status": "success", "results": [asked]}, "SUP-33")[3] == [
+        "ticket_add_comment: Commented on SUP-33."]
+
+
+def test_a_job_that_only_read_its_own_ticket_never_closes_it(tmp_path):
+    closed = []
+    queue = TicketQueue(tmp_path / "ticket-queue.json", owner="owner-one",
+                        commenter=lambda entry, *rest: {"ok": True, "comment_id": "1"},
+                        completer=lambda entry, *rest: closed.append(entry["ticket_key"]) or {"ok": True, "status": "Done"})
+    queue.configure("owner-one", enabled=True, auto_complete=True)
+    queue.enqueue("owner-one", "SUP-33", request="Read all comments on SUP-33.", planned_change=False)
+    job = SimpleNamespace(submission_id=queue.claim()["submission_id"], job_id="0123abcd")
+    asyncio.run(record_queue_outcome(SimpleNamespace(ticket_queue=queue), job,
+                                     result_dict={"status": "success", "results": OWN_TICKET}))
+    entry = queue.latest_for_ticket("owner-one", "SUP-33")
+    assert (entry["state"], entry["last_error"], closed) == ("needs_owner", "no_action", [])
 
 
 def comment_step(allowed=("ticket_add_comment",), status="clarification_required"):

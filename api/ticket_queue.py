@@ -385,20 +385,21 @@ def queue_job_outcome(result_dict: dict) -> tuple[str, str | None, bool]:
     return status, result_dict.get("error") or result_dict.get("answer"), True
 
 
-def queue_job_facts(result_dict: dict) -> tuple[str, str | None, bool, list[str], bool, bool]:
+def queue_job_facts(result_dict: dict, ticket_key: str | None = None) -> tuple[str, str | None, bool, list[str], bool, bool]:
     """(status, error, retryable, evidence, changed, planned_change) for one finished job, for the ticket queue.
 
     Owner decision, 15 Dec 2026 22:3x: "Reads and ticket comments run on their own; any change waits for my
     approval", and a finished ticket is commented with evidence before it is closed. So a completed job is reported
     as completed with its evidence (each successful step's trusted answer), whether a governed change was verified,
     and whether the Hub's validated plan held a change at all; the queue decides from those facts. Nothing here is
-    model prose: evidence comes from tool answers, the effect from the validated semantic intent.
+    model prose: evidence comes from tool answers, the effect from the validated semantic intent. Reading the queued
+    ticket (``ticket_key``) itself is no evidence.
     """
     from api.app import completion_status
     from services.ticket_result_comment import evidence_lines
 
     status = completion_status(result_dict)
-    evidence = evidence_lines(result_dict)
+    evidence = evidence_lines(result_dict, ticket_key)
     changed = _verified_action(result_dict)
     planned = _planned_change(result_dict)
     if status in {"denied", "outcome_unknown"}:

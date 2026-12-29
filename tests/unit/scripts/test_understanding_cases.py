@@ -63,6 +63,16 @@ def test_a_ticket_question_is_a_comment_on_that_ticket_and_an_impossible_one_doe
     assert not judge({"outcome": "none"}, ran=["ticket_add_comment"], values={}, asked=False, talked=False)
 
 
+def test_a_reported_problem_is_not_finished_by_a_look():
+    case = {"outcome": "open", "ticket": {"key": "OPS-77"}}
+    look = {"ran": ["network_router_health"], "values": {}, "asked": False, "talked": False}
+    assert judge(case, **look, changes=True) and not judge(case, **look, changes=False)
+    assert judge(case, **{**look, "ran": ["ticket_add_comment"]}, changes=False) and judge(case, **{**look, "ran": []}, changes=None)
+    # A case may also say whether its ticket needs a change.
+    question = {"outcome": "run", "tools": ["network_router_health"], "changes": False}
+    assert judge(question, **look, changes=False) and not judge(question, **look, changes=True)
+
+
 def test_earlier_turns_carry_their_saved_results():
     [question, answer] = turns(load_cases("everyday_final"), "ticket")
     assert "result_evidence" not in question

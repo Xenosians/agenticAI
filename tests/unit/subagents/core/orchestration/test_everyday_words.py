@@ -118,6 +118,8 @@ def test_a_draft_asks_a_person_only_for_what_janus_cannot_find_itself(registry):
     needs = capability_needs(registry)
     assert needs["proxmox_guest_start"] == ("machine",) and needs["proxmox_node_load"] == ()
     assert needs["ticket_transition"] == ("ticket_key",) and needs["reset_password"] == ("user_id",)
+    # The draft already holds its ticket: reading that ticket again is never the work.
+    assert not {"ticket_get", "ticket_comments", "ticket_history", "ticket_links"} & set(needs) and "ticket_search" in needs
 
 
 def test_only_registered_names_are_kept(registry):

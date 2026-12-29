@@ -574,7 +574,8 @@ async def record_queue_outcome(
             from api.ticket_queue import queue_job_facts
 
             # Evidence, a verified change and a planned change decide finished work (owner, 15 Dec 2026).
-            status, error, retryable, evidence, changed, planned = queue_job_facts(result_dict)
+            ticket = await asyncio.to_thread(queue.ticket_of, payload.submission_id, payload.job_id)
+            status, error, retryable, evidence, changed, planned = queue_job_facts(result_dict, ticket)
             facts = {"evidence": evidence, "changed": changed, "planned_change": planned}
         await asyncio.to_thread(
             queue.outcome,

@@ -115,7 +115,8 @@ def work_plan_messages(ticket, comments, capabilities: dict[str, tuple[str, ...]
         "concrete action, never several steps: the action that resolves the ticket, not a first look. When the "
         "ticket asks for a change (start, stop, create, unlock, reset), the request is that change; the agent checks "
         "and approves every change before it runs. \"changes\" is true when resolving the ticket changes something "
-        "(a system, an account, a setting), false when the ticket only asks a question or for information. If the "
+        "(a system, an account, a setting) or when it reports something broken, slow or not working, even if the "
+        "request only looks it up; false when the ticket only asks a question or for information. If the "
         "ticket lacks a value the work needs, the action is a reply asking for "
         f'it, written exactly as: Add a comment to {key_text}: "<the reply, in quotes>". Use the ticket key you were '
         "given and no other. A requested current state is a fact to look up, not a missing requester input. When the "
@@ -136,7 +137,8 @@ def work_plan_messages(ticket, comments, capabilities: dict[str, tuple[str, ...]
             ' The agent can do only what CAPABILITIES lists; the brackets hold the values a person must give. Put '
             '"capability": "<the one name that does the request>" first in the object. Ask the requester only for a '
             "value in those brackets that the ticket does not give, never for anything else: a machine's name or number "
-            'is enough for "machine". When nothing in the list resolves the ticket, answer {"capability": null, "plan": '
+            'is enough for "machine", and the name of a system or application for "resource". When nothing in the list '
+            'resolves the ticket, answer {"capability": null, "plan": '
             '"<why not>", "request": "", "changes": false}.\n\nCAPABILITIES: '
             + ", ".join(f"{name}({', '.join(needs)})" for name, needs in sorted(capabilities.items()))
         )

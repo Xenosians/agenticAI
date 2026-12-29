@@ -348,6 +348,12 @@ class TicketQueue:
                 and sum(bool(row.get("information_request")) for row in rows) < MAX_QUESTIONS
             }
 
+    def ticket_of(self, submission_id: str | None, job_id: str | None) -> str | None:
+        """The ticket a job works on, or None for a job of no entry."""
+        with self._lock:
+            entry = self._find_by_job(submission_id=submission_id, job_id=job_id)
+            return entry["ticket_key"] if entry else None
+
     def standing_comment(self, owner: str | None, submission_id: str | None, ticket_key: Any) -> dict | None:
         """The running entry whose own job may comment on ``ticket_key`` without asking, or None.
 

@@ -80,9 +80,10 @@ executed. Each cell is one run:
 | --- | --- | --- | --- | --- |
 | 45 used to find the faults | 33 | 45 | 6 | 45 |
 | 31 that led to two corrections | 20 | 30 | 3 | 31 |
-| 32 never used for tuning | 21 | 32 | 1 | 31 |
+| 32 never used for tuning | 21 | 31 | 1 | 31 |
 
-Other models can score lower. `scripts/understanding_eval.py` repeats the
+The first two 7,000-token figures in the last column come from a slightly
+earlier build. Other models can score lower. `scripts/understanding_eval.py` repeats the
 measurement on any saved connection; its cases must never be used for training.
 
 ## Candidate selection is not authority

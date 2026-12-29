@@ -40,10 +40,11 @@ def name_listing(registry: AgentRegistry) -> str:
 
 
 def capability_needs(registry: AgentRegistry) -> dict[str, tuple[str, ...]]:
-    """Every registered capability with the values a person must give for it.
+    """What Janus can do for a ticket: each registered capability with the values a person must give for it.
 
     What Janus finds by itself is left out: a machine's node and number (its name is enough), the node of a cluster,
-    and a value matched with what the provider offers (a ticket's statuses).
+    and a value matched with what the provider offers (a ticket's statuses). A read that needs only a ticket key is left
+    out as well: the draft already holds its ticket, and reading it again is never the work.
     """
     needs = {}
     for name in sorted({name for agent in registry.list_agents() for name in agent.tools}):
@@ -53,7 +54,8 @@ def capability_needs(registry: AgentRegistry) -> dict[str, tuple[str, ...]]:
         values = required - set(tool.get("value_choices") or ())
         if {"node", "vmid"} <= values:
             values = (values - {"node", "vmid"}) | {"machine"}
-        needs[name] = tuple(sorted(values - {"node"}))
+        if values != {"ticket_key"} or tool.get("effect") != "read":
+            needs[name] = tuple(sorted(values - {"node"}))
     return needs
 
 

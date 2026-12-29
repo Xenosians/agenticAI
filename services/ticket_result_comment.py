@@ -47,8 +47,21 @@ def _line(tool: Any, answer: Any) -> str | None:
     return prefix + text
 
 
-def evidence_lines(job_result: dict | None) -> list[str]:
-    """One line per successful tool step of a finished job, from its trusted formatted answer."""
+def _reads_ticket(tool: Any, tool_result: dict, ticket_key: str | None) -> bool:
+    """Whether a step only read ``ticket_key`` itself: a look at the question, not work on it."""
+    from tools.registry import get_tool
+
+    ticket = tool_result.get("ticket")
+    read = tool_result.get("ticket_key") or (ticket.get("key") if isinstance(ticket, dict) else None)
+    return ticket_key is not None and read == ticket_key and (get_tool(str(tool)) or {}).get("effect") == "read"
+
+
+def evidence_lines(job_result: dict | None, ticket_key: str | None = None) -> list[str]:
+    """One line per successful tool step of a finished job, from its trusted formatted answer.
+
+    ``ticket_key`` is the ticket the job works on: reading that ticket again is no evidence of work (live 29 Dec 2026, a
+    draft for SUP-33 was only "Read all comments on SUP-33").
+    """
     lines: list[str] = []
     results = (job_result or {}).get("results")
     if not isinstance(results, list):
@@ -58,6 +71,8 @@ def evidence_lines(job_result: dict | None) -> list[str]:
             continue
         tool_result = row.get("tool_result")
         if not isinstance(tool_result, dict) or tool_result.get("ok") is not True:
+            continue
+        if _reads_ticket(row.get("proposed_tool"), tool_result, ticket_key):
             continue
         line = _line(row.get("proposed_tool"), row.get("answer"))
         if line is not None:
