@@ -226,7 +226,7 @@ async def test_real_router_validates_explicit_dependency_without_routing_keyword
     ticket = delegation("ticket_create", "jira-specialist", {"project_key": ["KAN"]})
     rows = [{"agent": item.agent_name, "instructions": item.instructions,
              "intent": {key: value for key, value in asdict(item.semantic_intent).items()
-                        if key != "missing_required_arguments"}}
+                        if key not in {"missing_required_arguments", "assumptions"}}}
             for item in (account, ticket)]
     if after is not None:
         rows[1]["after_success_of"] = after

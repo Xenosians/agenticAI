@@ -26,6 +26,7 @@ node; several and none named: the owner picks). The creation's other values stay
 """
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass, field
 from typing import Callable, Iterable
@@ -384,6 +385,43 @@ def resolves_target(tool_name: str) -> bool:
     from tools.proxmox.catalog import PROXMOX_TOOLS
 
     return tool_name in PROXMOX_TOOLS
+
+
+def known_names_line(request: str, inventory: ProxmoxInventory) -> str | None:
+    """The trusted line saying which words of a request name a machine of this account, or None.
+
+    "idupin wiki dong" is about a machine only because this account has one called wiki. Only names the request itself
+    writes are repeated, so a model learns what kind of thing they are and nothing else of the inventory.
+    """
+    text = (request or "").casefold()
+    kinds: dict[str, str] = {}
+    for guest in inventory.guests:
+        if guest.name and _named_in(guest.name, text):
+            kinds.setdefault(guest.name, "Proxmox virtual machine" if guest.type == "qemu" else "Proxmox guest (LXC)")
+    for node in inventory.nodes:
+        if _node_named_in(node, text):
+            kinds.setdefault(node, "Proxmox node")
+    if not kinds:
+        return None
+    return ("NAMES IN THIS REQUEST (trusted, from this account's own inventory): "
+            + ", ".join(f'"{name}" is the name of a {kind}' for name, kind in list(kinds.items())[:MAX_LISTED]) + ".")
+
+
+def known_machine_names(request: str) -> str | None:
+    """``known_names_line`` for the requesting account's own Proxmox; None when it has none or it cannot be read."""
+    try:
+        return known_names_line(request, proxmox_inventory())
+    except InventoryUnavailable:
+        return None
+
+
+async def read_known_names(reader: Callable[[str], str | None], text: str, seconds: float = 3.0) -> str | None:
+    """``reader``'s line about ``text``, or None when it is late or fails: names help a reading, they never stop it."""
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(reader, text), seconds)
+    except Exception as error:  # noqa: BLE001 - the text is read without them
+        print(f"[KNOWN_NAMES] not read error_type={type(error).__name__}", flush=True)
+        return None
 
 
 def proxmox_inventory() -> ProxmoxInventory:

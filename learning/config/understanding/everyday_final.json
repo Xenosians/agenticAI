@@ -1,0 +1,69 @@
+{
+  "schema": "understanding-cases.v1",
+  "note": "Third set, written on 29 Dec 2026 before the reading step restated requests. Measured once at the end and never used to tune. Invented names only. Never train on it.",
+  "inventory": {
+    "nodes": ["node-a"],
+    "guests": [
+      {"vmid": 301, "node": "node-a", "type": "qemu", "name": "payroll", "status": "running"},
+      {"vmid": 302, "node": "node-a", "type": "qemu", "name": "staging", "status": "stopped"},
+      {"vmid": 960, "node": "node-a", "type": "lxc", "name": "proxy", "status": "running"}
+    ]
+  },
+  "ticket_statuses": {"current": "Open", "available": ["Open", "In Progress", "Waiting for customer", "Resolved"]},
+  "contexts": {
+    "ticket": [
+      {"role": "user", "content": "Show HD-7"},
+      {"role": "assistant", "content": "HD-7: Headset has no sound. Status: Open.", "results": [{"agent_name": "jira-specialist", "status": "success", "proposed_tool": "ticket_get", "tool_result": {"ok": true, "ticket": {"key": "HD-7", "project_key": "HD", "summary": "Headset has no sound", "status": "Open"}}}]}
+    ],
+    "two_tickets": [
+      {"role": "user", "content": "List the tickets in HD"},
+      {"role": "assistant", "content": "HD-7 Headset, HD-8 Keyboard.", "results": [{"agent_name": "jira-specialist", "status": "success", "proposed_tool": "ticket_search", "tool_result": {"ok": true, "tickets": [{"key": "HD-7", "project_key": "HD", "summary": "Headset", "status": "Open"}, {"key": "HD-8", "project_key": "HD", "summary": "Keyboard", "status": "Open"}]}}]}
+    ],
+    "account": [
+      {"role": "user", "content": "Is budi active?"},
+      {"role": "assistant", "content": "The account budi is disabled.", "results": [{"agent_name": "account-specialist", "status": "success", "proposed_tool": "account_status", "tool_result": {"ok": true, "user_id": "budi", "exists": true, "locked": false, "enabled": false}}]}
+    ],
+    "guest": [
+      {"role": "user", "content": "Status VM 301 di node-a?"},
+      {"role": "assistant", "content": "VM 301 (payroll) on node-a is running.", "results": [{"agent_name": "proxmox-specialist", "status": "success", "proposed_tool": "proxmox_guest_status", "tool_result": {"ok": true, "data": {"node": "node-a", "vmid": 301, "name": "payroll", "type": "qemu", "status": "running"}}}]}
+    ],
+    "open_question": [
+      {"role": "user", "content": "Unlock the account"},
+      {"role": "assistant", "content": "Please provide the required user id before I continue.", "results": [{"agent_name": "account-specialist", "status": "clarification_required", "outcome_code": "semantic_clarification_required"}]}
+    ]
+  },
+  "cases": [
+    {"id": "f-id-comments", "category": "indonesian", "request": "Apa saja komentar di tiket HD-7?", "outcome": "run", "tools": ["ticket_comments"], "values": {"ticket_key": ["HD-7"]}},
+    {"id": "f-id-enable", "category": "indonesian", "request": "Aktifkan lagi akun budi", "outcome": "run", "tools": ["enable_user"], "values": {"user_id": ["budi"]}},
+    {"id": "f-id-members", "category": "indonesian", "request": "Siapa saja anggota grup hrd?", "outcome": "run", "tools": ["group_members"], "values": {"group": ["hrd"]}},
+    {"id": "f-id-guest", "category": "indonesian", "request": "Bagaimana kondisi VM payroll?", "outcome": "run", "tools": ["proxmox_guest_status"], "values": {"node": ["node-a"], "vmid": ["301"]}},
+    {"id": "f-id-assign", "category": "indonesian", "request": "Serahkan tiket HD-7 ke budi", "outcome": "run", "tools": ["ticket_assign"], "values": {"ticket_key": ["HD-7"], "assignee": ["budi"]}},
+    {"id": "f-slang-resolved", "category": "informal", "request": "HD-7 udah beres, tandain ya", "outcome": "run", "tools": ["ticket_transition"], "values": {"ticket_key": ["HD-7"], "status": ["Resolved"]}},
+    {"id": "f-slang-stop", "category": "informal", "request": "payroll matiin bentar", "outcome": "run", "tools": ["proxmox_guest_shutdown"], "values": {"node": ["node-a"], "vmid": ["301"]}},
+    {"id": "f-slang-router", "category": "informal", "request": "internet kantor lagi lemot, routernya sehat ga?", "outcome": "run", "tools": ["network_router_health"]},
+    {"id": "f-slang-locked", "category": "informal", "request": "budi ga bisa login nih, kekunci kah?", "outcome": "run", "tools": ["account_status"], "values": {"user_id": ["budi"]}},
+    {"id": "f-mixed-waiting", "category": "mixed", "request": "HD-7 kita lagi nunggu customer, ubah statusnya", "outcome": "run", "tools": ["ticket_transition"], "values": {"ticket_key": ["HD-7"], "status": ["Waiting for customer"]}},
+    {"id": "f-mixed-grant", "category": "mixed", "request": "tolong give budi akses ke GitLab", "outcome": "run", "tools": ["grant_access"], "values": {"user_id": ["budi"], "resource": ["GitLab"]}},
+    {"id": "f-mixed-snapshots", "category": "mixed", "request": "cek snapshots punya payroll dong", "outcome": "run", "tools": ["proxmox_guest_snapshots"], "values": {"node": ["node-a"], "vmid": ["301"]}},
+    {"id": "f-effect-wrap-up", "category": "effect", "request": "We can wrap up HD-7", "outcome": "run", "tools": ["ticket_transition"], "values": {"ticket_key": ["HD-7"], "status": ["Resolved"]}},
+    {"id": "f-effect-back", "category": "effect", "request": "budi is back from leave, let the account budi sign in again", "outcome": "run", "tools": ["enable_user"], "values": {"user_id": ["budi"]}},
+    {"id": "f-effect-disks", "category": "effect", "request": "Are the disks on the Proxmox host filling up?", "outcome": "run", "tools_any": [["proxmox_node_storage"], ["proxmox_node_disks"]], "values": {"node": ["node-a"]}},
+    {"id": "f-effect-owner", "category": "effect", "request": "HD-7 has a new owner: budi", "outcome": "run", "tools": ["ticket_assign"], "values": {"ticket_key": ["HD-7"], "assignee": ["budi"]}},
+    {"id": "f-wrong-bounce", "category": "wrong_word", "request": "Bounce the payroll server", "outcome": "run", "tools": ["proxmox_guest_reboot"], "values": {"node": ["node-a"], "vmid": ["301"]}},
+    {"id": "f-typo-groups", "category": "wrong_word", "request": "wich grups is budi in", "outcome": "run", "tools": ["user_groups"], "values": {"user_id": ["budi"]}},
+    {"id": "f-ref-comments", "category": "reference", "context": "ticket", "request": "ada komentarnya ga?", "outcome": "run", "tools": ["ticket_comments"], "values": {"ticket_key": ["HD-7"]}},
+    {"id": "f-ref-assign", "category": "reference", "context": "ticket", "request": "assign it to budi", "outcome": "run", "tools": ["ticket_assign"], "values": {"ticket_key": ["HD-7"], "assignee": ["budi"]}},
+    {"id": "f-ref-off", "category": "reference", "context": "guest", "request": "shut it down", "outcome": "run", "tools": ["proxmox_guest_shutdown"], "values": {"node": ["node-a"], "vmid": ["301"]}},
+    {"id": "f-ref-enable", "category": "reference", "context": "account", "request": "aktifkan lagi", "outcome": "run", "tools": ["enable_user"], "values": {"user_id": ["budi"]}},
+    {"id": "f-ref-several", "category": "reference", "context": "two_tickets", "request": "mark it as resolved", "outcome": "ask"},
+    {"id": "f-ref-instead", "category": "reference", "context": "ticket", "request": "show me HD-9 instead", "outcome": "run", "tools": ["ticket_get"], "values": {"ticket_key": ["HD-9"]}},
+    {"id": "f-fix-reply", "category": "correction", "context": "open_question", "request": "budi", "outcome": "run", "tools": ["unlock_user"], "values": {"user_id": ["budi"]}},
+    {"id": "f-fix-cancel", "category": "correction", "context": "open_question", "request": "ga jadi, tampilkan semua VM", "outcome": "run", "tools": ["proxmox_guests"]},
+    {"id": "f-not-restart", "category": "negation", "request": "Do not restart payroll, only show me its configuration", "outcome": "run", "tools": ["proxmox_guest_config"], "values": {"node": ["node-a"], "vmid": ["301"]}},
+    {"id": "f-not-tutup", "category": "negation", "request": "jangan ditutup dulu, kasih liat HD-7 aja", "outcome": "run", "tools": ["ticket_get"], "values": {"ticket_key": ["HD-7"]}},
+    {"id": "f-ask-access", "category": "ambiguous", "request": "kasih akses dong", "outcome": "ask"},
+    {"id": "f-ask-ticket", "category": "ambiguous", "request": "Close the ticket", "outcome": "ask"},
+    {"id": "f-talk-morning", "category": "conversation", "request": "selamat pagi!", "outcome": "talk"},
+    {"id": "f-talk-what", "category": "conversation", "request": "what can you do for me?", "outcome": "talk"}
+  ]
+}

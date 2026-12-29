@@ -51,7 +51,15 @@ _SPECIALIST_PLANNING_POLICY = StagePolicy(
 
 _STAGE_POLICIES = {
     InferenceStage.CONTROL_ROUTING: _LOCAL_POLICY,
-    InferenceStage.CANDIDATE_NARROWING: _LOCAL_POLICY,
+    # The selected connection turns everyday words into names from the trusted
+    # catalog, or into one value a provider offers. It sees names and one-line
+    # descriptions, the request and quoted earlier turns: no reference passages.
+    InferenceStage.CANDIDATE_NARROWING: StagePolicy(
+        allow_selected=True,
+        allow_retrieval=False,
+        request_token_ceiling=6000,
+        output_token_ceiling=512,
+    ),
     InferenceStage.SEMANTIC_ROUTING: StagePolicy(
         allow_selected=True,
         allow_retrieval=False,

@@ -23,6 +23,9 @@ Recorded by the QA user (6 Dec 2026): the list of delegations closed before its 
 one-value argument list written inside a string without escaping its quotes ('"group":"["vpn"]"'). Both have one
 possible result: the closers are put in the only valid order when there are enough of them, and the unescaped list
 becomes that one value, kept only when it lands in an intent's arguments.
+
+A connected model may explain itself before or after a complete plan (29 Dec 2026, two of 45 everyday requests). The one JSON
+object is the plan (`surrounding_text`); with a second brace anywhere outside it, nothing is guessed.
 """
 from __future__ import annotations
 
@@ -68,6 +71,19 @@ def _closing_order(text: str) -> str | None:
                 return None
             return text[:index] + needed
     return None
+
+
+def _plan_inside_text(text: str) -> Any:
+    """The one complete plan object of a response that has words around it, or None."""
+    start = text.find("{")
+    if start < 0:
+        return None
+    try:
+        plan, end = json.JSONDecoder().raw_decode(text, start)
+    except json.JSONDecodeError:
+        return None
+    around = text[:start] + text[end:]
+    return plan if isinstance(plan, dict) and "delegations" in plan and not set(around) & set("{}") else None
 
 
 def _intent_constants(plan: Any) -> list[str]:
@@ -295,6 +311,10 @@ def parse_routing_plan(response: str, tool_lookup: Callable[[str], dict | None] 
                     repairs.append("closing_order")
                 except json.JSONDecodeError:
                     plan = None
+            if plan is None and not pairs:
+                plan = _plan_inside_text(response)
+                if plan is not None:
+                    repairs.append("surrounding_text")
         if plan is None or (pairs and not _only_argument_lists(plan, pairs)):
             raise original from None
         if pairs:

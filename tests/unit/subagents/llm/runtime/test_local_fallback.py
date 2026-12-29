@@ -121,6 +121,17 @@ def test_later_system_messages_reach_the_local_model_as_user_messages(monkeypatc
     assert [message["role"] for message in models.calls[0]["messages"]] == ["system", "user", "user"]
 
 
+def test_reading_everyday_words_never_moves_to_the_local_model(monkeypatch, request_scope):
+    # An extra step for a connection: the request goes on without it, and its other steps run locally.
+    coordinator, models, _, remote = engine(monkeypatch, fallback=True)
+    with pytest.raises(ExternalProviderError):
+        generate(coordinator, InferenceStage.CANDIDATE_NARROWING)
+    assert len(remote) == 1 and models.calls == []
+    assert selected_profile(stage=InferenceStage.SEMANTIC_ROUTING) is None
+    assert context.answer_local_fallbacks() == [
+        {"stage": "CANDIDATE_NARROWING", "repair_of": None, "reason": "provider_connection_failed"}]
+
+
 def test_a_step_without_a_local_model_keeps_the_connection_error(monkeypatch, request_scope):
     coordinator, models, _, _ = engine(monkeypatch, fallback=True)
     with pytest.raises(ExternalProviderError):

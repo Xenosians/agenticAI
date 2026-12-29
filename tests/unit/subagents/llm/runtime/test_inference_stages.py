@@ -13,7 +13,6 @@ from subagents.llm.runtime.stages import (
     "stage",
     [
         InferenceStage.CONTROL_ROUTING,
-        InferenceStage.CANDIDATE_NARROWING,
         InferenceStage.NETWORKING,
     ],
 )
@@ -24,6 +23,14 @@ def test_local_stages_cannot_select_an_adapter_or_receive_retrieval(stage):
     assert policy.allow_retrieval is False
     assert policy.request_token_ceiling is None
     assert policy.output_token_ceiling is None
+
+
+def test_naming_capabilities_uses_the_connection_with_a_small_budget_and_no_reference_passages():
+    policy = resolve_stage_policy(InferenceStage.CANDIDATE_NARROWING)
+
+    assert policy.allow_selected is True
+    assert policy.allow_retrieval is False
+    assert (policy.request_token_ceiling, policy.output_token_ceiling) == (6000, 512)
 
 
 def test_semantic_routing_uses_selected_adapter_with_compact_budget_only():

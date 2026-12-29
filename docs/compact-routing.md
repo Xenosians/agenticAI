@@ -13,13 +13,15 @@ even for a short request. That exceeded external request budgets before a provid
 could answer. Increasing those budgets would preserve the avoidable prompt cost.
 
 Selected model connections now receive a compact routing protocol and a locally
-retrieved subset of the trusted capability catalog. No second model is needed for
-candidate selection. The existing full catalog remains available for local control
+retrieved subset of the trusted capability catalog. When the local search does not
+know every word of a request, the same connection first names the matching
+capabilities ([everyday words](#everyday-words)). The existing full catalog remains available for local control
 routing and authoritative validation.
 
 ```text
 User request
   -> local catalog search and candidate validation
+  -> only for words the search does not know: capability names from the connection
   -> compact semantic routing on the selected connection
   -> full semantic-contract validation
   -> specialist proposal
@@ -52,6 +54,37 @@ The networking specialist retains its dedicated local model by default. Each
 owner can explicitly opt a connection into networking inference without changing
 the dedicated weights. Both networking modes exclude private reference datasets.
 
+## Everyday words
+
+People write "matiin vm ci-build dulu ya", "close it" or "HD-7 udah beres". Three
+steps turn that into standard names and values. The model proposes, trusted code
+decides, and approvals do not change.
+
+| Step | What the model does | What trusted code accepts | Code |
+| --- | --- | --- | --- |
+| Capability | Picks up to 6 names from a list with one line for each, and restates the request in standard words | Registered names only. A restatement with a key, number or address nobody gave is dropped | `standard_names.py` |
+| "It", "that ticket" | Proposes the value it thinks is meant | Only the value that the newest saved result of this chat holds, when it holds exactly one | `chat_references.py` |
+| "Close", "tutup" | Picks one of the statuses Jira offers for that ticket now | Only an offered status. No clear match becomes a question that lists them | `value_choices.py` |
+
+- The first step runs only on a selected connection, and only when the word search
+  met words it does not know. A local model keeps its own prompt.
+- The reading step is told which words of the request name a Proxmox machine or
+  node of the account. Nothing else of the inventory is sent.
+- The answer says how "it" or "close" was read, before the approval.
+- A tool joins the third step by declaring `value_choices` in its catalog entry.
+
+Measured on 29 December 2026 with one Claude connection, plan only, nothing
+executed. Each cell is one run:
+
+| Requests | Before, 32,000 tokens | After | Before, 7,000 tokens | After |
+| --- | --- | --- | --- | --- |
+| 45 used to find the faults | 33 | 45 | 6 | 45 |
+| 31 that led to two corrections | 20 | 30 | 3 | 31 |
+| 32 never used for tuning | 21 | 32 | 1 | 31 |
+
+Other models can score lower. `scripts/understanding_eval.py` repeats the
+measurement on any saved connection; its cases must never be used for training.
+
 ## Candidate selection is not authority
 
 `DeterministicCandidateSelector` uses full-text search and coverage of trusted
@@ -78,7 +111,8 @@ each kind (fewer could mean a cut-off plan, which is never completed), and an
 intent's omitted `max_tool_calls` (always 1) or omitted `clarification_required`
 when the intent names exactly one capability with a read or mutation effect,
 and one non-empty string argument value written without its list (it becomes
-that one-element list; the value is still checked against the user's message).
+that one-element list; the value is still checked against the user's message),
+and words around one complete plan object, which are left out.
 Present values are never replaced, and no agent, capability, argument value or
 effect is ever changed. The routing trace keeps the model's raw output and names every
 repair (`format_repairs`); the log prints `[ROUTER] Repaired plan format`.
@@ -93,7 +127,7 @@ Trusted callers supply a stage; a model name does not determine policy.
 | Stage | Connection | Private reference evidence | External total/output ceiling |
 | --- | --- | --- | --- |
 | `CONTROL_ROUTING` | Configured local Hub | No | Not applicable |
-| `CANDIDATE_NARROWING` | Local; current selector is deterministic | No | Not applicable |
+| `CANDIDATE_NARROWING` | Selected connection only: capability names and offered values | No | 6,000 / 512 |
 | `SEMANTIC_ROUTING` | Selected connection, or local default | No | 5,000 / 768 |
 | `SEMANTIC_ROUTING_BROAD` | Selected connection whose limit admits the full catalog | No | 24,000 / 768 |
 | `SPECIALIST_REASONING` | Selected connection, or local default | No | 6,000 / 1,024 |

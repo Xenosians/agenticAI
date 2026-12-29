@@ -149,6 +149,14 @@ async def draft_with_owner_model(runtime, owner: str, messages: list[dict[str, s
             )
 
 
+def _capabilities(runtime) -> dict[str, tuple[str, ...]] | None:
+    """What Janus can do, for a draft; None for a runtime without a hub."""
+    from subagents.core.orchestration.standard_names import capability_needs
+
+    registry = getattr(getattr(getattr(runtime, "hub", None), "router", None), "registry", None)
+    return capability_needs(registry) if registry is not None else None
+
+
 async def draft_work_plan_for(runtime, owner: str, ticket_key: str) -> dict:
     """Read one ticket and its comments and draft its plan; a refusal raises WorkPlanRefused.
 
@@ -174,8 +182,14 @@ async def draft_work_plan_for(runtime, owner: str, ticket_key: str) -> dict:
     async def draft(messages):
         return await draft_with_owner_model(runtime, owner, messages)
 
+    async def machine_names(text):
+        from subagents.core.orchestration.target_resolution import known_machine_names, read_known_names
+
+        with as_owner(owner):
+            return await read_known_names(known_machine_names, text)
+
     try:
-        return await build_work_plan(service, key, draft)
+        return await build_work_plan(service, key, draft, _capabilities(runtime), machine_names)
     finally:
         service.close()
 

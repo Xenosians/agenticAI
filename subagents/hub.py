@@ -33,6 +33,7 @@ from subagents.core.orchestration.runtime import (
     AgentRuntime,
 )
 
+from subagents.core.orchestration.target_resolution import known_machine_names
 from subagents.core.orchestration.semantic_guard import (
     SemanticGuard,
 )
@@ -305,6 +306,9 @@ def build_hub(
             ),
 
             plan_constraint=settings.hub_plan_constraint,
+
+            # Everyday words: "idupin wiki dong" is a machine when this account has one of that name.
+            known_names=known_machine_names,
 
             model_profile_resolver=(
                 model_manager.model_profile if local_models else None

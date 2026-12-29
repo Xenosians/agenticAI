@@ -25,9 +25,11 @@ from subagents.core.orchestration.conversation_context import (
     normalize_conversation_context,
 )
 
+from subagents.core.orchestration.chat_references import verified_chat_values
 from subagents.core.orchestration.clarification import (
     grounding_request,
 )
+from subagents.core.orchestration.intent_contract import trusted_grounded_argument_descriptions
 
 from subagents.core.orchestration.router import (
     LLMRouter,
@@ -48,6 +50,7 @@ from subagents.core.orchestration.target_resolution import (
     resolve_proxmox_target,
     resolves_target,
 )
+from subagents.core.orchestration.value_choices import is_offered, offered_values, open_value
 
 from subagents.core.definitions.types import (
     AgentResult,
@@ -99,6 +102,29 @@ async def _call_with_optional_context(
             raise RoutingContractError("The router cannot preserve the reviewed workflow contract.")
         options["workflow_contract"] = workflow_contract
     return await callback(*args, **options)
+
+
+def _label(argument: str) -> str:
+    return argument.replace("_", " ")
+
+
+# How trusted code read the user's own words, per source: the line the step is grounded in, and what the user reads.
+_READ_FROM = {
+    "chat_result": ("[Janus read this from the chat's verified results]", "Janus read this as {values}, from this chat."),
+    "provider_choice": ("[Janus matched this with the values the provider offers]", "Janus read your words as {values}."),
+}
+
+
+def _reading(intent, position: int) -> str:
+    """The trusted lines (position 0) or the user's sentences (position 1) about a step's assumed values."""
+    lines = []
+    for source, texts in _READ_FROM.items():
+        items = [item for item in (intent.assumptions if intent is not None else []) if item.get("source") == source]
+        if items and position == 0:
+            lines.extend(f"{texts[0]} the {_label(item['argument'])} meant is {item['value']}." for item in items)
+        elif items:
+            lines.append(texts[1].format(values=" and ".join(f"{_label(item['argument'])} {item['value']}" for item in items)))
+    return "\n".join(lines)
 
 
 # Specialist steps of one request that may run at the same time.
@@ -344,6 +370,73 @@ class Orchestrator:
                 missing_required_arguments=remaining,
             ))
         return resolved, resolutions
+
+    async def _match_offered_values(self, grounding: str, delegations: list) -> tuple[list, dict[int, str]]:
+        """Match everyday words with the values a provider offers for a step's own target.
+
+        Only a step whose other required values are bound is matched, and only an argument whose capability
+        declares where its values come from. A value the user already wrote as the provider spells it is left
+        alone. The model picks one offered value or none; none becomes a question with the real choices.
+        """
+        choose = getattr(self.router, "choose_value", None)
+        matched, questions = list(delegations), {}
+        for index, delegation in enumerate(delegations if choose is not None else []):
+            intent = delegation.semantic_intent
+            if intent is None or len(intent.allowed_tools) != 1:
+                continue
+            name = intent.allowed_tools[0]
+            tool = get_tool(name)
+            found = open_value(name, tool, intent) if tool is not None else None
+            if found is None:
+                continue
+            argument, reader, known = found
+            if intent.clarification_required and intent.missing_required_arguments != [argument]:
+                continue
+            offered = await asyncio.to_thread(
+                offered_values, reader, known, excluded=intent.forbidden_arguments.get(argument))
+            written = intent.allowed_arguments.get(argument) or []
+            if not offered or (written and is_offered(written[0], offered)):
+                continue
+            picked = await choose(
+                grounding, argument=_label(argument), offered=offered,
+                description=trusted_grounded_argument_descriptions(tool_name=name, tool=tool).get(argument, ""))
+            others = {key: values for key, values in intent.allowed_arguments.items() if key != argument}
+            if picked is None:
+                questions[index] = (f"Which {_label(argument)} do you mean for {', '.join(known.values())}? "
+                                    f"Offered now: {', '.join(offered)}.")
+                intent = replace(intent, allowed_arguments=others, clarification_required=True,
+                                 missing_required_arguments=[argument])
+            else:
+                intent = replace(
+                    intent, allowed_arguments={**others, argument: [picked]}, clarification_required=False,
+                    missing_required_arguments=[],
+                    assumptions=[*intent.assumptions, {"argument": argument, "value": picked, "source": "provider_choice"}])
+            matched[index] = replace(delegation, semantic_intent=intent)
+        return matched, questions
+
+    @staticmethod
+    def _chat_questions(delegations: list, conversation_context: list) -> dict[int, str]:
+        """One question for the value only the user can give, naming what this chat showed several of.
+
+        A value the provider lists for that target (a ticket's statuses) is not asked for: it is matched with the
+        user's words once the target is known.
+        """
+        shown = verified_chat_values(conversation_context)
+        questions = {}
+        for index, delegation in enumerate(delegations):
+            intent = delegation.semantic_intent
+            if intent is None or not intent.clarification_required or len(intent.allowed_tools) != 1:
+                continue
+            listed_later = (get_tool(intent.allowed_tools[0]) or {}).get("value_choices") or {}
+            missing = [name for name in intent.missing_required_arguments if name not in listed_later]
+            if len(missing) != 1:
+                continue
+            values = shown.get(missing[0], [])
+            if 2 <= len(values) <= 8:
+                questions[index] = f"Which {_label(missing[0])} do you mean? This chat showed: {', '.join(values)}."
+            elif len(intent.missing_required_arguments) > 1:
+                questions[index] = f"Please provide the required {_label(missing[0])} before I continue."
+        return questions
 
     @staticmethod
     def _clarification_answer(
@@ -703,17 +796,25 @@ class Orchestrator:
         # up in the account's own inventory (owner decision, 26 November 2026). One clear match becomes
         # the step's exact target, and only that step's grounding gains the trusted line naming it;
         # several or none become the owner's question. A reviewed workflow keeps its own targets.
+        # Everyday words come next: "close it" gets the status the provider offers for that ticket.
         resolutions: dict = {}
+        questions: dict[int, str] = {}
         with run_graph.step("target_resolution") as lookup:
             if workflow_contract is None:
                 delegations, resolutions = await self._resolve_targets(grounding, delegations)
-            unresolved = [item.status for item in resolutions.values() if item.status != "resolved"]
-            lookup["outcome"] = (unresolved or (["resolved"] if resolutions else ["not_needed"]))[0]
-        step_grounding = {
-            index: f"{grounding}\n{resolution.grounding_line}"
-            for index, resolution in resolutions.items()
-            if resolution.status == "resolved" and resolution.grounding_line
-        }
+                delegations, questions = await self._match_offered_values(grounding, delegations)
+            unresolved = ([item.status for item in resolutions.values() if item.status != "resolved"]
+                          + ["ambiguous"] * bool(questions))
+            read = resolutions or any(step.semantic_intent and step.semantic_intent.assumptions for step in delegations)
+            lookup["outcome"] = (unresolved or (["resolved"] if read else ["not_needed"]))[0]
+            questions = {**self._chat_questions(delegations, conversation_context), **questions}
+        step_grounding = {}
+        for index, delegation in enumerate(delegations):
+            resolution = resolutions.get(index)
+            lines = [_reading(delegation.semantic_intent, 0),
+                     resolution.grounding_line if resolution is not None and resolution.status == "resolved" else None]
+            if any(lines):
+                step_grounding[index] = "\n".join([grounding, *filter(None, lines)])
 
         # Only unconditional executions may become trusted
         # conditional-workflow sources.
@@ -786,6 +887,7 @@ class Orchestrator:
                 source_results=source_results,
                 runtime_decisions_by_task_id=runtime_decisions_by_task_id,
                 resolutions=resolutions,
+                questions=questions,
             )
         finally:
             await read_ahead.cancel()
@@ -799,8 +901,11 @@ class Orchestrator:
                 onboarding=onboarding,
                 conversation_context=conversation_context,
                 grounding=grounding,
-                notes=[resolution.note for resolution in resolutions.values()
-                       if resolution.status == "resolved" and resolution.note],
+                notes=[*(_reading(step.semantic_intent, 1) for step in delegations
+                         if step.semantic_intent is not None and step.semantic_intent.assumptions
+                         and not step.semantic_intent.clarification_required),
+                       *(resolution.note for resolution in resolutions.values()
+                         if resolution.status == "resolved" and resolution.note)],
             )
             synthesis["status"] = hub_result.status
         return hub_result
@@ -816,6 +921,7 @@ class Orchestrator:
         source_results: dict[str, AgentResult],
         runtime_decisions_by_task_id: dict[str, dict],
         resolutions: dict | None = None,
+        questions: dict[int, str] | None = None,
     ) -> tuple[list[AgentResult], list[str]]:
         """Runs (or collects) every step in the request's order."""
 
@@ -998,6 +1104,7 @@ class Orchestrator:
 
                         answer=(
                             question
+                            or (questions or {}).get(index)
                             or self._clarification_answer(
                                 delegation.semantic_intent
                             )

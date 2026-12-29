@@ -52,6 +52,11 @@ def selected():
         execution_profile.reset(token)
 
 
+# The connection is asked for capability names first when the word search cannot read a request. This answer names none
+# that can be used, so routing goes on as it did before that step existed.
+NO_NAMES, EMPTY_PLAN = "none of them", '{"delegations":[]}'
+
+
 def account_selection():
     return CandidateSet((Candidate("account-specialist", ("account_status",)),), confidence=1)
 
@@ -75,7 +80,7 @@ def router_for(registry, *responses, selection=None, prompt_profile="standard", 
     return router, inference
 
 
-@pytest.mark.parametrize("user_request", ["Show Jira projects", "Check account status for alice", "Get Jira ticket OPS-12"])
+@pytest.mark.parametrize("user_request", ["Show Jira projects", "Check the account status", "Get Jira ticket OPS-12"])
 def test_real_registry_small_request_discloses_compact_packet(registry, selected, user_request):
     router, inference = router_for(registry)
     with pytest.raises(RoutingContractError, match="No supported action"):
@@ -96,10 +101,10 @@ def test_default_local_prompt_and_stage_are_unchanged(registry):
 
 @pytest.mark.parametrize("selection", [CandidateSet(fallback_required=True), CandidateSet()])
 def test_candidate_miss_uses_full_local_control_when_selected_budget_is_small(registry, selected, selection):
-    router, inference = router_for(registry, selection=selection)
+    router, inference = router_for(registry, NO_NAMES, EMPTY_PLAN, selection=selection)
     asyncio.run(router.route("Unfamiliar request"))
-    assert inference.calls[0]["stage"] == InferenceStage.CONTROL_ROUTING
-    assert inference.calls[0]["messages"][0]["content"] == router._build_system_prompt()
+    assert [call["stage"] for call in inference.calls] == [InferenceStage.CANDIDATE_NARROWING, InferenceStage.CONTROL_ROUTING]
+    assert inference.calls[1]["messages"][0]["content"] == router._build_system_prompt()
 
 
 @pytest.fixture
@@ -115,9 +120,10 @@ def large_budget_selected():
 @pytest.mark.parametrize("selection", [CandidateSet(fallback_required=True), CandidateSet()])
 def test_candidate_miss_routes_full_catalog_on_selected_connection_when_budget_admits(
         registry, large_budget_selected, selection):
-    router, inference = router_for(registry, selection=selection)
+    router, inference = router_for(registry, NO_NAMES, EMPTY_PLAN, selection=selection)
     asyncio.run(router.route("Unfamiliar request"))
-    call = inference.calls[0]
+    names, call = inference.calls
+    assert names["stage"] == InferenceStage.CANDIDATE_NARROWING
     assert call["stage"] == InferenceStage.SEMANTIC_ROUTING_BROAD
     system = call["messages"][0]["content"]
     for agent in registry.list_agents():
@@ -127,12 +133,12 @@ def test_candidate_miss_routes_full_catalog_on_selected_connection_when_budget_a
 
 
 def test_broad_route_conversation_is_not_a_routing_failure(registry, large_budget_selected):
-    router, inference = router_for(registry, selection=CandidateSet(fallback_required=True))
+    router, inference = router_for(registry, NO_NAMES, EMPTY_PLAN, selection=CandidateSet(fallback_required=True))
     assert asyncio.run(router.route("hello there")) == []
 
 
 def test_broad_route_still_validates_with_full_registry(registry, large_budget_selected):
-    router, inference = router_for(registry, account_plan(), selection=CandidateSet(fallback_required=True))
+    router, inference = router_for(registry, NO_NAMES, account_plan(), selection=CandidateSet(fallback_required=True))
     routes = asyncio.run(router.route("Check account status for alice"))
     assert [route.agent_name for route in routes] == ["account-specialist"]
 

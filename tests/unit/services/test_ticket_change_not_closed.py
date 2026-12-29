@@ -37,7 +37,7 @@ class Tickets:
     def get_ticket(self, key):
         return TicketLookupResult(ok=True, status="success", ticket=self.ticket)
 
-    def get_ticket_comments(self, key, *, limit=20):
+    def get_ticket_comments(self, key, *, limit=20, newest=False):
         return TicketCommentsResult(ok=True, status="success", provider="jira", ticket_key=key, comments=[], count=0)
 
 

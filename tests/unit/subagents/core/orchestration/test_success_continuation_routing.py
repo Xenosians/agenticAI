@@ -56,7 +56,8 @@ def plan():
     ):
         intent = asdict(SemanticIntent(summary="Perform the requested operation", effect="mutation",
                                       allowed_tools=[tool], allowed_arguments=values))
-        intent.pop("missing_required_arguments")
+        for written_by_trusted_code in ("missing_required_arguments", "assumptions"):
+            intent.pop(written_by_trusted_code)
         rows.append({"agent": agent, "instructions": "Perform the requested operation", "intent": intent})
     rows[1]["after_success_of"] = rows[0]["agent"]
     return {"delegations": rows}

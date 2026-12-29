@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
 from contextlib import nullcontext
 from contextvars import ContextVar
 from typing import Any
@@ -16,7 +17,9 @@ from services.extensions.budget import (
     estimate_messages_tokens,
     prepare_external_request,
 )
-from services.extensions.context import execution_selection, routing_withholds_passages, selected_profile
+from services.extensions.context import (
+    OUTBOUND_BACKENDS, execution_selection, routing_withholds_passages, selected_profile,
+)
 from subagents.core.orchestration.candidate_selector import (
     Candidate,
     CandidateSelector,
@@ -53,7 +56,9 @@ from subagents.core.definitions.types import (
     SpecialistRequest,
 )
 
+from subagents.core.orchestration.chat_references import reference_message, verified_chat_values
 from subagents.core.orchestration.conversation_context import (
+    normalize_conversation_context,
     quoted_conversation_messages,
 )
 
@@ -71,12 +76,30 @@ from subagents.core.orchestration.intent_contract import (
 from subagents.core.orchestration.plan_format import (
     parse_routing_plan,
 )
+from subagents.core.orchestration.standard_names import (
+    MAX_OUTPUT_TOKENS as NAME_OUTPUT_TOKENS,
+    as_written,
+    meaning_message,
+    name_listing,
+    name_messages,
+    names_selection,
+    parse_meaning,
+    parse_names,
+)
+from subagents.core.orchestration.target_resolution import read_known_names
+from subagents.core.orchestration.value_choices import (
+    MAX_OUTPUT_TOKENS as CHOICE_OUTPUT_TOKENS,
+    choice_messages,
+    parse_choice,
+)
 
 from tools.registry import (
     get_tool,
 )
 
+from services.extensions.diagnostics import ExternalProviderError, HarnessFailure
 from subagents.llm.runtime.inference import (
+    UNREACHABLE,
     InferenceEngine,
 )
 
@@ -110,6 +133,17 @@ _CONTRACT_CLARIFIED: ContextVar[tuple[tuple[int, tuple[str, ...]], ...]] = Conte
 # "Give jdoe VPN access" became a question the owner could not answer).
 _UNNEEDED_QUESTIONS: ContextVar[tuple[tuple[int, str], ...]] = ContextVar(
     "hub_unneeded_questions", default=())
+# The capabilities the connected model named for this task's request and the
+# request in standard words, kept for its one repair. None when the word search
+# read the request itself.
+_READING: ContextVar[tuple[CandidateSet | None, str | None]] = ContextVar("hub_request_reading", default=(None, None))
+
+
+def _routes_on_a_connection() -> bool:
+    """Whether an outbound connection plans this request. A local model keeps the prompt it was trained and evaluated on."""
+    profile = selected_profile(stage=InferenceStage.SEMANTIC_ROUTING)
+    return profile is not None and profile.get("backend") in OUTBOUND_BACKENDS
+
 
 
 def _copied_placeholder(value: Any) -> bool:
@@ -186,6 +220,7 @@ class LLMRouter:
         candidate_selector: CandidateSelector | None = None,
         router_prompt_profile: str = "standard",
         plan_constraint: bool = True,
+        known_names: Callable[[str], str | None] | None = None,
     ) -> None:
 
         self.registry = (
@@ -193,6 +228,9 @@ class LLMRouter:
         )
 
         self._broad_specs: dict[bool, tuple[list[dict], str]] = {}
+        self._name_listing: str | None = None
+        # Trusted code's line about words of a request that name the account's own machines, or None.
+        self.known_names = known_names
 
         # The local hub writes a compact plan under generation-time format rules (closers of the right kind; in the
         # repair, a read intent lists one disclosed capability; subagents/llm/runtime/plan_constraint.py). Off
@@ -366,7 +404,65 @@ class LLMRouter:
         specialists, system = self._broad_compact_catalog(include_workflow_protocol)
         return specialists, system, InferenceStage.CONTROL_ROUTING, None
 
-    def _routing_input(self, user_request, *, repair_mode, include_workflow_protocol, full_catalog=False):
+    async def _names_from_model(self, user_request, context_messages, chat_values,
+                                ) -> tuple[CandidateSet | None, str | None]:
+        """The standard capabilities a request means, named by the selected connection.
+
+        The word search knows only the catalog's own words. When it cannot read
+        the whole request (another language, slang, a described result), the
+        connection names the capabilities first and restates the request in
+        standard words. None keeps the word search's result: it knew every word,
+        or the answer was unusable. An empty set is a conversation. Both are
+        hints for the planner; the plan is checked as before.
+        """
+        selection = validate_candidate_set(self.candidate_selector.select(user_request, self.registry), self.registry)
+        if selection.candidates and not selection.fallback_required and not selection.unread_words:
+            return None, None
+        if self._name_listing is None:
+            self._name_listing = name_listing(self.registry)
+        known_line = None if self.known_names is None else await read_known_names(self.known_names, user_request)
+        response = await self._short_answer(
+            name_messages(user_request, context_messages, self._name_listing, known_line), NAME_OUTPUT_TOKENS)
+        names = None if response is None else parse_names(response, self.registry)
+        known = " ".join([user_request, *(value for values in chat_values.values() for value in values)])
+        meaning = None if not names else parse_meaning(response, known)
+        print(f"[ROUTER] Capability names from the model count={'unusable' if names is None else len(names)} "
+              f"restated={meaning is not None}")
+        if names is None:
+            return None, None
+        return (validate_candidate_set(names_selection(names, self.registry), self.registry),
+                None if meaning is None else as_written(meaning, user_request))
+
+    async def _short_answer(self, messages: list[dict], max_new_tokens: int) -> str | None:
+        """One small reading step, or None when it gave no usable text. An unreachable connection still fails."""
+        connected = selected_profile(stage=InferenceStage.CANDIDATE_NARROWING) is not None
+        try:
+            return await self.inference.generate(
+                model_key=self.model_key, messages=messages, max_new_tokens=max_new_tokens,
+                priority=InferencePriority.HUB_ROUTING,
+                stage=InferenceStage.CANDIDATE_NARROWING if connected else InferenceStage.CONTROL_ROUTING,
+            )
+        except ExternalInferenceBudgetError:
+            return None
+        except (ExternalProviderError, HarnessFailure) as error:
+            # Still selected means no local fallback took over: the request fails as at any other step.
+            if error.category in UNREACHABLE and selected_profile(stage=InferenceStage.CANDIDATE_NARROWING) is not None:
+                raise
+            return None
+
+    async def choose_value(self, user_request: str, *, argument: str, description: str, offered: list[str]) -> str | None:
+        """The one offered value the request means, or None. Trusted code accepts only an entry of that list."""
+        try:
+            response = await self._short_answer(
+                choice_messages(user_request, argument=argument, description=description, offered=offered),
+                CHOICE_OUTPUT_TOKENS)
+        except Exception as error:  # noqa: BLE001 - the question to the user stands; nothing is chosen
+            print(f"[ROUTER] Value choice failed error_type={type(error).__name__}")
+            return None
+        return None if response is None else parse_choice(response, offered)
+
+    def _routing_input(self, user_request, *, repair_mode, include_workflow_protocol, full_catalog=False,
+                       named: CandidateSet | None = None):
         """Route on the selected connection; the local Hub is the last resort.
 
         A narrowed candidate packet is preferred. When retrieval cannot narrow
@@ -389,7 +485,7 @@ class LLMRouter:
             if broad is not None:
                 return broad
         if selected_profile(stage=InferenceStage.SEMANTIC_ROUTING):
-            selection = validate_candidate_set(
+            selection = named if named is not None else validate_candidate_set(
                 self.candidate_selector.select(user_request, self.registry), self.registry
             )
             fallback = selection.fallback_required or not selection.candidates
@@ -683,6 +779,20 @@ class LLMRouter:
             )
         )
 
+        # What this chat's saved results verified, for "it" and "that one".
+        chat_values = verified_chat_values(normalize_conversation_context(context, max_turns=24))
+
+        named, meaning = _READING.get() if repair_mode else (None, None)
+        if not repair_mode:
+            _READING.set((None, None))
+            if _routes_on_a_connection():
+                named, meaning = await self._names_from_model(user_request, context_messages, chat_values)
+                _READING.set((named, meaning))
+                if named is not None and not named.candidates:
+                    # The model read the request against every capability and
+                    # none is wanted: a conversation, as with an empty plan.
+                    return []
+
         if workflow_contract is not None:
             owners = admit_requested_workflow(workflow_contract, self.registry)
             # Explicitly selected operations determine disclosure, not an
@@ -709,7 +819,7 @@ class LLMRouter:
             specialists, system_content, origin_stage, candidates = self._routing_input(
                 user_request, repair_mode=repair_mode,
                 include_workflow_protocol=include_workflow_protocol,
-                full_catalog=full_catalog,
+                full_catalog=full_catalog, named=named,
             )
             # A compact prompt kept its conditional-workflow section for the cached prefix (_routing_input); the
             # repair's ban on it travels in the trusted feedback. The standard repair prompt omits it itself.
@@ -729,6 +839,11 @@ class LLMRouter:
                 "content": user_request,
             },
         ]
+        references = reference_message(chat_values) if _routes_on_a_connection() else None
+        if references is not None:
+            messages.insert(1, references)
+        if meaning is not None:
+            messages.insert(len(messages) - 1, meaning_message(meaning))
 
         if (
             repair_mode
@@ -1073,6 +1188,7 @@ class LLMRouter:
                         user_request=(
                             user_request
                         ),
+                        chat_values=chat_values,
                     )
                 )
 

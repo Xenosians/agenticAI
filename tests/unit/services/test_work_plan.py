@@ -42,7 +42,7 @@ class Tickets:
             return TicketLookupResult(ok=False, status=self.lookup_status, error="Ticket 'X' was not found.")
         return TicketLookupResult(ok=True, status="success", ticket=self.ticket)
 
-    def get_ticket_comments(self, key, *, limit=20):
+    def get_ticket_comments(self, key, *, limit=20, newest=False):
         self.calls.append(("comments", key, limit))
         if not self.comments_ok:
             return TicketCommentsResult(ok=False, status="error", ticket_key=key, error="Jira comments request failed.")
@@ -252,6 +252,44 @@ def test_markdown_around_the_key_is_removed_so_the_request_routes():
     assert plan["drafted_by"] == "model"
     assert plan["request"] == 'Add a comment to SUP-24: "Please confirm the test result."'
     assert plan["plan"] == "Ask the requester to confirm the test result."
+
+
+CAN = {"proxmox_guest_start": ("machine",), "reset_password": ("user_id",), "ticket_add_comment": ("comment", "ticket_key")}
+
+
+def test_the_draft_is_told_what_janus_can_do_and_names_the_standard_capability():
+    model = Model('{"capability": "proxmox_guest_start", "plan": "Start it.", "request": "Start the VM build-box.", "changes": true}')
+    plan = run(build_work_plan(Tickets(record(summary="nyalain build-box dong")), "SUP-24", model, CAN))
+    assert "proxmox_guest_start(machine), reset_password(user_id)" in model.messages[0]["content"]
+    assert plan["request"] == "Start the VM build-box. (proxmox_guest_start)" and plan["changes"] is True
+
+
+@pytest.mark.parametrize("name", ["made_up", "ticket_add_comment"])
+def test_an_unknown_name_and_a_question_stay_as_drafted(name):
+    request = 'Add a comment to SUP-24: \\"Which VM?\\"' if name == "ticket_add_comment" else "Start the VM build-box."
+    model = Model('{"capability": "%s", "plan": "p", "request": "%s", "changes": true}' % (name, request))
+    assert run(build_work_plan(Tickets(), "SUP-24", model, CAN))["request"] == request.replace("\\", "")
+
+
+def test_the_draft_is_told_which_words_of_the_ticket_name_a_machine():
+    asked = []
+
+    async def known(text):
+        asked.append(text)
+        return 'NAMES IN THIS REQUEST: "intranet" is the name of a virtual machine.'
+
+    model = Model(GOOD)
+    run(build_work_plan(Tickets(record(summary="Intranet is slow")), "SUP-24", model, CAN, known))
+    assert asked[0].startswith("Intranet is slow")
+    assert '"intranet" is the name of a virtual machine' in model.messages[0]["content"]
+    assert "NAMES IN THIS REQUEST" not in work_plan_messages(record(), [])[0]["content"]
+
+
+def test_a_ticket_nothing_can_resolve_says_so_after_one_answer():
+    model = Model('{"capability": null, "plan": "A person must replace the chair.", "request": "", "changes": false}')
+    plan = run(build_work_plan(Tickets(), "SUP-24", model, CAN))
+    assert (plan["request"], plan["reason"], len(model.calls)) == ("", "no_capability", 1)
+    assert plan["plan"].startswith("Nothing Janus can do resolves SUP-24")
 
 
 def test_a_date_or_time_the_ticket_does_not_state_is_never_shown():

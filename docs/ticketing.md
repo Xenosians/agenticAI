@@ -152,6 +152,15 @@ The machine owner's queue (`services/ticket_queue.py`; switched from chat,
   the open tickets labelled `janus` once a minute (one bounded JQL search),
   drafts each new one like "Work on it" and queues its request. A ticket is
   taken once; a cancelled one is never taken again on its own.
+- **The draft knows what Janus can do.** It gets the list of capabilities, each
+  with the values a person must give, and the machine names the ticket mentions.
+  It asks the requester only for a value that is really missing. A ticket that
+  nothing in the list resolves is left to the owner, without a comment.
+- **An answer brings the ticket back.** After Janus asked the requester
+  something, a later comment by anyone else starts a new draft. Janus knows its
+  own comments by their ids. One ticket is asked at most three times.
+- **No draft, no hurry.** A ticket without a usable draft is tried again after
+  1, 2, 4 ... up to 60 minutes, or at once when it changed.
 - **Label on create.** With `JIRA_CREATE_LABEL` set (e.g. `janus`), trusted
   policy adds that label to every `ticket_create` as the trusted argument
   `labels`; the approval card shows it and the read-back must contain it.

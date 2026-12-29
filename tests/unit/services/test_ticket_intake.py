@@ -137,6 +137,33 @@ def test_a_ticket_without_a_usable_draft_waits_for_the_owner_and_is_not_queued(t
     assert again["queued"] == ["SUP-44"]
 
 
+def test_an_undraftable_ticket_is_tried_less_and_less_often_until_it_changes(tmp_path):
+    q, ticket, draft = queue(tmp_path), record("SUP-44"), drafter(request="")
+    work = intake(q, Tickets([ticket]), draft)
+    for _ in range(16):
+        asyncio.run(work.run_once())
+    assert len(draft.calls) == 5  # passes 1, 2, 4, 8 and 16
+
+    ticket.updated_at = "2026-12-16T09:00:00.000+0700"
+    asyncio.run(work.run_once())
+    assert len(draft.calls) == 6
+
+
+def test_a_ticket_nothing_can_resolve_is_drafted_again_only_after_it_changed(tmp_path):
+    q, ticket, calls = queue(tmp_path), record("SUP-44"), []
+
+    async def draft(owner, key):
+        calls.append(key)
+        return {"plan": "Nothing Janus can do resolves it.", "request": "", "reason": "no_capability"}
+
+    work = intake(q, Tickets([ticket]), draft)
+    skipped = [asyncio.run(work.run_once())["skipped"]["SUP-44"] for _ in range(70)]
+    assert skipped[:2] == ["no_capability", "waiting_for_change"] and calls == ["SUP-44"]
+    ticket.updated_at = "2026-12-16T09:00:00.000+0700"
+    asyncio.run(work.run_once())
+    assert len(calls) == 2
+
+
 def test_a_failed_jira_search_changes_nothing_and_says_so(tmp_path):
     q = queue(tmp_path)
     tickets = Tickets(ok=False)

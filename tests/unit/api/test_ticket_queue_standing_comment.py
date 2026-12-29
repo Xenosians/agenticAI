@@ -81,6 +81,8 @@ def test_a_comment_on_its_own_ticket_by_its_own_job_runs_once_through_the_approv
     assert [call[:3] for call in setup.mcp.calls] == [("ticket_add_comment", ARGUMENTS, "owner-one")]
     entry = setup.queue.latest_for_ticket("owner-one", "SUP-41")
     assert [row["action"] for row in entry["history"]][-1] == "standing_comment_executed"
+    # The queue knows this comment as its own (never an answer), and the page does not get the list.
+    assert setup.queue._state["entries"][-1]["own_comments"] == ["20009"] and "own_comments" not in entry
 
 
 @pytest.mark.parametrize("case", ["other_ticket", "other_tool", "other_owner", "other_submission", "queue_off",

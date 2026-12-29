@@ -83,7 +83,7 @@ def generate(coordinator, stage, **overrides):
 
 
 @pytest.mark.parametrize("stage", [
-    InferenceStage.CONTROL_ROUTING, InferenceStage.CANDIDATE_NARROWING, InferenceStage.NETWORKING,
+    InferenceStage.CONTROL_ROUTING, InferenceStage.NETWORKING,
 ])
 def test_local_stages_keep_registered_model_and_exclude_private_retrieval(runtime, stage):
     coordinator, manager, metrics, external = runtime
@@ -99,12 +99,13 @@ def test_local_stages_keep_registered_model_and_exclude_private_retrieval(runtim
     assert metrics[0].memory_before == memory()
 
 
-def test_model_name_cannot_override_trusted_stage(runtime):
+@pytest.mark.parametrize("stage", [InferenceStage.SEMANTIC_ROUTING, InferenceStage.CANDIDATE_NARROWING])
+def test_model_name_cannot_override_trusted_stage(runtime, stage):
     coordinator, manager, metrics, external = runtime
-    assert generate(coordinator, InferenceStage.SEMANTIC_ROUTING, model_key="networking-user-model") == "remote result"
+    assert generate(coordinator, stage, model_key="networking-user-model") == "remote result"
     assert not manager.calls
     assert len(external[0][1]) == 1  # Routing cannot consume private RAG evidence.
-    assert metrics[0].stage == "SEMANTIC_ROUTING"
+    assert metrics[0].stage == stage.value
 
 
 @pytest.mark.parametrize("backend", ["http", "pi", "opencode", "local", "uploaded"])

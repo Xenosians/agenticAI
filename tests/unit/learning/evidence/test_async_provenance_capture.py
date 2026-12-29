@@ -186,6 +186,11 @@ def test_private_extension_full_local_fallback_omits_checkpoint_fingerprint(
     monkeypatch.setattr(router, "_routing_input", lambda *args, **kwargs: (
         [], "Full local fallback contract", InferenceStage.CONTROL_ROUTING, None,
     ))
+
+    async def not_read(*args):
+        return None, None
+
+    monkeypatch.setattr(router, "_names_from_model", not_read)
     monkeypatch.setattr(hub_evidence, "fingerprint_runtime_model_artifact", forbidden)
     profile_token = execution_profile.set(profile)
     selection_token = execution_selection.set(selection)

@@ -12,6 +12,7 @@ from subagents.core.definitions.types import (
     SemanticIntent,
 )
 
+from subagents.core.orchestration.chat_references import referenced_values
 from subagents.core.tooling.capabilities import (
     build_capability_spec,
     build_router_agent_spec,
@@ -1364,6 +1365,10 @@ def parse_semantic_intent(
         str
         | None
     ) = None,
+    chat_values: (
+        dict[str, list[str]]
+        | None
+    ) = None,
 ) -> (
     SemanticIntent
     | None
@@ -1927,6 +1932,8 @@ def parse_semantic_intent(
     }
 
 
+    assumptions: list[dict[str, str]] = []
+
     if user_request is not None:
 
         if not isinstance(
@@ -2097,6 +2104,24 @@ def parse_semantic_intent(
                 allow_casefold_match=False,
             )
         )
+
+        # "It" and "that one": a proposed value the request does not write,
+        # which this chat's own verified results name as the only one.
+        for argument_name, value in referenced_values(
+            raw_allowed_arguments,
+            allowed_arguments,
+            grounded=grounded_argument_names,
+            chat_values=chat_values,
+            user_request=user_request,
+        ).items():
+            allowed_arguments[argument_name] = [value]
+            assumptions.append(
+                {
+                    "argument": argument_name,
+                    "value": value,
+                    "source": "chat_result",
+                }
+            )
 
         # Forbidden bindings only reduce authority.
         # Case-only normalization is therefore safe and avoids losing
@@ -2276,6 +2301,10 @@ def parse_semantic_intent(
 
             missing_required_arguments=(
                 missing_required_arguments
+            ),
+
+            assumptions=(
+                assumptions
             ),
         )
     )

@@ -8,7 +8,7 @@ neither accepted nor copied into a model prompt.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import re
 from typing import Protocol
@@ -44,6 +44,8 @@ class CandidateSet:
     widening_count: int = 0
     fallback_required: bool = False
     reason: str = ""
+    # Words of the request that the selector's catalog does not know: it chose without reading them.
+    unread_words: int = 0
 
     @property
     def candidate_count(self) -> int:
@@ -78,6 +80,8 @@ def validate_candidate_set(selection: CandidateSet, registry: AgentRegistry) -> 
         raise CandidateValidationError("Invalid candidate confidence")
     if type(selection.widening_count) is not int or selection.widening_count < 0:
         raise CandidateValidationError("Invalid candidate widening count")
+    if type(selection.unread_words) is not int or selection.unread_words < 0:
+        raise CandidateValidationError("Invalid candidate unread word count")
     if type(selection.fallback_required) is not bool or not isinstance(selection.reason, str):
         raise CandidateValidationError("Invalid candidate fallback metadata")
     seen_agents = set()
@@ -208,6 +212,30 @@ def _terms(text: str) -> set[str]:
     return result
 
 
+# Values a user writes, not words that name an operation: quoted text, code, keys, addresses, numbers, acronyms.
+_LITERAL = re.compile(r'"[^"\n]*"|\u201c[^\u201d\n]*\u201d|`[^`\n]*`')
+_IDENTIFIER = re.compile(r"\S*[0-9_@/\\.:-]\S*|[A-Z]{2,}")
+
+
+def catalog_vocabulary(registry: AgentRegistry) -> frozenset[str]:
+    """Every word the trusted catalog uses for its capabilities and specialists."""
+    words: set[str] = set()
+    for agent in registry.list_agents():
+        words |= _terms(agent.name)
+        for name in agent.tools:
+            tool = get_tool(name) or {}
+            words |= _terms(" ".join((name, *(str(tool.get(field) or "") for field in (
+                "resource_type", "operation_kind", "permission", "description")))))
+    return frozenset(words)
+
+
+def unknown_words(user_request: str, vocabulary: frozenset[str]) -> set[str]:
+    """The request's own words the catalog does not know, leaving out values such as keys and quoted text."""
+    plain = _LITERAL.sub(" ", user_request)
+    return _terms(" ".join(word for word in plain.split()
+                           if not _IDENTIFIER.fullmatch(word.strip(".,;:!?()'")))) - vocabulary
+
+
 class DeterministicCandidateSelector:
     """FTS retrieval with conservative widening and explicit local fallback.
 
@@ -228,6 +256,13 @@ class DeterministicCandidateSelector:
         self.max_packet_tokens = max_packet_tokens
 
     def select(self, user_request: str, registry: AgentRegistry) -> CandidateSet:
+        selection = self._choose(user_request, registry)
+        # Trusted code recognised these two by a rule of their own, not by the words around them.
+        if selection.reason in {"named_program", "workspace_execution_context"}:
+            return selection
+        return replace(selection, unread_words=len(unknown_words(user_request, catalog_vocabulary(registry))))
+
+    def _choose(self, user_request: str, registry: AgentRegistry) -> CandidateSet:
         if not isinstance(user_request, str):
             raise ValueError("Candidate request must be text")
         # The whole request is read first, exactly as before. Only when it would fall back to the whole catalog are

@@ -51,6 +51,7 @@ class TicketService(
         ticket_key: str,
         *,
         limit: int = 20,
+        newest: bool = False,
     ) -> TicketCommentsResult:
         raise NotImplementedError
 

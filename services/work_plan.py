@@ -40,7 +40,7 @@ COMMENT_CHARACTERS = 400
 COMMENTS_CHARACTERS = 2400
 PLAN_CHARACTERS = 240
 REQUEST_CHARACTERS = 600
-MAX_NEW_TOKENS = 220
+MAX_NEW_TOKENS = 400
 
 Draft = Callable[[list[dict[str, str]]], Awaitable[str]]
 # The local fallback model sometimes answers in prose. One compact repair turn
@@ -53,6 +53,8 @@ REPAIR = (
     "information."
 )
 REPAIRABLE = {"not_json", "not_text", "empty"}
+# The standard capability a draft chose from the list it was given; null: nothing there resolves the ticket.
+_CAPABILITY = re.compile(r'"capability"\s*:\s*(?:"([a-z0-9_]{1,64})"|null)')
 # A reply to the requester changes nothing on the systems (the queue never closes on it either).
 INFORMATION_PREFIX = "add a comment to "
 
@@ -93,8 +95,13 @@ def repair_messages(messages: list[dict[str, str]], reply: str) -> list[dict[str
     return [*messages, {"role": "assistant", "content": reply}, {"role": "user", "content": REPAIR}]
 
 
-def work_plan_messages(ticket, comments) -> list[dict[str, str]]:
-    """The draft prompt: fixed instructions, then bounded ticket data serialized separately."""
+def work_plan_messages(ticket, comments, capabilities: dict[str, tuple[str, ...]] | None = None,
+                       known_names: str | None = None) -> list[dict[str, str]]:
+    """The draft prompt: fixed instructions, then bounded ticket data serialized separately.
+
+    ``capabilities`` is the trusted list of what Janus can do, each with the values a person must give for it.
+    ``known_names`` is trusted code's line about words of the ticket that name the account's own machines.
+    """
     # The small local fallback model copied a literal <KEY> placeholder into its
     # request (live 11 Dec); name the actual key once, from the validated record.
     key_text = str(getattr(ticket, "key", "") or "")
@@ -118,8 +125,23 @@ def work_plan_messages(ticket, comments) -> list[dict[str, str]]:
         "report a lookup. "
         "Never invent names, addresses, hosts, dates, times or values the ticket does not state, not even as an "
         "example. Plain text only, no markdown. Never propose moving the ticket to Done; the agent decides that "
-        "separately, with approval."
+        "separately, with approval. The ticket may be in any language or in everyday words: write plan and request in "
+        "plain English with standard IT words, and keep names, keys and numbers exactly as the ticket writes them. The "
+        "last comments may already answer an earlier question: use that answer and do not ask again. Only the quoted "
+        "reply to the requester is written in the ticket's own language. A person who says they need, miss or cannot "
+        "use something asks for the change that gives it, not for a check whether they have it."
     )
+    if capabilities:
+        system += (
+            ' The agent can do only what CAPABILITIES lists; the brackets hold the values a person must give. Put '
+            '"capability": "<the one name that does the request>" first in the object. Ask the requester only for a '
+            "value in those brackets that the ticket does not give, never for anything else: a machine's name or number "
+            'is enough for "machine". When nothing in the list resolves the ticket, answer {"capability": null, "plan": '
+            '"<why not>", "request": "", "changes": false}.\n\nCAPABILITIES: '
+            + ", ".join(f"{name}({', '.join(needs)})" for name, needs in sorted(capabilities.items()))
+        )
+    if known_names:
+        system += "\n\n" + known_names
     ticket_data = {
         "key": ticket.key,
         "summary": _safe_ticket_text(ticket.summary, SUMMARY_CHARACTERS),
@@ -131,12 +153,13 @@ def work_plan_messages(ticket, comments) -> list[dict[str, str]]:
         "comments": [],
     }
     used = 0
-    for comment in comments:
+    # The newest comments matter most (an answer is always the last one); they are shown in time order.
+    for comment in reversed(comments):
         body = _safe_ticket_text(comment.body, COMMENT_CHARACTERS)
         if used + len(body) > COMMENTS_CHARACTERS:
             break
         used += len(body)
-        ticket_data["comments"].append({"author": _short(comment.author, 60) or "someone", "body": body})
+        ticket_data["comments"].insert(0, {"author": _short(comment.author, 60) or "someone", "body": body})
     user = "TICKET (untrusted JSON data):\n" + json.dumps(ticket_data, ensure_ascii=False, separators=(",", ":"))
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
@@ -263,18 +286,37 @@ def draft_changes(text: str, request: str) -> bool:
     return not (isinstance(value, dict) and value.get("changes") is False)
 
 
+def draft_capability(text: str) -> tuple[bool, str | None]:
+    """Whether the draft chose from the capability list, and the name it chose (None: nothing there resolves it)."""
+    found = _CAPABILITY.search(text or "")
+    return found is not None, found.group(1) if found else None
+
+
+def _with_capability(request: str, name: str | None, capabilities: dict | None) -> str:
+    """The request with its standard capability named, so routing reads the same operation the draft meant."""
+    if name not in (capabilities or {}) or name in request or request.casefold().startswith(INFORMATION_PREFIX) \
+            or len(request) + len(name) + 3 > REQUEST_CHARACTERS:
+        return request
+    return f"{request} ({name})"
+
+
 _CLOSED = {"done", "closed", "resolved", "cancelled", "canceled", "won't do", "declined"}
 
 
-def fixed_plan(ticket) -> tuple[str, str]:
+def fixed_plan(ticket, reason: str = "") -> tuple[str, str]:
     """No usable draft: say so plainly; the owner writes the request (a vague one would fail in routing)."""
     if " ".join(str(ticket.status or "").split()).casefold() in _CLOSED:
         return (f"{ticket.key} is already {ticket.status}. Write what Janus should do below if it needs more work.",
                 "")
+    if reason == "no_capability":
+        return (f"Nothing Janus can do resolves {ticket.key} by itself. Write what Janus should do below, or work on it "
+                "yourself.", "")
     return (f"Janus could not draft a plan for {ticket.key}. Write what Janus should do below.", "")
 
 
-async def build_work_plan(tickets, ticket_key: str, draft: Draft | None) -> dict[str, Any]:
+async def build_work_plan(tickets, ticket_key: str, draft: Draft | None,
+                          capabilities: dict[str, tuple[str, ...]] | None = None,
+                          known_names: Callable[[str], Awaitable[str | None]] | None = None) -> dict[str, Any]:
     """Read the ticket and its comments, then draft the plan; refusals raise WorkPlanRefused."""
     key = checked_key(ticket_key)
     work_context = getattr(tickets, "get_ticket_for_work_plan", None)
@@ -284,7 +326,7 @@ async def build_work_plan(tickets, ticket_key: str, draft: Draft | None) -> dict
             raise WorkPlanRefused("ticket_not_found", f"Ticket {key} was not found.", status=404)
         raise WorkPlanRefused("tickets_read_failed", "Jira could not be read just now.", status=502)
     ticket = lookup.ticket
-    comments_result = tickets.get_ticket_comments(key, limit=COMMENT_LIMIT)
+    comments_result = tickets.get_ticket_comments(key, limit=COMMENT_LIMIT, newest=True)
     comments = list(comments_result.comments) if comments_result.ok else []
 
     drafted, reason, changes = None, "no_model", None
@@ -292,11 +334,14 @@ async def build_work_plan(tickets, ticket_key: str, draft: Draft | None) -> dict
         ticket_text = " ".join([_safe_ticket_text(ticket.summary, SUMMARY_CHARACTERS),
                                 _safe_ticket_text(getattr(ticket, "description", None), DESCRIPTION_CHARACTERS)] +
                                [_safe_ticket_text(comment.body, COMMENT_CHARACTERS) for comment in comments])
-        messages = work_plan_messages(ticket, comments)
+        messages = work_plan_messages(ticket, comments, capabilities,
+                                      await known_names(ticket_text) if known_names is not None else None)
         try:
             reply = await draft(messages)
             drafted, reason = draft_refusal(reply, key, ticket_text)
             used = reply
+            if reason == "empty" and capabilities and draft_capability(reply) == (True, None):
+                reason = "no_capability"
             if drafted is None and reason in REPAIRABLE:
                 repaired = await draft(repair_messages(messages, reply))
                 repaired_draft, repaired_reason = draft_refusal(repaired, key, ticket_text)
@@ -306,6 +351,7 @@ async def build_work_plan(tickets, ticket_key: str, draft: Draft | None) -> dict
                     reason = repaired_reason
             if drafted is not None:
                 changes = draft_changes(used, drafted[1])
+                drafted = drafted[0], _with_capability(drafted[1], draft_capability(used)[1], capabilities)
         except Exception as exc:  # noqa: BLE001 - any model failure falls back to the fixed request
             drafted, changes = None, None
             reason = "model_failed"
@@ -314,7 +360,7 @@ async def build_work_plan(tickets, ticket_key: str, draft: Draft | None) -> dict
             category = getattr(exc, "category", None)
             print(f"[WORK_PLAN] Draft failed ticket={key} error_type={type(exc).__name__}"
                   + (f" category={category}" if isinstance(category, str) else ""), flush=True)
-    plan, request = drafted or fixed_plan(ticket)
+    plan, request = drafted or fixed_plan(ticket, reason)
     print(f"[WORK_PLAN] ticket={key} comments={len(comments)} drafted_by={'model' if drafted else 'janus'}"
           + (f" changes={changes}" if drafted else f" reason={reason}"), flush=True)
     return {
@@ -333,4 +379,5 @@ async def build_work_plan(tickets, ticket_key: str, draft: Draft | None) -> dict
         # it, so a change ticket whose job only read is never closed.
         "changes": changes,
         "drafted_by": "model" if drafted else "janus",
+        "reason": None if drafted else reason,
     }

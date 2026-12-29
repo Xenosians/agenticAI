@@ -87,6 +87,18 @@ def read_jira_transitions(
     return transitions
 
 
+def read_jira_status_choices(service: JiraTicketService, issue_key: str) -> list[str]:
+    """The issue's present status and the statuses it can move to now, as Jira names them."""
+    requested_key = validate_issue_key(issue_key)
+    snapshot = read_jira_issue_snapshot(
+        service, requested_key, include_status=True, operation="status choices issue lookup")
+    if snapshot["issue_key"] != requested_key:
+        return []
+    transitions = read_jira_transitions(service, requested_key, operation="status choices lookup")
+    return list(dict.fromkeys(
+        [snapshot["status_name"], *(transition["target_status_name"] for transition in transitions)]))
+
+
 def resolve_transition(
     transitions: list[dict[str, str]],
     requested_status: str,

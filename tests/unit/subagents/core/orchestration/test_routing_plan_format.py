@@ -129,6 +129,18 @@ def test_extra_closers_after_a_complete_plan_are_dropped():
 
 
 @pytest.mark.parametrize("response", [
+    'The user means SUP-23.\n\n{"delegations":[]}',
+    '```json\n{"delegations":[]}\n```',
+    '{"delegations":[]}\n\nNothing is needed here.',
+])
+def test_words_around_one_complete_plan_are_left_out(response):
+    assert parse_routing_plan(response) == ({"delegations": []}, ("surrounding_text",))
+
+
+@pytest.mark.parametrize("response", [
+    'Either {"delegations":[]} or {"delegations":[]}',  # two plans: none is chosen
+    'The plan {x}: {"delegations":[]}',
+    'No plan: {"answer":"hello"}',
     WIFI_ONE_SHORT,  # fewer closers than open containers: possibly cut off
     '{"delegations":[{"agent":"proxmox-specialist","instructions":"Check whether',  # cut inside a string
     '{"delegations":[{"agent":"a","intent":{"x":1}]},{"agent":"b"}]}',  # wrong closer mid-plan

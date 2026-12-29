@@ -82,6 +82,13 @@ class SemanticIntent:
         default_factory=list
     )
 
+    # Values trusted code read for the user's own words ("it", "close"):
+    # argument, value and source (chat_result or provider_choice). Shown to
+    # the user and to the approver; never authority of their own.
+    assumptions: list[dict[str, str]] = field(
+        default_factory=list
+    )
+
 
 @dataclass(
     frozen=True

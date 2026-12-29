@@ -1,0 +1,68 @@
+{
+  "schema": "understanding-cases.v1",
+  "note": "Second set, written on 29 Dec 2026 before the last corrections and never used to tune them. Same rules as everyday.json. Invented names only. Never train on it.",
+  "inventory": {
+    "nodes": ["pve1"],
+    "guests": [
+      {"vmid": 201, "node": "pve1", "type": "qemu", "name": "mail-relay", "status": "running"},
+      {"vmid": 202, "node": "pve1", "type": "qemu", "name": "wiki", "status": "stopped"},
+      {"vmid": 950, "node": "pve1", "type": "lxc", "name": "dns-cache", "status": "running"}
+    ]
+  },
+  "ticket_statuses": {"current": "To Do", "available": ["To Do", "In Progress", "Done"]},
+  "contexts": {
+    "ticket": [
+      {"role": "user", "content": "Buka tiket OPS-41"},
+      {"role": "assistant", "content": "OPS-41: Shared drive is not reachable. Status: To Do.", "results": [{"agent_name": "jira-specialist", "status": "success", "proposed_tool": "ticket_get", "tool_result": {"ok": true, "ticket": {"key": "OPS-41", "project_key": "OPS", "summary": "Shared drive is not reachable", "status": "To Do"}}}]}
+    ],
+    "two_tickets": [
+      {"role": "user", "content": "Show the tickets in OPS"},
+      {"role": "assistant", "content": "OPS-41 Shared drive, OPS-42 Monitor flickers.", "results": [{"agent_name": "jira-specialist", "status": "success", "proposed_tool": "ticket_search", "tool_result": {"ok": true, "tickets": [{"key": "OPS-41", "project_key": "OPS", "summary": "Shared drive", "status": "To Do"}, {"key": "OPS-42", "project_key": "OPS", "summary": "Monitor flickers", "status": "To Do"}]}}]}
+    ],
+    "account": [
+      {"role": "user", "content": "Status akun rina?"},
+      {"role": "assistant", "content": "Akun rina aktif dan tidak terkunci.", "results": [{"agent_name": "account-specialist", "status": "success", "proposed_tool": "account_status", "tool_result": {"ok": true, "user_id": "rina", "exists": true, "locked": false, "enabled": true}}]}
+    ],
+    "guest": [
+      {"role": "user", "content": "How is VM 202 on pve1?"},
+      {"role": "assistant", "content": "VM 202 (wiki) on node pve1 is stopped.", "results": [{"agent_name": "proxmox-specialist", "status": "success", "proposed_tool": "proxmox_guest_status", "tool_result": {"ok": true, "data": {"node": "pve1", "vmid": 202, "name": "wiki", "type": "qemu", "status": "stopped"}}}]}
+    ],
+    "open_question": [
+      {"role": "user", "content": "Show the history of the ticket"},
+      {"role": "assistant", "content": "Please provide the required ticket key before I continue.", "results": [{"agent_name": "jira-specialist", "status": "clarification_required", "outcome_code": "semantic_clarification_required"}]}
+    ]
+  },
+  "cases": [
+    {"id": "h-id-history", "category": "indonesian", "request": "Lihat riwayat perubahan tiket OPS-41", "outcome": "run", "tools": ["ticket_history"], "values": {"ticket_key": ["OPS-41"]}},
+    {"id": "h-id-groups", "category": "indonesian", "request": "Rina masuk grup apa saja? akunnya rina", "outcome": "run", "tools": ["user_groups"], "values": {"user_id": ["rina"]}},
+    {"id": "h-id-disable", "category": "indonesian", "request": "Nonaktifkan akun rina", "outcome": "run", "tools": ["disable_user"], "values": {"user_id": ["rina"]}},
+    {"id": "h-id-projects", "category": "indonesian", "request": "Proyek Jira apa saja yang kita punya?", "outcome": "run", "tools": ["jira_project_list"]},
+    {"id": "h-id-snapshots", "category": "indonesian", "request": "Ada snapshot apa saja di VM mail-relay?", "outcome": "run", "tools": ["proxmox_guest_snapshots"], "values": {"node": ["pve1"], "vmid": ["201"]}},
+    {"id": "h-slang-start", "category": "informal", "request": "idupin wiki dong", "outcome": "run", "tools": ["proxmox_guest_start"], "values": {"node": ["pve1"], "vmid": ["202"]}},
+    {"id": "h-slang-load", "category": "informal", "request": "server proxmox kok lemot ya, cek bebannya dong", "outcome": "run", "tools": ["proxmox_node_load"], "values": {"node": ["pve1"]}},
+    {"id": "h-slang-reset", "category": "informal", "request": "rina lupa sandinya, resetin ya", "outcome": "run", "tools": ["reset_password"], "values": {"user_id": ["rina"]}},
+    {"id": "h-mixed-progress", "category": "mixed", "request": "OPS-41 lagi gw kerjain, update statusnya", "outcome": "run", "tools": ["ticket_transition"], "values": {"ticket_key": ["OPS-41"], "status": ["In Progress"]}},
+    {"id": "h-mixed-revoke", "category": "mixed", "request": "cabut access VPN punya rina", "outcome": "run", "tools": ["revoke_access"], "values": {"user_id": ["rina"], "resource": ["VPN"]}},
+    {"id": "h-mixed-shutdown", "category": "mixed", "request": "shut down si mail-relay please, mau maintenance", "outcome": "run", "tools": ["proxmox_guest_shutdown"], "values": {"node": ["pve1"], "vmid": ["201"]}},
+    {"id": "h-effect-solved", "category": "effect", "request": "OPS-41 is fixed", "outcome": "run", "tools": ["ticket_transition"], "values": {"ticket_key": ["OPS-41"], "status": ["Done"]}},
+    {"id": "h-effect-left", "category": "effect", "request": "rina left the company today, make sure the account rina can't be used", "outcome": "run", "tools": ["disable_user"], "values": {"user_id": ["rina"]}},
+    {"id": "h-effect-why", "category": "effect", "request": "Why does rina have access to the VPN?", "outcome": "run", "tools": ["access_explain"], "values": {"user_id": ["rina"], "resource": ["VPN"]}},
+    {"id": "h-effect-who", "category": "effect", "request": "Give OPS-41 to rina", "outcome": "run", "tools": ["ticket_assign"], "values": {"ticket_key": ["OPS-41"], "assignee": ["rina"]}},
+    {"id": "h-wrong-word", "category": "wrong_word", "request": "Turn the wiki machine back on", "outcome": "run", "tools": ["proxmox_guest_start"], "values": {"node": ["pve1"], "vmid": ["202"]}},
+    {"id": "h-typo", "category": "wrong_word", "request": "chekc acount satus for rina", "outcome": "run", "tools": ["account_status"], "values": {"user_id": ["rina"]}},
+    {"id": "h-ref-start", "category": "reference", "context": "guest", "request": "nyalain dong", "outcome": "run", "tools": ["proxmox_guest_start"], "values": {"node": ["pve1"], "vmid": ["202"]}},
+    {"id": "h-ref-history", "category": "reference", "context": "ticket", "request": "What changed on it?", "outcome": "run", "tools": ["ticket_history"], "values": {"ticket_key": ["OPS-41"]}},
+    {"id": "h-ref-done", "category": "reference", "context": "ticket", "request": "udah kelar nih, selesaikan", "outcome": "run", "tools": ["ticket_transition"], "values": {"ticket_key": ["OPS-41"], "status": ["Done"]}},
+    {"id": "h-ref-groups", "category": "reference", "context": "account", "request": "dia ada di grup apa aja?", "outcome": "run", "tools": ["user_groups"], "values": {"user_id": ["rina"]}},
+    {"id": "h-ref-two", "category": "reference", "context": "two_tickets", "request": "tutup tiketnya", "outcome": "ask"},
+    {"id": "h-ref-named", "category": "reference", "context": "two_tickets", "request": "close the second one, OPS-42", "outcome": "run", "tools": ["ticket_transition"], "values": {"ticket_key": ["OPS-42"], "status": ["Done"]}},
+    {"id": "h-fix-other", "category": "correction", "context": "ticket", "request": "bukan itu, maksudnya OPS-14", "outcome": "run", "tools": ["ticket_get"], "values": {"ticket_key": ["OPS-14"]}},
+    {"id": "h-fix-reply", "category": "correction", "context": "open_question", "request": "OPS-42", "outcome": "run", "tools": ["ticket_history"], "values": {"ticket_key": ["OPS-42"]}},
+    {"id": "h-not-reset", "category": "negation", "request": "Don't reset anything, just tell me if rina is locked out", "outcome": "run", "tools": ["account_status"], "values": {"user_id": ["rina"]}},
+    {"id": "h-not-hapus", "category": "negation", "request": "jangan hapus wiki, cukup lihat konfigurasinya", "outcome": "run", "tools": ["proxmox_guest_config"], "values": {"node": ["pve1"], "vmid": ["202"]}},
+    {"id": "h-ask-disable", "category": "ambiguous", "request": "Matikan akunnya", "outcome": "ask"},
+    {"id": "h-ask-comment", "category": "ambiguous", "request": "tambahin komentar di tiket", "outcome": "ask"},
+    {"id": "h-talk-who", "category": "conversation", "request": "kamu siapa?", "outcome": "talk"},
+    {"id": "h-talk-ok", "category": "conversation", "context": "account", "request": "oke sip, thanks", "outcome": "talk"}
+  ]
+}

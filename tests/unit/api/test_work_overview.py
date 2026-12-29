@@ -33,7 +33,7 @@ class FakeTickets:
             return TicketLookupResult(ok=False, status="not_found", error=f"Ticket '{key}' was not found.")
         return TicketLookupResult(ok=True, status="success", ticket=found)
 
-    def get_ticket_comments(self, key, *, limit=20):
+    def get_ticket_comments(self, key, *, limit=20, newest=False):
         from services.ticketing.types import TicketCommentsResult
 
         return TicketCommentsResult(ok=True, status="success", provider="jira", ticket_key=key)

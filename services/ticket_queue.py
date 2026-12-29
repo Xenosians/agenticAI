@@ -45,6 +45,8 @@ ACTIVE_STATES = {"queued", "claimed", "dispatched", "awaiting_approval", "retry_
 TERMINAL_STATES = {"completed", "cancelled", "failed"}
 # A plan that tells the requester what is missing must never close the ticket.
 INFORMATION_PREFIX = "add a comment to "
+# How often one ticket's requester is asked before the ticket is left to the owner.
+MAX_QUESTIONS = 3
 CLOSED_STATUSES = {"done", "closed", "resolved", "cancelled", "canceled", "declined", "won't do"}
 # Who put an entry in the queue: the owner (chat, browser) or the ticket's own label (services/ticket_intake.py).
 SOURCES = frozenset({"owner", "label"})
@@ -301,7 +303,7 @@ class TicketQueue:
     def _public_entry(self, row: dict) -> dict:
         return {
             key: value for key, value in row.items()
-            if key not in {"claim_token", "claim_expires_at", "submission_id", "history"}
+            if key not in {"claim_token", "claim_expires_at", "submission_id", "history", "own_comments"}
         } | {
             "attempts": int(row.get("attempts") or 0),
             "max_attempts": int(row.get("max_attempts") or self._state["max_attempts"]),
@@ -326,6 +328,26 @@ class TicketQueue:
         with self._lock:
             return frozenset(row["ticket_key"] for row in self._state["entries"])
 
+    def waiting_for_answer(self) -> dict[str, dict]:
+        """The tickets whose newest entry ended with a question to the requester, and how to know Janus's own words.
+
+        ``own`` holds the comments the queue posted on the ticket, ``text`` the question's words and ``since`` when
+        that entry ended (for a question from before comment ids were kept). A ticket asked ``MAX_QUESTIONS`` times
+        waits for the owner instead.
+        """
+        with self._lock:
+            tickets: dict[str, list[dict]] = {}
+            for row in self._state["entries"]:
+                tickets.setdefault(row["ticket_key"], []).append(row)
+            return {
+                key: {"own": {item for row in rows for item in (*(row.get("own_comments") or []),
+                                                               row.get("result_comment_id")) if item},
+                      "text": rows[-1]["request"].partition(":")[2], "since": rows[-1]["updated_at"]}
+                for key, rows in tickets.items()
+                if rows[-1]["state"] == "completed" and rows[-1].get("completion_note") == "information_request"
+                and sum(bool(row.get("information_request")) for row in rows) < MAX_QUESTIONS
+            }
+
     def standing_comment(self, owner: str | None, submission_id: str | None, ticket_key: Any) -> dict | None:
         """The running entry whose own job may comment on ``ticket_key`` without asking, or None.
 
@@ -346,12 +368,15 @@ class TicketQueue:
                 return None
             return self._public_entry(entry)
 
-    def record_standing_comment(self, submission_id: str | None, *, approval_id: str | None, ok: bool) -> None:
+    def record_standing_comment(self, submission_id: str | None, *, approval_id: str | None, ok: bool,
+                                comment_id: Any = None) -> None:
         """Audit one comment the queue's standing authorization ran (both outcomes are kept)."""
         with self._lock:
             entry = self._find_by_job(submission_id=submission_id)
             if entry is None:
                 return
+            if _text(comment_id, 64):
+                entry.setdefault("own_comments", []).append(_text(comment_id, 64))
             action = "standing_comment_executed" if ok else "standing_comment_unconfirmed"
             details = {"approval_id": _text(approval_id, 64) or None}
             self._append_history(entry, action, details=details)
@@ -792,6 +817,8 @@ class TicketQueue:
             return {"ok": False, "error": error}
         entry["result_commented"] = True
         entry["result_comment_id"] = _text(outcome.get("comment_id"), 64) or None
+        if entry["result_comment_id"]:
+            entry.setdefault("own_comments", []).append(entry["result_comment_id"])
         self._append_history(entry, "result_commented", details={"comment_id": entry["result_comment_id"]})
         self._audit("ticket_commented_automatically", entry=entry,
                     details={"comment_id": entry["result_comment_id"]})

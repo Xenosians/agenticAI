@@ -228,6 +228,10 @@ class InferenceCoordinator:
         except (ExternalProviderError, HarnessFailure) as error:
             if not self._falls_back(error, model_key, stage, repair_of):
                 raise
+            if InferenceStage(stage) is InferenceStage.CANDIDATE_NARROWING:
+                # Reading everyday words is an extra step for a connection. The router goes on without it, and the
+                # request's other steps now run on their local models.
+                raise
         # The connection is now marked unreachable for this request, so the same
         # step resolves to its local model, exactly as it would without one.
         return await self._execute(**options, local_messages=True)
@@ -283,7 +287,7 @@ class InferenceCoordinator:
             adapter = "local"
             from services.job_progress import report_progress
             progress_stage = {
-                "CONTROL_ROUTING": "routing", "SEMANTIC_ROUTING": "routing",
+                "CONTROL_ROUTING": "routing", "CANDIDATE_NARROWING": "routing", "SEMANTIC_ROUTING": "routing",
                 "SEMANTIC_ROUTING_BROAD": "routing",
                 "SPECIALIST_REASONING": "planning", "SYNTHESIS": "synthesizing",
                 "NETWORKING": "planning", "NETWORKING_SELECTED": "planning",

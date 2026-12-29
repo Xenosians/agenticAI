@@ -549,7 +549,7 @@ def summarize(job: dict) -> dict:
 
 
 # Steps the host always runs on its own local model, whatever the selected profile.
-HOST_STAGES = {"CONTROL_ROUTING", "CANDIDATE_NARROWING"}
+HOST_STAGES = {"CONTROL_ROUTING"}
 NETWORKING_STAGES = {"NETWORKING", "NETWORKING_SELECTED"}
 LOCAL_ADAPTERS = {"local", "hf-causal"}
 

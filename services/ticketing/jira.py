@@ -1805,6 +1805,7 @@ class JiraTicketService(
         ticket_key: str,
         *,
         limit: int = 20,
+        newest: bool = False,
     ) -> TicketCommentsResult:
 
         (
@@ -1859,6 +1860,7 @@ class JiraTicketService(
                     ),
 
                     params={
+                        **({"orderBy": "-created"} if newest else {}),
                         "startAt":
                             0,
 
@@ -2039,6 +2041,10 @@ class JiraTicketService(
             comments.append(
                 comment
             )
+
+        if newest:
+            # Jira gave the newest first; a reader always gets them in time order.
+            comments.reverse()
 
         total = (
             payload.get(

@@ -45,6 +45,7 @@ To add a provider, extend these. Do not add a second registry, queue or model ma
 | Starts when no directory, ticket or asset system is chosen | `tests/unit/test_mcp_unconfigured_providers.py` |
 | Each specialist can have its own connection | `tests/unit/services/test_role_assignments.py` |
 | Passages of datasets stay here by default | `tests/unit/services/test_reference_passage_policy.py` |
+| Slang, Indonesian and "it" become registered tools and checked values | `tests/unit/subagents/core/orchestration/test_everyday_words.py` |
 | A step moves to a local model only when the operator allows it | `tests/unit/subagents/llm/runtime/test_local_fallback.py` |
 
 Without a local model, a Proxmox setting or a graphics card, the whole stack was also run in containers on
@@ -55,12 +56,10 @@ provider has not been tried in that stack yet.
 
 Most important first:
 
-1. A message that names nothing Janus knows needs the full list of tools. Without a local model it fails on connections with
-   a small limit.
-2. No check of free memory before a local model loads.
-3. A specialist set to its local model still hands its result to the main connection for the answer.
-4. Server errors of OpenAI-compatible providers are not recognised, so they are not retried.
-5. A connection cannot be switched off without deleting or deselecting it, and its health is not stored.
-6. No test set in Indonesian or in mixed languages.
-7. With local models, four specialists still name fixed model profiles, which then all have to exist.
-8. The AI service runs on Linux only.
+1. No check of free memory before a local model loads.
+2. A specialist set to its local model still hands its result to the main connection for the answer.
+3. Server errors of OpenAI-compatible providers are not recognised, so they are not retried.
+4. A connection cannot be switched off without deleting or deselecting it, and its health is not stored.
+5. Everyday words are measured on one Claude connection only. Local models do not get the new reading step.
+6. With local models, four specialists still name fixed model profiles, which then all have to exist.
+7. The AI service runs on Linux only.

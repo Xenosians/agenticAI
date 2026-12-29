@@ -24,6 +24,7 @@ from services.ticketing.jira_comment_policy import (
 
 from services.ticketing.jira_transition_policy import (
     prepare_jira_ticket_transition,
+    read_jira_status_choices,
 )
 
 from services.ticketing.jira_create_policy import (
@@ -469,6 +470,23 @@ def _provider_neutral_transition_policy(
         },
         "error": None,
     }
+
+
+def ticket_status_choices(arguments: dict[str, str]) -> list[str]:
+    """The statuses the requesting account's Jira offers for one ticket now; empty without a Jira connection."""
+    settings = Settings()
+    if settings.ticketing_backend != "jira":
+        return []
+    service = None
+    try:
+        service = build_ticket_service(settings)
+        return read_jira_status_choices(service, arguments["ticket_key"]) if isinstance(service, JiraTicketService) else []
+    except TicketProviderNotConfigured:
+        return []
+    finally:
+        close = getattr(service, "close", None)
+        if callable(close):
+            close()
 
 
 def evaluate_ticket_transition_policy(

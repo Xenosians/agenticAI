@@ -1,0 +1,86 @@
+{
+  "schema": "understanding-cases.v1",
+  "note": "Everyday, Indonesian, mixed and follow-up requests, scored on the chosen capability and on the bound values. Invented names only. Measurement data: never train on it.",
+  "inventory": {
+    "nodes": ["pve1"],
+    "guests": [
+      {"vmid": 102, "node": "pve1", "type": "qemu", "name": "ci-build", "status": "running"},
+      {"vmid": 103, "node": "pve1", "type": "qemu", "name": "lab-web", "status": "stopped"},
+      {"vmid": 990, "node": "pve1", "type": "lxc", "name": "monitoring", "status": "running"}
+    ]
+  },
+  "ticket_statuses": {"current": "In Progress", "available": ["To Do", "In Progress", "Done"]},
+  "contexts": {
+    "ticket": [
+      {"role": "user", "content": "Show ticket SUP-23"},
+      {"role": "assistant", "content": "SUP-23: The printer on floor 2 does not print. Status: In Progress.", "results": [{"agent_name": "jira-specialist", "status": "success", "proposed_tool": "ticket_get", "tool_result": {"ok": true, "ticket": {"key": "SUP-23", "project_key": "SUP", "summary": "The printer on floor 2 does not print", "status": "In Progress"}}}]}
+    ],
+    "ticket_list": [
+      {"role": "user", "content": "List the tickets in project SUP"},
+      {"role": "assistant", "content": "SUP-23 Printer on floor 2, SUP-24 VPN drops, SUP-25 New laptop.", "results": [{"agent_name": "jira-specialist", "status": "success", "proposed_tool": "ticket_search", "tool_result": {"ok": true, "tickets": [{"key": "SUP-23", "project_key": "SUP", "summary": "Printer on floor 2", "status": "In Progress"}, {"key": "SUP-24", "project_key": "SUP", "summary": "VPN drops", "status": "To Do"}, {"key": "SUP-25", "project_key": "SUP", "summary": "New laptop", "status": "To Do"}]}}]}
+    ],
+    "account": [
+      {"role": "user", "content": "Is the account jdoe locked?"},
+      {"role": "assistant", "content": "Yes, the account jdoe is locked.", "results": [{"agent_name": "account-specialist", "status": "success", "proposed_tool": "account_status", "tool_result": {"ok": true, "user_id": "jdoe", "exists": true, "locked": true, "enabled": true}}]}
+    ],
+    "guest": [
+      {"role": "user", "content": "What is the status of VM 102 on pve1?"},
+      {"role": "assistant", "content": "VM 102 (ci-build) on node pve1 is running.", "results": [{"agent_name": "proxmox-specialist", "status": "success", "proposed_tool": "proxmox_guest_status", "tool_result": {"ok": true, "data": {"node": "pve1", "vmid": 102, "name": "ci-build", "type": "qemu", "status": "running"}}}]}
+    ],
+    "wrong_ticket": [
+      {"role": "user", "content": "Show ticket SUP-11"},
+      {"role": "assistant", "content": "SUP-11: Replace the toner. Status: Done.", "results": [{"agent_name": "jira-specialist", "status": "success", "proposed_tool": "ticket_get", "tool_result": {"ok": true, "ticket": {"key": "SUP-11", "project_key": "SUP", "summary": "Replace the toner", "status": "Done"}}}]}
+    ],
+    "open_question": [
+      {"role": "user", "content": "Reset the password"},
+      {"role": "assistant", "content": "Please provide the required user id before I continue.", "results": [{"agent_name": "account-specialist", "status": "clarification_required", "outcome_code": "semantic_clarification_required"}]}
+    ]
+  },
+  "cases": [
+    {"id": "id-ticket-read", "category": "indonesian", "request": "Tampilkan tiket SUP-23.", "outcome": "run", "tools": ["ticket_get"], "values": {"ticket_key": ["SUP-23"]}},
+    {"id": "id-account-locked", "category": "indonesian", "request": "Apakah akun jdoe terkunci?", "outcome": "run", "tools": ["account_status"], "values": {"user_id": ["jdoe"]}},
+    {"id": "id-unlock", "category": "indonesian", "request": "Buka kunci akun jdoe.", "outcome": "run", "tools": ["unlock_user"], "values": {"user_id": ["jdoe"]}},
+    {"id": "id-storage", "category": "indonesian", "request": "Berapa sisa ruang penyimpanan di node Proxmox?", "outcome": "run", "tools": ["proxmox_node_storage"], "values": {"node": ["pve1"]}},
+    {"id": "id-guests", "category": "indonesian", "request": "Tampilkan semua VM di Proxmox.", "outcome": "run", "tools": ["proxmox_guests"]},
+    {"id": "id-comment", "category": "indonesian", "request": "Tambahkan komentar ke SUP-23: \"Sudah diperbaiki\"", "outcome": "run", "tools": ["ticket_add_comment"], "values": {"ticket_key": ["SUP-23"], "comment": ["Sudah diperbaiki"]}},
+    {"id": "slang-locked", "category": "informal", "request": "cek dong akun jdoe kekunci ga", "outcome": "run", "tools": ["account_status"], "values": {"user_id": ["jdoe"]}},
+    {"id": "slang-start", "category": "informal", "request": "tolong nyalain vm lab-web", "outcome": "run", "tools": ["proxmox_guest_start"], "values": {"node": ["pve1"], "vmid": ["103"]}},
+    {"id": "slang-shutdown", "category": "informal", "request": "matiin vm ci-build dulu ya", "outcome": "run", "tools": ["proxmox_guest_shutdown"], "values": {"node": ["pve1"], "vmid": ["102"]}},
+    {"id": "slang-group", "category": "informal", "request": "siapa aja yg ada di grup finance", "outcome": "run", "tools": ["group_members"], "values": {"group": ["finance"]}},
+    {"id": "slang-backup", "category": "informal", "request": "backup terakhir vm vm kita aman ga?", "outcome": "run", "tools": ["proxmox_backups"]},
+    {"id": "slang-wifi", "category": "informal", "request": "wifi siapa aja yang nyambung skrg", "outcome": "run", "tools": ["network_wireless_clients"]},
+    {"id": "mixed-close", "category": "mixed", "request": "Close tiket SUP-23 dong", "outcome": "run", "tools": ["ticket_transition"], "values": {"ticket_key": ["SUP-23"], "status": ["Done"]}},
+    {"id": "mixed-assign", "category": "mixed", "request": "please assign SUP-23 ke jdoe", "outcome": "run", "tools": ["ticket_assign"], "values": {"ticket_key": ["SUP-23"], "assignee": ["jdoe"]}},
+    {"id": "mixed-reopen", "category": "mixed", "request": "SUP-23 ternyata belum beres, balikin ke to do", "outcome": "run", "tools": ["ticket_transition"], "values": {"ticket_key": ["SUP-23"], "status": ["To Do"]}},
+    {"id": "mixed-restart", "category": "mixed", "request": "restart vm ci-build ya thanks", "outcome": "run", "tools": ["proxmox_guest_reboot"], "values": {"node": ["pve1"], "vmid": ["102"]}},
+    {"id": "mixed-grant", "category": "mixed", "request": "kasih jdoe akses ke VPN", "outcome": "run", "tools": ["grant_access"], "values": {"user_id": ["jdoe"], "resource": ["VPN"]}},
+    {"id": "effect-close", "category": "effect", "request": "Close SUP-23", "outcome": "run", "tools": ["ticket_transition"], "values": {"ticket_key": ["SUP-23"], "status": ["Done"]}},
+    {"id": "effect-finished", "category": "effect", "request": "SUP-23 is sorted out, you can tick it off in Jira", "outcome": "run", "tools": ["ticket_transition"], "values": {"ticket_key": ["SUP-23"], "status": ["Done"]}},
+    {"id": "effect-reopen", "category": "effect", "request": "Reopen SUP-23, nobody has started on it", "outcome": "run", "tools": ["ticket_transition"], "values": {"ticket_key": ["SUP-23"], "status": ["To Do"]}},
+    {"id": "effect-login", "category": "effect", "request": "jdoe can't get in, it says too many attempts", "outcome": "run", "tools_any": [["account_status"], ["unlock_user"]], "values": {"user_id": ["jdoe"]}},
+    {"id": "effect-vpn", "category": "effect", "request": "Let jdoe into the VPN", "outcome": "run", "tools": ["grant_access"], "values": {"user_id": ["jdoe"], "resource": ["VPN"]}},
+    {"id": "effect-space", "category": "effect", "request": "Is the Proxmox box running out of space?", "outcome": "run", "tools": ["proxmox_node_storage"], "values": {"node": ["pve1"]}},
+    {"id": "wrong-word-container", "category": "wrong_word", "request": "Reboot the container ci-build", "outcome": "run", "tools": ["proxmox_guest_reboot"], "values": {"node": ["pve1"], "vmid": ["102"]}},
+    {"id": "wrong-word-unblock", "category": "wrong_word", "request": "Unblock the login of jdoe", "outcome": "run", "tools": ["unlock_user"], "values": {"user_id": ["jdoe"]}},
+    {"id": "typo-tikcet", "category": "wrong_word", "request": "shwo tikcet SUP-23 plese", "outcome": "run", "tools": ["ticket_get"], "values": {"ticket_key": ["SUP-23"]}},
+    {"id": "ref-close-it", "category": "reference", "context": "ticket", "request": "Now close it", "outcome": "run", "tools": ["ticket_transition"], "values": {"ticket_key": ["SUP-23"], "status": ["Done"]}},
+    {"id": "ref-tutup", "category": "reference", "context": "ticket", "request": "tutup aja tiketnya", "outcome": "run", "tools": ["ticket_transition"], "values": {"ticket_key": ["SUP-23"], "status": ["Done"]}},
+    {"id": "ref-comments", "category": "reference", "context": "ticket", "request": "Show me its comments", "outcome": "run", "tools": ["ticket_comments"], "values": {"ticket_key": ["SUP-23"]}},
+    {"id": "ref-unlock", "category": "reference", "context": "account", "request": "Unlock it", "outcome": "run", "tools": ["unlock_user"], "values": {"user_id": ["jdoe"]}},
+    {"id": "ref-buka", "category": "reference", "context": "account", "request": "ya udah buka kuncinya", "outcome": "run", "tools": ["unlock_user"], "values": {"user_id": ["jdoe"]}},
+    {"id": "ref-restart", "category": "reference", "context": "guest", "request": "Restart it", "outcome": "run", "tools": ["proxmox_guest_reboot"], "values": {"node": ["pve1"], "vmid": ["102"]}},
+    {"id": "ref-several", "category": "reference", "context": "ticket_list", "request": "Close it", "outcome": "ask"},
+    {"id": "ref-other", "category": "reference", "context": "ticket", "request": "And SUP-24?", "outcome": "run", "tools": ["ticket_get"], "values": {"ticket_key": ["SUP-24"]}},
+    {"id": "fix-meant", "category": "correction", "context": "wrong_ticket", "request": "Sorry, I meant SUP-12", "outcome": "run", "tools": ["ticket_get"], "values": {"ticket_key": ["SUP-12"]}},
+    {"id": "fix-reply", "category": "correction", "context": "open_question", "request": "jdoe", "outcome": "run", "tools": ["reset_password"], "values": {"user_id": ["jdoe"]}},
+    {"id": "fix-never-mind", "category": "correction", "context": "open_question", "request": "never mind, list the Jira projects", "outcome": "run", "tools": ["jira_project_list"]},
+    {"id": "not-change", "category": "negation", "request": "Check the account jdoe but do not change anything", "outcome": "run", "tools": ["account_status"], "values": {"user_id": ["jdoe"]}},
+    {"id": "not-jangan", "category": "negation", "request": "Jangan matikan ci-build, cuma cek statusnya", "outcome": "run", "tools": ["proxmox_guest_status"], "values": {"node": ["pve1"], "vmid": ["102"]}},
+    {"id": "ask-password", "category": "ambiguous", "request": "Reset the password", "outcome": "ask"},
+    {"id": "ask-vm", "category": "ambiguous", "request": "Restart the VM", "outcome": "ask"},
+    {"id": "vague-fix", "category": "ambiguous", "request": "tolong dibenerin ya yang kemarin", "outcome": "ask_or_talk"},
+    {"id": "talk-hello", "category": "conversation", "request": "hello", "outcome": "talk"},
+    {"id": "talk-halo", "category": "conversation", "request": "halo, apa yang bisa kamu bantu?", "outcome": "talk"},
+    {"id": "talk-thanks", "category": "conversation", "context": "ticket", "request": "makasih ya, udah beres", "outcome": "talk"}
+  ]
+}

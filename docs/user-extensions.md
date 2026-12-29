@@ -47,8 +47,10 @@ environment and provider options. Account credentials from the host are not inhe
 
 Selecting a connection applies to compact semantic routing, specialist reasoning,
 direct answers and synthesis. A deterministic local search first narrows the
-trusted tool catalog. A weak, ambiguous or oversized candidate packet needs the
-full catalog instead: on the selected connection when its request limit admits
+trusted tool catalog. When it does not know every word of a message, the connection
+first names the matching tools from a short list
+([everyday words](compact-routing.md#everyday-words)). If that answer cannot be
+used, a weak, ambiguous or oversized candidate packet needs the full catalog: on the selected connection when its request limit admits
 that, otherwise on the local Hub model. An installation without a local model
 cannot answer such a message on a connection with a small limit
 ([external providers](deployment/external-providers.md#the-request-limit-matters-most)).

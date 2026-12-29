@@ -8,6 +8,7 @@ from tools.ticketing.policy import (
     evaluate_ticket_create_policy,
     evaluate_ticket_link_policy,
     evaluate_ticket_transition_policy,
+    ticket_status_choices,
     evaluate_ticket_update_policy,
     evaluate_ticket_worklog_add_policy,
 )
@@ -809,6 +810,11 @@ TICKETING_TOOLS = {
 
         "policy_resolver":
             evaluate_ticket_transition_policy,
+
+        # Everyday words such as "close" are matched with what Jira offers.
+        "value_choices": {
+            "status": ticket_status_choices,
+        },
 
         "trusted_policy_arguments": [
             "expected_issue_id",

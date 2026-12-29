@@ -19,8 +19,9 @@ replaces the built-in list, so it must name every address itself.
 
 ## The request limit matters most
 
-Janus first picks a few matching tools on the server, without a model. When a message names nothing it can match ("hello",
-"what can you do?"), it needs the full list of tools, about 21,000 estimated tokens. Janus limits what it sends per request:
+Janus first picks a few matching tools on the server, without a model. When a message has words it does not know (another
+language, slang, "hello"), your connection first picks tool names from a short list, about 3,500 estimated tokens. Only if that
+answer cannot be used does Janus need the full list, about 21,000. Janus limits what it sends per request:
 
 | Connection | HTTP | Pi, OpenCode |
 |---|---|---|
@@ -29,8 +30,9 @@ Janus first picks a few matching tools on the server, without a model. When a me
 | Groq | 7,000 | 6,000 |
 | Any other | 7,000 | 5,000 |
 
-With a local model, the full list goes to that model. **Without one, such a message fails** on a connection with a small
-limit, and Janus says so. Choose a connection with a large limit, or raise the limit if your account allows it:
+When the full list is needed, it goes to the local model if there is one. **Without one, the message fails** on a connection
+with a small limit, and Janus says so. A capable model rarely gets there. If yours does, choose a connection with a large
+limit, or raise the limit if your account allows it:
 
 | Setting | Applies to |
 |---|---|

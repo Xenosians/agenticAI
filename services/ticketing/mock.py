@@ -546,6 +546,7 @@ class MockTicketService(
         ticket_key: str,
         *,
         limit: int = 20,
+        newest: bool = False,
     ) -> TicketCommentsResult:
 
         (
@@ -616,7 +617,9 @@ class MockTicketService(
         )
 
         selected = (
-            comments[
+            comments[-normalized_limit:]
+            if newest
+            else comments[
                 :normalized_limit
             ]
         )

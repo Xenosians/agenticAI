@@ -263,7 +263,9 @@ def build_standing_approval(runtime):
         approval_id = str(approval.get("id") or "")
         outcome = await runtime.approvals.approve_approval(approval_id)
         ok = isinstance(outcome, dict) and outcome.get("ok") is True
-        await asyncio.to_thread(queue.record_standing_comment, submission, approval_id=approval_id, ok=ok)
+        posted = outcome.get("result") if isinstance(outcome, dict) else None
+        await asyncio.to_thread(queue.record_standing_comment, submission, approval_id=approval_id, ok=ok,
+                                comment_id=posted.get("comment_id") if isinstance(posted, dict) else None)
         print(f"[TICKET_QUEUE] standing comment approval_id={approval_id} ticket={entry['ticket_key']} ok={ok}",
               flush=True)
         return outcome
