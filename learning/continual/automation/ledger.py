@@ -97,9 +97,10 @@ class AutomationLedger:
                 rows.append(row)
         return rows
 
-    def recent(self, limit: int = 50) -> list[dict]:
-        """The newest rows first."""
-        return list(reversed(self._rows()))[:max(0, limit)]
+    def recent(self, limit: int = 50, *, action: str = "") -> list[dict]:
+        """The newest rows first; with ``action``, only the rows whose action starts with it."""
+        rows = [row for row in self._rows() if str(row.get("action", "")).startswith(action)]
+        return list(reversed(rows))[:max(0, limit)]
 
     def find(self, action_id: str) -> dict | None:
         return next((row for row in self._rows() if row.get("id") == action_id), None)

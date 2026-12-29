@@ -41,7 +41,7 @@ SECTIONS = {
     "mailbox": {"enabled", "domain", "smtp_port", "imap_port"},
     "models": {"hub", "profiles", "allowed_origins", "insecure_http_origins"},
     "sources": {"allowed_origins", "insecure_http_origins", "private_networks", "user_sites"},
-    "automation": {"enabled", "lab_subnet", "ci", "scans", "yields"},
+    "automation": {"enabled", "lab_subnet", "ci", "scans", "yields", "every_days"},
     "guests": GUEST_KEYS,
 }
 PLUGIN_IDS = frozenset({"model.local", "model.openai", "model.anthropic", "model.harness",
@@ -624,4 +624,11 @@ def automation_policy() -> dict | None:
     yields = tuple(_vmid(vmid) for vmid in yields)
     if len(set(yields)) != len(yields):
         raise _invalid()
-    return {"lab_subnet": str(subnet), "ci": ci, "scans": scans, "yields": yields}
+    policy = {"lab_subnet": str(subnet), "ci": ci, "scans": scans, "yields": yields}
+    if "every_days" in section:
+        # How often the lab VMs run (owner, 29 Dec 2026: about once a week); without it, the usual rhythm.
+        days = section["every_days"]
+        if type(days) is not int or not 1 <= days <= 31:
+            raise _invalid()
+        policy["every_days"] = days
+    return policy

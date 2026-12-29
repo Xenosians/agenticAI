@@ -584,6 +584,105 @@ def test_a_restart_keeps_the_scan_rhythm_instead_of_scanning_at_once(tmp_path, m
     assert service.lab_scanner.targets == [102]
 
 
+def test_a_weekly_lab_runs_its_scans_and_ci_once_a_week_and_retries_a_refused_pass_sooner(tmp_path, monkeypatch):
+    """Owner, 29 Dec 2026: the lab VMs run about once a week. One pass then scans every target, so each is scanned
+    weekly; a pass the lab had no room for started nothing, and is tried again after the usual SCAN_SECONDS."""
+    import asyncio
+
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    week = 7 * 86400
+    monkeypatch.setattr(service_module, "automation_policy", lambda: {**LAB, "every_days": 7})
+    monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: [])
+    service, _runtime, _specialists = build(tmp_path, monkeypatch)
+    service.ci_runner, service.lab_scanner = None, Scans()
+    clock = [1000.0]
+    monkeypatch.setattr(service_module.time, "monotonic", lambda: clock[0])
+    service._last_activity = -10**6
+    asyncio.run(service.run_cycle())
+    assert service.lab_scanner.targets == [101, 102, 103]
+    clock[0] += week - 60
+    asyncio.run(service.run_cycle())
+    assert service.lab_scanner.targets == [101, 102, 103]
+
+    class Full(Scans):
+        def scan(self, vmid):
+            self.targets.append(vmid)
+            return {"outcome": "waiting", "reason": "lab_full", "target_vmid": vmid}
+
+    service.lab_scanner = Full()
+    clock[0] += 120
+    asyncio.run(service.run_cycle())
+    refused = len(service.lab_scanner.targets)
+    assert refused >= 1
+    service.lab_scanner = Scans()
+    clock[0] += service_module.SCAN_SECONDS + 1
+    asyncio.run(service.run_cycle())
+    assert sorted(service.lab_scanner.targets) == [101, 102, 103]
+
+    service.ci_runner = Ci()
+    asyncio.run(service.run_cycle())
+    clock[0] += service_module.CI_SECONDS + 1
+    asyncio.run(service.run_cycle())
+    assert service.ci_runner.passes == 1
+    every = {row["kind"]: row["every_seconds"] for row in service.board()["schedule"]}
+    assert (every["ci"], every["lab_scan"]) == (week, week)
+
+
+def test_a_weekly_ci_pass_the_lab_had_no_room_for_is_tried_again_after_the_usual_hour(tmp_path, monkeypatch):
+    import asyncio
+
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    class NoRoom(Ci):
+        refused = "node_memory_low"
+
+        def run_pending(self):
+            self.passes += 1
+            return []
+
+    monkeypatch.setattr(service_module, "automation_policy", lambda: {**LAB, "every_days": 7})
+    monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: [])
+    service, _runtime, _specialists = build(tmp_path, monkeypatch)
+    service.ci_runner, service.lab_scanner = NoRoom(), None
+    clock = [1000.0]
+    monkeypatch.setattr(service_module.time, "monotonic", lambda: clock[0])
+    service._last_activity = -10**6
+    asyncio.run(service.run_cycle())
+    clock[0] += service_module.CI_SECONDS + 1
+    asyncio.run(service.run_cycle())
+    assert service.ci_runner.passes == 2
+    # A restart keeps the short wait too.
+    assert service.schedule.seconds_until_due("ci", 7 * 86400.0) <= service_module.CI_SECONDS
+
+
+def test_a_restart_remembers_the_last_scan_behind_any_number_of_other_actions(tmp_path, monkeypatch):
+    """The live ledger got about 600 rows a week in December 2026, and the rhythm was read from its newest 500."""
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+    import json
+
+    from learning.continual.automation import service as service_module
+    from tests.unit.learning.continual.automation.test_service_specialists import build
+
+    now = datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(service_module, "automation_policy", lambda: {**LAB, "every_days": 7})
+    monkeypatch.setattr("learning.continual.automation.service.scheduled_crawl_pass", lambda: [])
+    monkeypatch.setattr(service_module, "_scan_clock", lambda: now)
+    service, _runtime, _specialists = build(tmp_path, monkeypatch)
+    service.ci_runner, service.lab_scanner = None, Scans()
+    service._last_activity = -10**6
+    row = {"at": (now - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ"), "reason": "", "undo": None, "details": {}}
+    rows = [{**row, "id": "s1", "action": "lab_scan_done", "subject": "103 10.250.0.102"}]
+    rows += [{**row, "id": f"q{number}", "action": "qa_pass", "subject": "qa"} for number in range(600)]
+    service.ledger.path.parent.mkdir(parents=True, exist_ok=True)
+    service.ledger.path.write_text("".join(json.dumps(item) + "\n" for item in rows), encoding="utf-8")
+    asyncio.run(service.run_cycle())
+    assert service.lab_scanner.targets == []                  # scanned two days ago: due in five
+
+
 def test_a_restart_keeps_every_kind_of_works_rhythm_instead_of_running_them_all_at_once(tmp_path, monkeypatch):
     """Gap audit, 15 Dec 2026: every kind of idle work except the lab scan kept its next run only in memory, so each
     AI restart ran CI, self-learning, QA and the crawl pass back to back as soon as the machine was idle. Each kind

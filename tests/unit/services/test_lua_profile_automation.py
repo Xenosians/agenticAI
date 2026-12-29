@@ -70,6 +70,16 @@ def test_each_part_of_the_block_is_optional(install):
     assert profile.automation_policy() == {"lab_subnet": "10.250.0.0/24", "ci": None, "scans": None, "yields": ()}
 
 
+def test_the_owner_may_say_how_often_the_lab_vms_run(install):
+    """Owner, 29 Dec 2026: the lab VMs "can periodically turned on and off when needed like... per week"."""
+    install(block=BLOCK.replace("enabled = true,", "enabled = true, every_days = 7,"))
+    assert profile.automation_policy()["every_days"] == 7
+    for wrong in ("0", "32", "1.5", '"7"', "true"):
+        install(block=BLOCK.replace("enabled = true,", f"enabled = true, every_days = {wrong},"))
+        with pytest.raises(LuaAdapterError):
+            profile.automation_policy()
+
+
 def test_the_block_is_not_a_settings_section(install):
     install()
     assert profile.settings_values() == {}

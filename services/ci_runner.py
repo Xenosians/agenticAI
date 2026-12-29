@@ -239,6 +239,7 @@ class CiRunner:
         # Scans reuse the CI lease (SRS 2.0 NFR-047; owner, 8 Dec 2026): given the lease, the lab scan the CI VM is
         # owed runs while the VM is up, so it is never started a second time only to be scanned.
         self.lab_scan = lab_scan
+        self.refused: str | None = None        # why the last pass got no VM; None when it ran or had nothing to do
 
     # ---- state -----------------------------------------------------------------------------------------------
 
@@ -285,6 +286,7 @@ class CiRunner:
         return waiting
 
     def run_pending(self) -> list[dict]:
+        self.refused = None
         if self.ledger.paused() is not None:
             return []
         pending = self.pending()
@@ -297,6 +299,7 @@ class CiRunner:
         try:
             lease = self.leases.acquire(self.vmid, purpose=f"CI: {subjects}", minutes=LEASE_MINUTES)
         except LeaseRefused as refused:
+            self.refused = refused.code
             self.ledger.record("ci_waiting", subject=subjects, reason=f"ci-build VM not leased: {refused.code}")
             return []
         results = []

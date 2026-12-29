@@ -118,9 +118,11 @@ def test_a_refused_lease_tests_nothing_and_tries_again_later(runner):
     leases.refuse = "lab_full"
     assert ci.run_pending() == []
     assert vm.commands == []
+    assert ci.refused == "lab_full"
     assert any(row["action"] == "ci_waiting" and "lab_full" in row["reason"] for row in ledger.recent())
     leases.refuse = None
     assert len(ci.run_pending()) == 3                     # nothing was marked tested
+    assert ci.refused is None
 
 
 def test_an_unreachable_vm_is_an_infrastructure_error_not_a_failed_commit(runner):

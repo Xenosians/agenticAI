@@ -590,6 +590,12 @@ class ContinualAutomationService:
         setattr(self, attribute, now + wait)
         return True
 
+    def _lab_every(self, usual: float) -> float:
+        """How often the lab VMs run: the machine profile's ``every_days`` (owner, 29 Dec 2026: about once a week),
+        or the usual interval of that kind of work."""
+        days = (self.operator_automation or {}).get("every_days")
+        return days * 86400.0 if days else usual
+
     def _next_due(self, kind: str, next_at: float, every: float, now: float) -> float:
         """A kind's next run on the monotonic clock; before its first check in this process, from its last run on
         disk."""
@@ -602,8 +608,8 @@ class ContinualAutomationService:
         now = time.monotonic()
         kinds = [
             ("crawl", True, CRAWL_SECONDS, self._next_crawl),
-            ("ci", self.ci_runner is not None, CI_SECONDS, self._next_ci),
-            ("lab_scan", self.lab_scanner is not None, SCAN_SECONDS, self._next_scan),
+            ("ci", self.ci_runner is not None, self._lab_every(CI_SECONDS), self._next_ci),
+            ("lab_scan", self.lab_scanner is not None, self._lab_every(SCAN_SECONDS), self._next_scan),
             ("self_learning", self.self_learner is not None, SELF_LEARNING_SECONDS, self._next_self_learning),
             ("repository_docs", bool(self.repository_docs_owner), REPOSITORY_DOCS_SECONDS,
              self._next_repository_docs),
@@ -1685,19 +1691,22 @@ class ContinualAutomationService:
     async def _scheduled_scan(
         self,
     ) -> dict | None:
-        """Scan the next lab VM in turn from the Kali VM, every SCAN_SECONDS, only when idle."""
+        """Scan the next lab VM in turn from the Kali VM, every SCAN_SECONDS, only when idle. With ``every_days`` in
+        the machine profile one pass scans every target, so each is scanned once in that many days."""
         now = time.monotonic()
         if self.lab_scanner is None or now < self._next_scan or self.runtime.active_jobs:
             return None
+        every = self._lab_every(SCAN_SECONDS)
+        whole_round = every != SCAN_SECONDS
         if self._next_scan == 0.0:
             # The rhythm survives an AI restart (live 5-6 Dec 2026: every restart started a scan within a minute,
-            # starting two lab VMs and yielding the model store): the next scan is due SCAN_SECONDS after the newest
+            # starting two lab VMs and yielding the model store): the next scan is due one interval after the newest
             # scan in the ledger.
-            since = self._seconds_since_last_scan()
-            if since is not None and since < SCAN_SECONDS:
-                self._next_scan = now + (SCAN_SECONDS - since)
+            wait = self._scan_due_in(every)
+            if wait > 0.0:
+                self._next_scan = now + wait
                 return None
-        self._next_scan = now + SCAN_SECONDS
+        self._next_scan = now + SCAN_SECONDS      # a pass that ends early is tried again after the usual interval
         targets = sorted(((self.operator_automation or {}).get("scans") or {}).get("targets", {}))
         if not targets:
             return None
@@ -1723,7 +1732,10 @@ class ContinualAutomationService:
                                    reason="its next CI lease scans it while the VM runs (scans reuse the CI lease); "
                                           "nothing was started for it now")
                 print(f"[CONTINUAL] scheduled lab scan target={target} outcome=deferred_to_ci")
-                return {"outcome": "deferred", "target_vmid": target}
+                result = {"outcome": "deferred", "target_vmid": target}
+                if whole_round:
+                    continue
+                return result
             silent_since = self._target_resting(target)
             if silent_since is not None:
                 self.ledger.record(
@@ -1738,8 +1750,13 @@ class ContinualAutomationService:
                 print(f"[CONTINUAL] scheduled lab scan failed error={type(exc).__name__}: {str(exc)[:200]}")
                 return None
             print(f"[CONTINUAL] scheduled lab scan target={target} outcome={result.get('outcome')}")
-            if not (result.get("outcome") == "waiting" and result.get("reason") == "already_running"):
+            busy = result.get("outcome") == "waiting" and result.get("reason") == "already_running"
+            if whole_round and result.get("outcome") == "waiting" and not busy:
+                self._scan_turn -= 1              # no room in the lab, nothing was started: this target is next
+                return result
+            if not (busy or whole_round):
                 break
+        self._next_scan = now + every
         return result
 
     def _ci_vmid(self) -> int | None:
@@ -1752,7 +1769,7 @@ class ContinualAutomationService:
     def _scan_owed_to_ci(self, target: int) -> bool:
         """Whether the target's newest lab-scan row is a turn handed to CI that no scan attempt has used yet."""
         try:
-            rows = self.ledger.recent(500)
+            rows = self.ledger.recent(500, action="lab_scan")
         except Exception:  # noqa: BLE001 - an unreadable ledger owes nothing; the turn is scanned on its own
             return False
         for row in rows:  # newest first
@@ -1768,7 +1785,7 @@ class ContinualAutomationService:
         CI, with no scan done in between: the CI lease tried that turn and could not scan, so it is scanned on its
         own (and keeps its own turns until one scan is done)."""
         try:
-            rows = self.ledger.recent(500)
+            rows = self.ledger.recent(500, action="lab_scan")
         except Exception:  # noqa: BLE001 - an unreadable ledger misses nothing; the turn goes to CI as before
             return False
         failed = False
@@ -1811,7 +1828,7 @@ class ContinualAutomationService:
         """The time of the older of the target's last SCAN_REST_AFTER scans when all of them "did not answer" and
         the newest is younger than SCAN_REST_SECONDS; otherwise None (the target is scanned as usual)."""
         try:
-            rows = self.ledger.recent(500)
+            rows = self.ledger.recent(500, action="lab_scan")
         except Exception:  # noqa: BLE001 - an unreadable ledger rests nothing
             return None
         own = []
@@ -1836,26 +1853,30 @@ class ContinualAutomationService:
             return None
         return str(own[-1].get("at"))
 
-    def _seconds_since_last_scan(self) -> float | None:
-        """How long ago the newest lab scan (done, error or waiting) was recorded; None when none is."""
+    def _scan_due_in(self, every: float) -> float:
+        """Seconds until the next pass, counted from the newest lab scan in the ledger (done, error or waiting); 0
+        when none is recorded. A pass the lab had no room for is due again after SCAN_SECONDS at the latest."""
         try:
-            rows = self.ledger.recent(500)
+            rows = self.ledger.recent(500, action="lab_scan")
         except Exception:  # noqa: BLE001 - an unreadable ledger keeps the old behaviour
-            return None
+            return 0.0
         for row in rows:
             action = str(row.get("action", ""))
-            if action.startswith("lab_scan") and action != "lab_scan_skipped":
-                try:
-                    at = datetime.strptime(str(row["at"]), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-                except (KeyError, ValueError):
-                    return None
-                return max(0.0, (_scan_clock() - at).total_seconds())
-        return None
+            if action == "lab_scan_skipped":
+                continue
+            try:
+                at = datetime.strptime(str(row["at"]), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            except (KeyError, ValueError):
+                return 0.0
+            if action == "lab_scan_waiting" and not str(row.get("reason", "")).endswith("already_running"):
+                every = min(every, SCAN_SECONDS)
+            return max(0.0, every - max(0.0, (_scan_clock() - at).total_seconds()))
+        return 0.0
 
     def _turn_after_last_scan(self, targets: list[int]) -> int:
         """The index after the target of the newest lab scan in the ledger, or 0 when none is recorded."""
         try:
-            rows = self.ledger.recent(500)
+            rows = self.ledger.recent(500, action="lab_scan")
         except Exception:  # noqa: BLE001 - an unreadable ledger starts at the first target, as before
             return 0
         for row in rows:
@@ -1871,19 +1892,25 @@ class ContinualAutomationService:
     async def _scheduled_ci(
         self,
     ) -> list[dict] | None:
-        """Test every repository's new main commit on the ci-build VM, hourly, only when idle."""
+        """Test every repository's new main commit on the ci-build VM, hourly or once in ``every_days``, only when
+        idle."""
         now = time.monotonic()
         if self.ci_runner is None or now < self._next_ci or self.runtime.active_jobs:
             return None
-        if self._waiting_after_restart("ci", "_next_ci", CI_SECONDS, now):
+        every = self._lab_every(CI_SECONDS)
+        if self._waiting_after_restart("ci", "_next_ci", every, now):
             return None
+        # A pass that could not run (no room in the lab, an error) is tried again after the usual interval.
         self._next_ci = now + CI_SECONDS
-        self.schedule.ran("ci")
+        self.schedule.ran("ci", ago=every - CI_SECONDS)
         try:
             results = await asyncio.to_thread(self.ci_runner.run_pending)
         except Exception as exc:
             print(f"[CONTINUAL] scheduled CI failed error={type(exc).__name__}: {str(exc)[:200]}")
             return None
+        if not getattr(self.ci_runner, "refused", None):
+            self._next_ci = now + every
+            self.schedule.ran("ci")
         if results:
             print("[CONTINUAL] scheduled CI " + " ".join(f"{result['repository']}={result['outcome']}"
                                                         for result in results))

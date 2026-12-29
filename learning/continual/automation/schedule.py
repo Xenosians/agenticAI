@@ -11,7 +11,7 @@ clock that jumped back) waits at most one interval, so the file can delay work b
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -56,11 +56,12 @@ class WorkSchedule:
         since = (self.clock() - last).total_seconds()
         return float(min(every_seconds, max(0.0, every_seconds - since)))
 
-    def ran(self, kind: str) -> None:
-        """Record that the kind ran now (call it when its interval starts, as the in-memory timer does)."""
+    def ran(self, kind: str, *, ago: float = 0.0) -> None:
+        """Record that the kind ran now (call it when its interval starts, as the in-memory timer does), or ``ago``
+        seconds ago: a pass that found no room is due again sooner than a whole interval."""
         with self._lock:
             data = self._read()
-            data[str(kind)] = self.clock().strftime(TIME_FORMAT)
+            data[str(kind)] = (self.clock() - timedelta(seconds=ago)).strftime(TIME_FORMAT)
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.path.with_name(f"{self.path.name}.{uuid.uuid4().hex}.tmp")
             temporary.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")

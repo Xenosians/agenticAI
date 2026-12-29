@@ -62,7 +62,7 @@ and a malformed host, port, origin or name.
 | `mailbox` | `enabled`, `domain`, `smtp_port`, `imap_port` | Lab mailbox provisioning |
 | `models` | `hub`, `profiles`, `allowed_origins`, `insecure_http_origins` | Hub model, local model profiles and the outbound model origins |
 | `sources` | `allowed_origins`, `insecure_http_origins`, `private_networks`, `user_sites` | What the knowledge crawler may read and where it may connect (see below) |
-| `automation` | `enabled`, `lab_subnet`, `ci`, `scans`, `yields` | The machine owner's own lab automation: CI and scans on lab VMs (see below); off unless declared |
+| `automation` | `enabled`, `lab_subnet`, `ci`, `scans`, `yields`, `every_days` | The machine owner's own lab automation: CI and scans on lab VMs (see below); off unless declared |
 | `guests` | `subnet`, `gateway`, `vnet`, `pool`, `image_storage`, `disk_storage`, `template_storage`, `vm_hosts`, `database_hosts`, `nameservers` | Where this deployment's profile VMs and database guests are placed (see below); off unless declared |
 
 A declared section replaces every setting it controls, including ones it leaves
@@ -183,6 +183,7 @@ automation = {
            targets = {{vmid = 101, address = "10.20.0.100"},
                       {vmid = 102, address = "10.20.0.101"}}},
   yields = {101},                         -- lab VMs that may stop to make room
+  every_days = 7,                         -- optional: how often the lab VMs run
 },
 ```
 
@@ -194,11 +195,16 @@ automation = {
   at a time; Kali never scans itself.
 - `yields` names the lab VMs Janus may stop when a lease needs their room, and
   starts again after.
+- `every_days` runs that work once in so many days: one CI pass for the newest
+  commits and one round of scans over every target. Without it CI looks for new
+  commits hourly and one target is scanned every 8 hours. When the node has no
+  room nothing starts, and the pass is tried again after the usual interval.
 - Each part is optional. The host refuses the whole block, and the automation
   stays off, for a VM id that is not a Proxmox id, an address outside
   `lab_subnet` (or its network or broadcast address), a public or IPv6
   `lab_subnet`, a repository that is not `owner/name`, a suite Janus does not
-  have, a target listed twice, Kali among its own targets, or an unknown key.
+  have, a target listed twice, Kali among its own targets, an `every_days` that
+  is not a whole number from 1 to 31, or an unknown key.
 
 Every lease, run and scan goes into the automation ledger, which the owner can
 read, pause and undo; the VMs keep every limit of the lab leases (lab VMs only,
